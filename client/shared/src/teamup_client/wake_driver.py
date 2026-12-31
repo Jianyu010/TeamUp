@@ -16,6 +16,7 @@ __all__ = [
     "EditableBatchWakeDriver",
     "OneShotBatchWakeDriver",
     "QueueInspector",
+    "StartupWakeDriver",
     "TrackedWakeDriver",
     "TurnInspector",
     "WakeDriver",
@@ -35,6 +36,14 @@ class WakeDriver(Protocol):
     ) -> bool | None:
         """Return accepted, definitively failed, or unknown after submission."""
         ...
+
+
+class StartupWakeDriver(WakeDriver, Protocol):
+    """Only a refusal before any prompt reached the harness can return starting."""
+
+    async def submit_with_startup(
+        self, address: str, token: str | None, text: str, *, permitted: Callable[[], bool],
+    ) -> bool | None | Literal["starting"]: ...
 
 
 class OneShotBatchWakeDriver(WakeDriver, Protocol):

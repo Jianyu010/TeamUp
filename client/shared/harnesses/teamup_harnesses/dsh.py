@@ -8,7 +8,6 @@ import ssl
 import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -17,6 +16,7 @@ import httpx
 from teamup_client.wake_driver import WakeDriver, WakeObservation, wake_input_digest
 
 DSH_TIMEOUT = 15
+_STARTUP = "TeamUp-DSH-Startup"
 # _dsh_endpoint accepts only loopback HTTP. This context trusts no certificate and is
 # shared, because HTTPX would otherwise load its trusted certificates for every request.
 _NO_TRUST = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -145,20 +145,23 @@ class _GuardedBody(httpx.AsyncByteStream):
         yield self._content
 
 
-async def _post(client, url, token, body, permitted):
+async def _post(client, url, token, body, permitted, *, startup=False):
     request = client.build_request(
         "POST", url, headers={"Authorization": f"Bearer {token}"}, json=body,
     )
+    if startup:
+        request.headers[_STARTUP] = "1"
     if permitted is not None:
         request.stream = _GuardedBody(request.read(), permitted)
     return await client.send(request)
 
 
-async def submit_dsh(state_path, address, token, text, *, permitted=None):
+async def submit_dsh(state_path, address, token, text, *, permitted=None, startup=False):
     """Queue one user message into a live DeepSeek Harness Desktop session.
 
     Returns True when the DSH Desktop wake plugin accepted it, False on a
     definitive error, and None when the outcome is unknown after sending.
+    An opted-in caller may also get starting for a proven pre-delivery refusal.
     """
     if not state_path or DSH_SESSION.fullmatch(address) is None:
         return False
@@ -170,12 +173,20 @@ async def submit_dsh(state_path, address, token, text, *, permitted=None):
         async with httpx.AsyncClient(verify=_NO_TRUST, trust_env=False, timeout=DSH_TIMEOUT) as client:
             response = await _post(
                 client, endpoint.url, endpoint.token,
-                {"sessionId": address, "text": text}, permitted,
+                {"sessionId": address, "text": text}, permitted, startup=startup,
             )
     except (_BlockedSubmission, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
         return False
     except (httpx.TimeoutException, httpx.HTTPError):
         return None
+    if startup and response.status_code == 503 and response.headers.get(_STARTUP) == "1":
+        try:
+            # Reject duplicate fields as well as extras. JSON false must be a boolean.
+            reply = json.loads(response.content, object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 2 else None)
+        except (ValueError, RecursionError):
+            return False
+        if reply == {"ok": False, "error": "dsh_starting"} and reply["ok"] is False:
+            return "starting"
     if response.status_code != 200:
         return False
     try:
@@ -187,6 +198,17 @@ async def submit_dsh(state_path, address, token, text, *, permitted=None):
         and payload.get("ok") is True
         and payload.get("sessionId") == address
     )
+
+
+class _PlainDshDriver:
+    def __init__(self, state_path: str):
+        self._state_path = state_path
+
+    async def __call__(self, address, token, text, *, permitted=None):
+        return await submit_dsh(self._state_path, address, token, text, permitted=permitted)
+
+    async def submit_with_startup(self, address, token, text, *, permitted):
+        return await submit_dsh(self._state_path, address, token, text, permitted=permitted, startup=True)
 
 
 class DshQueueDriver:
@@ -382,4 +404,4 @@ def dsh_driver(state_path: str) -> WakeDriver | None:
         endpoint = _dsh_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
-    return DshQueueDriver(state_path) if endpoint.tracked else partial(submit_dsh, state_path)
+    return DshQueueDriver(state_path) if endpoint.tracked else _PlainDshDriver(state_path)

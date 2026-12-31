@@ -1163,14 +1163,14 @@ class NoticeStore:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def mark_room_notice_attempted(self, scope, event_id):
+    def mark_room_notice_attempted(self, scope, event_id, *, attempted=True):
         with self._db:
             self._db.execute(
                 """
-                UPDATE room_control_notices SET harness_attempted = 1
+                UPDATE room_control_notices SET harness_attempted = ?
                 WHERE binding_scope = ? AND event_id = ?
                 """,
-                (scope, event_id),
+                (int(attempted), scope, event_id),
             )
 
     def page(self, scope, after, limit, late=True, *, rooms=None, arrivals=(), include_dms=True):
@@ -1761,6 +1761,23 @@ class NoticeStore:
                 f"""UPDATE {table} SET harness_state = ? WHERE binding_scope = ? AND event_id = ?
                       AND (? IS NULL OR delivery_epoch = ?) AND harness_state IS NOT ?""",
                 (state, scope, event_id, epoch, epoch, state),
+            )
+
+    def expire_startup(self, scope, epoch):
+        """Settle one chat's waiting backlog together, across all delivery pages."""
+        pending = self.undecided(scope, limit=-1, epoch=epoch)
+        with self._db:
+            for notice in pending:
+                table = _delivery_table(notice.get("kind"))
+                self._db.execute(
+                    f"""UPDATE {table} SET harness_state = 'failed'
+                        WHERE binding_scope = ? AND delivery_epoch = ? AND event_id = ?
+                        AND (harness_state IS NULL OR harness_state = 'waiting')""",
+                    (scope, epoch, notice["event_id"]),
+                )
+            self._db.execute(
+                """UPDATE room_control_notices SET harness_attempted = 1
+                   WHERE binding_scope = ? AND harness_attempted = 0""", (scope,),
             )
 
     def abandon_submitting(self, scope):

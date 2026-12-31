@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from ._binding_types import (
     BindingTransition,
@@ -61,6 +61,7 @@ from .wake_driver import (
     EditableBatchWakeDriver,
     OneShotBatchWakeDriver,
     QueueInspector,
+    StartupWakeDriver,
     TrackedWakeDriver,
     TurnInspector,
     WakeDriver,
@@ -100,6 +101,26 @@ _RELEASE_OFF = " Owner release is disabled, so contact support if the chat remai
 DEFAULT_REBIND_HOLD_SECONDS = 0.05
 BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
+
+
+@dataclass
+class _StartupWindow:
+    scope: str
+    epoch: int
+    start: float
+    due: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.advance(self.start)
+
+    @property
+    def deadline(self) -> float:
+        return self.start + 60
+
+    def advance(self, now: float) -> None:
+        # A slow response consumes any checks that fell due during the request.
+        self.due = next((self.start + offset for offset in (2, 6, 14, 29, 44, 59)
+                         if self.start + offset > now), self.deadline)
 
 
 @dataclass
@@ -168,6 +189,7 @@ class DeliveryManager:
         self._transport_ready = transport_ready
         self._clock = clock
         self._monotonic = monotonic
+        self._startup: WeakKeyDictionary[Lease, _StartupWindow] = WeakKeyDictionary()
         self._rebind_hold_seconds = rebind_hold_seconds
         self._scope_owners: dict[str, tuple[tuple[str, str], int]] = {}
         self._held_scopes: dict[str, int] = {}
@@ -1544,6 +1566,64 @@ class DeliveryManager:
                     self._handling_failures.pop(dispatch_key, None)
             return busy
 
+    def _startup_window(self, target: WakeTarget) -> _StartupWindow | None:
+        if target.lease is None:
+            return None
+        window = self._startup.get(target.lease)
+        if window and (window.scope, window.epoch) != (target.scope, target.binding_epoch):
+            self._startup.pop(target.lease)
+            return None
+        return window
+
+    def _expire_startup(self, target: WakeTarget) -> None:
+        """Settle the backlog together, including items beyond one delivery page."""
+        window = self._startup_window(target)
+        if window is None or self._monotonic() < window.deadline:
+            return
+        assert target.lease is not None
+        self._notices.expire_startup(target.scope, target.binding_epoch)
+        self._startup.pop(target.lease)
+        self._bindings.record_wake_outcome(target.identity, "failed")
+
+    async def _submit_startup(
+        self, target: WakeTarget, driver: StartupWakeDriver, kind: str, event_id: int,
+        text: str, can_write: Callable[[], bool],
+    ) -> str:
+        """The dispatch lock covers one attempt, never the pause between checks."""
+        lease = target.lease
+        assert lease is not None
+        window = self._startup_window(target)
+        if window and not window.due <= self._monotonic() < window.deadline:
+            return "busy"
+        self._mark_attempt(target, kind, event_id)
+        if kind == "control":
+            self._notices.mark_room_notice_attempted(target.scope, event_id)
+        accepted = await driver.submit_with_startup(
+            lease.address, lease.token, text, permitted=can_write,
+        )
+        if accepted == "starting":
+            # The bridge proved it never prompted. Only now undo the
+            # conservative pre-write mark, including for room notices.
+            if kind == "control":
+                self._notices.mark_room_notice_attempted(target.scope, event_id, attempted=False)
+            else:
+                self._notices.set_harness_state(
+                    target.scope, event_id, "waiting", epoch=target.binding_epoch, kind=kind,
+                )
+            now = self._monotonic()
+            if window is None:
+                window = _StartupWindow(target.scope, target.binding_epoch, now)
+                self._startup[lease] = window
+            else:
+                window.advance(now)
+            return "busy"
+        self._startup.pop(lease, None)
+        if accepted is False and not can_write():
+            return "waiting"
+        if accepted is None:
+            return "unknown"
+        return "submitted" if accepted else "failed"
+
     async def _submit(
         self,
         target: WakeTarget,
@@ -1566,6 +1646,10 @@ class DeliveryManager:
         async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
             if not can_write():
                 return "waiting"
+            if kind in ("mention", "dm", "control") and hasattr(driver, "submit_with_startup"):
+                return await self._submit_startup(
+                    target, cast(StartupWakeDriver, driver), kind, event_id, text, can_write,
+                )
             if getattr(driver, "delivery_mode", "steer") != "queue":
                 self._mark_attempt(target, kind, event_id)
                 if kind == "control":
@@ -1969,6 +2053,7 @@ class DeliveryManager:
                         else:
                             await session.harness_changed.wait()
                         continue
+                    self._expire_startup(actor)
                     await self.sync_notifications(session)
                     self._requeue_denied(session, scope, actor.binding_epoch)
                     busy = await self._settle_in_flight(session)
@@ -2034,6 +2119,23 @@ class DeliveryManager:
                         control_waiting = False
                     current = self._bindings.wake_target(session.identity)
                     lease = current.lease if current is not None else None
+                    window = self._startup_window(current) if current else None
+                    if window and lease is not None and not (busy or control_waiting or blocked):
+                        # All candidates were handled or withdrawn before the next check.
+                        self._startup.pop(lease, None)
+                        window = None
+                    if window:
+                        # Wait outside the dispatch lock. New arrivals can wake
+                        # this loop but cannot move the next check forward.
+                        now = self._monotonic()
+                        if now >= window.deadline:
+                            continue
+                        # A transient prerequisite failure can leave a due check unsent.
+                        delay = window.due - now if now < window.due else min(1, window.deadline - now)
+                        if delay > 0:
+                            with suppress(TimeoutError):
+                                await asyncio.wait_for(session.harness_changed.wait(), delay)
+                        continue
                     if lease is not None and (
                         busy or self._notices.dispatch_slot(lease.dispatch_key)
                     ):
