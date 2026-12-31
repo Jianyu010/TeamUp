@@ -271,17 +271,8 @@ class Supervisor:
                 _log("interrupted_missing_origin", number)
                 self._try_settle_interruption(task, number)
                 continue
-            if install != self.install_id or room != self.room or not is_uuid(lead):
-                continue
-            if not self.approvals:
-                if lead != self.lead:
-                    continue
-                # Switching to a direct grant must not bypass the old consent.
-                if grant != self.policy.digest and Approvals.has_consent(self.db, task):
-                    _log("interrupted_not_sent", number)
-                    self._try_settle_interruption(task, number)
-                    continue
-            pending.append((task, lead, number, kind, session, member, epoch, link, pid, started, state))
+            elif install == self.install_id and room == self.room and is_uuid(lead):
+                pending.append((task, lead, number, kind, session, member, epoch, link, pid, started, state))
         return pending
 
     def _interrupted_event(self, task, link, pid, started, state):
