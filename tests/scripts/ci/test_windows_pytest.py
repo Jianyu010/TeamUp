@@ -620,8 +620,8 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
         platform = "windows" if "runs-on: windows" in job else "linux"
         written[platform] += [f"outcomes/{artifact}/{file}" for file in files]
     assert sorted(needs) == sorted(writers)
-    # Both splits are expected: the worker tests in jobs of their own, and the cross-component
-    # tests in three parts. A workflow with either split missing fails here, not by a count.
+    # The splits are expected: the worker tests and the identity tests in jobs of their own, and
+    # the cross-component tests in three parts. A workflow with one of them missing fails here, not by a count.
     worker_files = sorted(
         path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/integration").glob("test_worker_*.py")
     )
@@ -632,7 +632,7 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
         )
     ]
     assert len(worker_jobs) >= 2, worker_jobs
-    for part in ("linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal"):
+    for part in ("linux-st-identity", "linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal"):
         assert part in writers, part
     assert "windows-st-cross" in writers
     assert sorted(linux.replace("\\", " ").split()) == sorted(written["linux"])

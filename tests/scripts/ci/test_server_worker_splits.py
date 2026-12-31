@@ -1,4 +1,4 @@
-"""The split of the Windows Server unit tests and of the Linux worker tests (#1045).
+"""The split of the Windows Server unit tests and of the Linux system tests (#1045, #1052).
 
 docs/ci/README.md, "Windows test runs", and docs/ci/contract.md, "Pull request Windows coverage".
 What a job runs is read from its command, so a new test file has to be in exactly one part,
@@ -22,10 +22,14 @@ from pathlib import Path
 import pytest
 from test_labels import _job_names
 from test_linux_st_workers_split import (
+    IDENTITY,
+    ROOTS,
+    SYSTEM,
     covers,
     is_worker,
     pytest_command,
     shell_ignored,
+    split_jobs,
     worker_jobs,
 )
 from test_linux_st_workers_split import (
@@ -94,8 +98,14 @@ def _server_parts() -> dict[str, unrun_tests.Run]:
 
 
 def _all_parts() -> list[str]:
-    """Every job of the two splits."""
-    return sorted({*_server_parts(), *worker_jobs(_jobs())})
+    """Every job of the splits."""
+    return sorted({*_server_parts(), *split_jobs(_jobs())})
+
+
+def _checked_by_coverage() -> list[str]:
+    """The parts whose results the coverage job checks itself (docs/ci/contract.md, "Split
+    jobs"). For the two system jobs the gate alone does it: each is a required check."""
+    return [name for name in _all_parts() if name not in (SYSTEM, IDENTITY)]
 
 
 def _former_server_files() -> set[str]:
@@ -228,7 +238,12 @@ def test_pytest_itself_collects_every_server_test_in_exactly_one_job():
     assert sorted(node for part in parts for node in part) == sorted(whole)
 
 
-# ---- the Linux worker tests -------------------------------------------------------------------
+# ---- the Linux system and worker tests --------------------------------------------------------
+
+
+def test_the_two_system_jobs_do_not_wait_for_each_other():
+    for name in (SYSTEM, IDENTITY):
+        assert not set(_needs(_jobs()[name])) & set(split_jobs(_jobs())), name
 
 
 def test_the_worker_tests_run_in_several_linux_jobs():
@@ -257,20 +272,17 @@ def test_the_shell_keeps_the_files_the_model_keeps():
         }, name
 
 
-def test_pytest_itself_collects_every_worker_test_in_exactly_one_job():
+def test_pytest_itself_collects_every_system_and_worker_test_in_exactly_one_job():
     """The same real collection as for the Server parts, with the shell's own expansion."""
     commands = []
-    for name in worker_jobs(_jobs()):
+    for name in split_jobs(_jobs()):
         run, = [run for run in unrun_tests.runs(f"  {_jobs()[name].lstrip()}") if run.kind == unrun_tests.PYTHON]
         commands.append((
             *(f"--ignore-glob={value}" if is_glob else f"--ignore={value}" for is_glob, value in run.ignored),
             *_shell_expanded(_jobs()[name]),
         ))
-    whole = tuple(sorted(
-        path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/integration").glob("test_worker_*.py")
-    ))
     with ThreadPoolExecutor(len(commands) + 1) as pool:
-        everything, *parts = pool.map(_collect, [whole, *commands])
+        everything, *parts = pool.map(_collect, [ROOTS, *commands])
     # Sorted lists, not sets: a test that two jobs run is an error too.
     assert sorted(node for part in parts for node in part) == sorted(everything)
 
@@ -280,25 +292,35 @@ def test_pytest_itself_collects_every_worker_test_in_exactly_one_job():
 
 @pytest.mark.parametrize("result", ["failure", "cancelled"], ids=["failed", "cancelled"])
 def test_coverage_and_gate_are_not_green_when_a_part_did_not_pass(result):
-    """docs/ci/contract.md, "Split jobs": a failed part fails coverage even if it uploaded
-    readable outcomes. A cancelled part leaves coverage without a verdict, and the gate reads
+    """docs/ci/contract.md, "Split jobs": a failed part named there fails coverage even if it
+    uploaded readable outcomes, and the gate blocks on every part. A cancelled part leaves coverage without a verdict, and the gate reads
     its own latest run as cancelled."""
     coverage = _jobs()["windows-coverage"]
     needs = _needs(coverage)
     for name in _all_parts():
         assert name in needs, name
         results = {need: "success" for need in needs} | {name: result}
-        assert _conclusion(coverage, "pull_request", False, results) != "success", name
+        if result == "cancelled" or name in _checked_by_coverage():
+            assert _conclusion(coverage, "pull_request", False, results) != "success", name
         assert _problems({name: result}), name
 
 
 def test_a_skipped_part_leaves_coverage_without_a_verdict():
-    """The gate's own rule for a skipped check is test_gate.py's; coverage must not start."""
-    coverage = _jobs()["windows-coverage"]
+    """Coverage must not start, and a commit whose only result for a part is a skip is not
+    green. The gate's own rule for a skipped check is test_gate.py's."""
+    jobs = _jobs()
+    coverage = jobs["windows-coverage"]
+    required = gate.load_policy()["required_checks"]
     needs = _needs(coverage)
     for name in _all_parts():
         results = {need: "success" for need in needs} | {name: "skipped"}
         assert _starts(coverage, "pull_request", False, results) is False, name
+        runs = [
+            {"id": number, "name": _key(job, "name"), "workflow": "pr.yml", "status": "completed",
+             "conclusion": "skipped" if key == name else "success", "started_at": "2026-12-31T10:00:00Z"}
+            for number, (key, job) in enumerate(jobs.items())
+        ]
+        assert gate.tier1_problems(runs, required), name
 
 
 def test_a_part_missing_from_the_workflow_is_not_green():
@@ -312,7 +334,8 @@ def test_a_part_missing_from_the_workflow_is_not_green():
         head = re.sub(rf"(?<=[\[ ]){re.escape(name)}(?=[,\]])", "", head)
         broken["windows-coverage"] = head + "\n    steps:" + body
         results = {need: "success" for need in _needs(broken["windows-coverage"])}
-        assert _conclusion(broken["windows-coverage"], "pull_request", False, results) != "success", name
+        if name in _checked_by_coverage():
+            assert _conclusion(broken["windows-coverage"], "pull_request", False, results) != "success", name
         runs = [
             {"id": number, "name": _key(job, "name"), "workflow": "pr.yml", "status": "completed",
              "conclusion": "success", "started_at": "2026-12-31T10:00:00Z"}
