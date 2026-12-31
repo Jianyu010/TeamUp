@@ -567,8 +567,11 @@ def test_two_chats_after_a_retired_pin_are_two_new_members(world, entry, old_set
 
 
 @pytest.mark.parametrize("pin", ["live", "retired"])
-@pytest.mark.parametrize("lacks", ["command", "TEAMUP_SOCKET", "TEAMUP_BINDING_KEY", "connection"])
-def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, pin):
+@pytest.mark.parametrize(("lacks", "old_setting"), [
+    ("command", {}), ("command", {"perChat": True}),
+    ("TEAMUP_SOCKET", {}), ("TEAMUP_BINDING_KEY", {}), ("connection", {}),
+], ids=["command", "command-perChat-on", "TEAMUP_SOCKET", "TEAMUP_BINDING_KEY", "connection"])
+def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, old_setting, pin):
     """Only a row without any connection leaves the entry alone. Every other one was meant to be set up."""
     async def scenario(here):
         pinned, other = chats(2)
@@ -576,7 +579,7 @@ def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, pin):
         row = here.row()
         gone = {"command": ["command"], "connection": here.connection()}.get(lacks, [lacks])
         row["env"] = {name: value for name, value in row["env"].items() if name not in gone}
-        row = {name: value for name, value in row.items() if name not in gone}
+        row = {name: value for name, value in row.items() if name not in gone} | old_setting
         empty = here.directory / "path"  # So that the default command never finds a teamup-mcp of this computer.
         empty.mkdir()
         with here.dsh.daemon():

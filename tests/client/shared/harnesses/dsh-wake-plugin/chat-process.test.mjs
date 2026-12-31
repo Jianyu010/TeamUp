@@ -282,7 +282,12 @@ for (const old of [{}, { perChat: true }]) {
     const host = await start(t, { plugin: row, shared: { teamup: sharedEntry(shared) } });
     const logged = host.logs.length;
     await host.chat(A);
-    await until(() => host.logs.length > logged, 'the reason in the log');
+    // Which program did not start, and that it failed rather than took too long.
+    const reason = () => ownLines({ logs: host.logs.slice(logged) }).filter((line) => /teamup-mcp/.test(line) && /fail/i.test(line));
+    await until(() => reason().length > 0, 'the failed launch of teamup-mcp in the log');
+    await delay(300);
+    assert.equal(reason().length, 1, host.logs.join('\n'));
+    assert.doesNotMatch(reason()[0], /time.?out|time limit|too long/i);
     assert.deepEqual(host.ownTools(A), {});
     for (const chat of [A, null]) refused(await host.callNamed(chat, sharedName('teamup_register')));
     assert.deepEqual([...script.events('start'), ...shared.events('call')], []);
