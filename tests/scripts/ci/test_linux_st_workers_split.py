@@ -137,6 +137,25 @@ def test_every_system_test_file_runs_in_exactly_one_job():
     assert not twice, f"in several jobs: {twice}"
 
 
+def worker_files_of(label: str) -> set[str]:
+    """The worker files, with those that do not exist yet, that the job with this label runs."""
+    (job,) = [job for job in jobs().values() if re.search(rf"(?m)^    name: {re.escape(label)}$", job)]
+    command, ignored = pytest_command(job), tuple(shell_ignored(job))
+    return {file for file in set(test_files()) | NEW if is_worker(file) and covers(command, file, ignored)}
+
+
+def test_the_slow_mention_cases_have_a_job_of_their_own():
+    """Its 27 cases take most of ten minutes (#1055). Every split that runs each file once passes
+    the check above, also one that puts them back into the job for all other files."""
+    slow = "tests/integration/test_worker_early_mentions.py"
+    assert (ROOT / slow).is_file()
+    assert worker_files_of("3 · Linux ST · Workers · Mentions") == {slow}
+    rest = worker_files_of("3 · Linux ST · Workers")
+    assert slow not in rest
+    # The first comes with #1060; the second stands for any new file.
+    assert {"tests/integration/test_worker_background.py", "tests/integration/test_worker_new.py"} <= rest
+
+
 def test_every_path_and_exclusion_of_these_jobs_names_an_existing_file():
     """A typing error made in both jobs leaves the real file in the remainder job, so the check
     above stays green while the identity job asks pytest for a file that does not exist."""
@@ -261,3 +280,24 @@ def test_the_identity_split_checks_fail_when_the_workflow_is_broken(breakage, mo
     if breakage.startswith("typing_error"):
         with pytest.raises(AssertionError, match="nothing is named"):
             test_every_path_and_exclusion_of_these_jobs_names_an_existing_file()
+
+
+@pytest.mark.parametrize("breakage", ["swapped", "a_later_file"])
+def test_the_check_of_the_slow_cases_fails_when_their_job_changes(breakage, monkeypatch):
+    """Each of these still runs every file exactly once, so only that check can notice."""
+    real = jobs()
+    slow = "tests/integration/test_worker_early_mentions.py"
+    (own,) = [name for name in worker_jobs(real) if slow in pytest_command(real[name]).split()]
+    (rest,) = [name for name in worker_jobs(real) if shell_ignored(real[name])]
+    other = "tests/integration/test_worker_" + ("background.py" if breakage == "a_later_file" else "memory.py")
+    broken = dict(real)
+    for name in (own, rest):
+        assert broken[name].count(slow) == 1, name
+        if breakage == "swapped":
+            broken[name] = broken[name].replace(slow, other)
+        else:
+            broken[name] = broken[name].replace(slow, f"{slow}{':' if name == rest else ' '}{other}")
+    monkeypatch.setitem(globals(), "jobs", lambda: broken)
+    test_every_system_test_file_runs_in_exactly_one_job()
+    with pytest.raises(AssertionError):
+        test_the_slow_mention_cases_have_a_job_of_their_own()
