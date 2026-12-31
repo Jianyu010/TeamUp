@@ -61,6 +61,25 @@ asyncio.sleep = shorter
 _STREAM = re.compile(rb"^GET \S*/events[ ?]")
 
 
+def _pieces(source):
+    while data := source.recv(65536):
+        yield data
+
+
+def _requests(source):
+    """Whole requests, however the network cuts them up. The Client gives every body a length."""
+    data = b""
+    for piece in _pieces(source):
+        data += piece
+        while (end := data.find(b"\r\n\r\n") + 4) > 3:
+            length = re.search(rb"\r\ncontent-length: *(\d+)", data[:end], re.IGNORECASE)
+            end += int(length[1]) if length else 0
+            if len(data) < end:
+                break
+            yield data[:end]
+            data = data[end:]
+
+
 class Relay:
     """Stands at the Server's address and passes everything on, except what a test takes away."""
 
@@ -80,6 +99,7 @@ class Relay:
         self.spoiled = None  # The first line of that request.
         self.reads, self.dropped = [], 0  # The first line of each request that went through.
         self.notices = 0  # How often a Client tried to send one.
+        self.lost = 0  # How often one, or its answer, really got lost.
         self.up()
 
     def up(self):
@@ -135,23 +155,29 @@ class Relay:
                     far.close()
                     return
                 self.pairs.add(pair)
-            for source, target, forward in ((near, far, self._request), (far, near, self._answer)):
-                threading.Thread(target=self._pump, args=(pair, state, source, target, forward), daemon=True).start()
+            for source, target, read, forward in (
+                (near, far, _requests, self._request), (far, near, _pieces, self._answer),
+            ):
+                threading.Thread(
+                    target=self._pump, args=(pair, state, read(source), target, forward), daemon=True).start()
 
     def _pump(self, pair, state, source, target, forward):
         try:
-            while (data := source.recv(65536)) and forward(pair, state, target, data):
-                pass
+            for data in source:
+                if not forward(pair, state, target, data):
+                    break
         except OSError:
             pass
         self._end(pair)
 
     def _request(self, pair, state, target, data):
         if NOTICE in data:
+            lose = self.lose
             self.notices += 1
-            if self.lose == "request":
+            if lose == "request":
+                self.lost += 1
                 return False
-            state["lost"] = self.lose == "answer"
+            state["lost"] = lose == "answer"
         if _STREAM.search(data):
             self.streams.add(pair)
         if self.swallow and self.swallow.search(data):
@@ -177,6 +203,7 @@ class Relay:
 
     def _answer(self, pair, state, target, data):
         if state["lost"]:
+            self.lost += 1
             return False
         if state["last"]:
             # Nobody is there any more before the Client has read this answer, and the header
@@ -491,7 +518,7 @@ def test_a_notice_lost_on_its_way_arrives_exactly_once(lab, relay, turn, lost): 
             time.sleep(1.5)
             relay.up()
         else:
-            wait_until(lambda: relay.notices)
+            wait_until(lambda: relay.lost)
             relay.lose = None
         wait_until(lambda: room(lab) and notices(lab, task) == [key], 40)
         mentioned = sent(lab, task)[key]["mention_member_id"]
