@@ -1048,9 +1048,10 @@ def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, t
 
 
 def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(lab, two, relay):  # noqa: F811
-    """The Client is killed after it took up an answer and before a process exists.
+    """An older Client was killed after it took up an answer and before a process existed.
 
-    Nobody can know whether that answer was sent, so the lead gets no message about it.
+    Nobody can know whether that answer was sent, so the lead gets no message about it. A Client
+    since #1057 writes `running` only together with the process, so the test writes the old mark.
     """
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
@@ -1058,9 +1059,10 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         others = interrupted_answer(lab, codex, other, "other")
         relay.swallow = task_read(stuck)  # The last thing the worker reads before it starts a process.
         stale = ask(lab, stuck, "stale")
-        wait_until(lambda: marks(lab, stuck)[stale] == "running")
         assert relay.swallowed.wait(15)
         kill_client(proc, [codex])
+    with journal(lab) as db:
+        db.execute("UPDATE replies SET state='running' WHERE event=?", (stale,))
     assert marks(lab, stuck) == {stale: "running"} and launched(lab, stuck)["pid"] is None
     with journal(lab) as db:
         db.execute(f"CREATE TRIGGER refuse BEFORE UPDATE ON replies WHEN OLD.task='{stuck['task_id']}' "
@@ -1081,7 +1083,8 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
         wait_until(lambda: marks(lab, stuck) == {stale: "blocked", queued: "sent"})
         assert said(lab, "writable").count((RETIRED, stuck["task_number"], None)) == 1
-        assert f"wake-{stale}" not in sent(lab, stuck) and notices(lab, stuck) == []
+        assert_no_notice_while(lab, 2, stuck)
+        assert f"wake-{stale}" not in sent(lab, stuck)
         assert notices(lab, other) == [f"wake-{others}"]
         assert_nothing_ran_again(lab, "writable", {dsh: 3, codex: 4})
 
