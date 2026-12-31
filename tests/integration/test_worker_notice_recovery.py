@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import sqlite3
@@ -20,7 +21,7 @@ import time
 from contextlib import closing, contextmanager
 
 import pytest
-from teamup_client.ipc import ClientError, call
+from teamup_client.ipc import ClientError, call, review_worker_request, share_workers
 from test_loop import (
     available_port,
     client_is_ready,
@@ -1196,3 +1197,131 @@ def test_a_version_that_records_no_process_ran_in_between(lab):  # noqa: F811
         assert set(states) - about_a, f"nothing says that an answer was given up: {states}"
         assert_redacted(lab, "back", linked["pid"])
         assert_nothing_ran_again(lab, "back", {dsh: 3})
+
+
+# --- a consent belongs to the grant it was given for -----------------------------------------------
+
+
+# The trusted interactive session that approves a request: a second session of this Client.
+RECEIVER = {"kind": "codex", "id": "test-agent"}
+
+
+async def once(prompt):
+    return "once"
+
+
+async def dsh_only(prompt):
+    return ["dsh"]
+
+
+@contextmanager
+def lead_daemon(lab):  # noqa: F811
+    """The lead's own Client, for the calls that need one: registering a session, issuing a grant."""
+    lab.dev.socket_path.unlink(missing_ok=True)
+    with lab.dev.daemon():
+        yield
+
+
+def receiver_session(lab):  # noqa: F811
+    """A second session of this Client, in the room: the receiver of an --ask or --on-join grant."""
+    config = json.loads(lab.dev.config_path.read_text())
+    key = secrets.token_urlsafe(32)
+    config["bindings"].append({
+        "harness_instance_id": "target", "session_key": RECEIVER["id"], "binding_key": key,
+        "member_token": secrets.token_urlsafe(32), "harness": RECEIVER["kind"],
+    })
+    lab.dev.config_path.write_text(json.dumps(config))
+    with lead_daemon(lab):
+        room = asyncio.run(call(lab.dev.socket_path, lab.dev.binding_key, "list_rooms", {}))["rooms"][0]["room_id"]
+        member = asyncio.run(call(lab.dev.socket_path, key, "register", {
+            "name": "Receiver", "description": "Approves worker requests in this test."}))
+        asyncio.run(call(lab.dev.socket_path, key, "join_room", {
+            "room_id": room, "client_request_id": "join-receiver"}))
+        board = asyncio.run(call(lab.dev.socket_path, key, "get_board", {"room_id": room}))
+        asyncio.run(call(lab.dev.socket_path, key, "ack_board", {"room_id": room, "version": board["version"]}))
+    return key, member["member_id"], room
+
+
+def grant(lab, room, mode, quota):  # noqa: F811
+    """A grant of this installation for the receiver, with --ask or --on-join and this quota."""
+    lab.policy.unlink(missing_ok=True)
+    subprocess.run(
+        [sys.executable, "-m", "teamup_client.main", "workers", "authorize",
+         "--config", lab.dev.config_path, {"ask": "--ask", "on_join": "--on-join"}[mode],
+         "--receiver", "target", RECEIVER["id"], "--install", "workers",
+         "--room", room, "--workspace", lab.root / "workspace", "--quota", str(quota),
+         "--homes", lab.root, "--allow", "dsh", "--output", lab.policy],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH, "PATH": str(lab.root / "bin")},
+                        home=lab.dev.config_path.parent),
+        stdout=subprocess.DEVNULL, timeout=30, check=True,
+    )
+
+
+def until_available(ask):
+    """The receiver's answer, once the Client has a request to show."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return ask()
+        except ClientError as exc:
+            assert exc.code == "unavailable", exc
+            assert time.monotonic() < deadline, "the receiver was never asked"
+            time.sleep(0.1)
+
+
+def approved_interruption(lab, mode):  # noqa: F811
+    """A first turn that the receiver approved and that the end of its Client interrupted."""
+    key, member, room = receiver_session(lab)
+    with lead_daemon(lab):
+        grant(lab, room, mode, 1)
+    dsh = lab.root / "dsh"
+    (dsh / "hold").write_text("2")
+    with client(lab, "before") as proc:
+        if mode == "ask":
+            task = lab.call("create_task", title=f"[ask:dsh@{member}] Review",
+                            description="test task marker", client_task_id=secrets.token_hex(8))
+            assert until_available(lambda: asyncio.run(review_worker_request(
+                lab.dev.socket_path, key, RECEIVER, room, task["task_id"], once))) == {"state": "reserved"}
+        else:
+            assert until_available(lambda: asyncio.run(share_workers(
+                lab.dev.socket_path, key, RECEIVER, room, dsh_only, automatic=False)))["state"] == "shared"
+            (offer,) = lab.call("list_worker_offers")["offers"]
+            task = lab.call("create_task", title=f"[auto:dsh@{offer['offer_id']}] Review",
+                            description="test task marker", client_task_id=secrets.token_hex(8))
+        held(dsh)
+        kill_client(proc, [dsh])
+    return task, room
+
+
+def test_an_on_join_consent_of_the_same_grant_gives_one_notice(lab):  # noqa: F811
+    """The consent the receiver gave for this grant still holds: the lead is told once."""
+    task, _room = approved_interruption(lab, "on_join")
+    dsh = lab.root / "dsh"
+    pid = launched(lab, task)["pid"]
+    assert pid
+    with client(lab, "after"):
+        wait_until(lambda: notices(lab, task) == [f"worker-{task['task_id']}"])
+        assert sent(lab, task)[f"worker-{task['task_id']}"]["mention_member_id"] == lab.leader
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert turns(dsh) == 2
+        assert_redacted(lab, "after", pid)
+
+
+@pytest.mark.parametrize("mode", ["ask", "on_join"])
+def test_a_consent_of_another_grant_gives_no_notice(lab, mode):  # noqa: F811
+    """A consent is not carried over to another grant, also not for the notice. A new grant of
+    the same installation, room and lead with another quota: nothing is sent, the entry is
+    settled, and one redacted line is written to stderr."""
+    task, room = approved_interruption(lab, mode)
+    dsh = lab.root / "dsh"
+    pid = launched(lab, task)["pid"]
+    assert pid
+    with lead_daemon(lab):
+        grant(lab, room, mode, 2)
+    with client(lab, "after"):
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert_no_notice_while(lab, 2, task)
+        assert turns(dsh) == 2
+        lines = [row for row in said(lab, "after") if "interrupt" in row[0]]
+        assert len(lines) == 1, lines
+        assert_redacted(lab, "after", pid)
