@@ -402,6 +402,63 @@ test("a write refused for a revoked session has Workspace clear the views at onc
     assert.equal(delays.includes(0), true, "the next Workspace poll has to run now");
 })(), "a write refused for a revoked session has Workspace clear the views at once"));
 
+// #1020 F6: the box shows the setting that the Client has saved, never a guess. ``client``
+// holds the saved value, says how it answers a change, and whether it can still be read.
+async function changeOwnerRelease(client) {
+  installDom();
+  document.getElementById("stage").hidden = true;  // as the page starts
+  const asked = [];
+  const {refresh, get} = await loadConsole((path, init) => {
+    if (path === "/api/workspace") return liveWorkspace();
+    if (path !== "/api/codex-owner-release") return {};
+    if (init.method === "POST") {
+      asked.push(JSON.parse(init.body));
+      return client.change(asked.at(-1).enabled);
+    }
+    if (client.unreadable) throw new TypeError("connection lost");
+    return {state: "ready", enabled: client.saved};
+  });
+  await refresh();
+  await flush();
+  const box = get("codex-owner-release");
+  assert.equal(get("release-option").hidden, false);
+  assert.equal(box.checked, client.saved);
+  const wanted = !client.saved;
+  box.checked = wanted;
+  box.fire("change");
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [{enabled: wanted}]);
+  assert.equal(get("login-preference-status").hidden, false, "the owner is told nothing");
+  assert.equal(box.disabled, false);
+  return {box, shown: !get("release-option").hidden};
+}
+
+for (const saved of [true, false]) {
+  const before = saved ? "on" : "off";
+  const after = saved ? "off" : "on";
+  for (const [name, change] of [
+    [`a refused change leaves owner release shown as ${before}`,
+      () => () => ({httpStatus: 503, body: {state: "unavailable"}})],
+    [`owner release is shown as ${after} when only the answer to the change was lost`,
+      (client) => (enabled) => { client.saved = enabled; throw new TypeError("connection lost"); }],
+  ]) {
+    test(name, async () => within((async () => {
+      const client = {saved};
+      client.change = change(client);
+      const {box, shown} = await changeOwnerRelease(client);
+      assert.equal(shown, true);
+      assert.equal(box.checked, client.saved, "the box shows a value that the Client has not saved");
+    })(), name));
+  }
+}
+
+test("owner release is hidden when nobody knows whether the change was saved", async () => within((async () => {
+  const client = {saved: true};
+  client.change = () => { client.unreadable = true; throw new TypeError("connection lost"); };
+  assert.equal((await changeOwnerRelease(client)).shown, false, "the box shows an unknown value");
+})(), "an unknown owner release setting"));
+
 // The Board editor on Native: each outcome of a publication, as the page shows it.
 async function openBoardEditor(publish) {
   installDom();
