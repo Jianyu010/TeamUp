@@ -803,7 +803,8 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  # Keep both selections complementary in the main and excluded steps (#1031).
+  # Match top-level prefixes, including directories. A .py suffix here would let
+  # pytest ignore nested files that Bash never selects for Identity (#1031).
   windows-st:
     name: 3 · Windows ST
     needs: [lint, architecture]
@@ -839,14 +840,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st.jsonl \
-            --ignore-glob='tests/integration/test_dsh_*.py' --ignore-glob='tests/integration/test_member_origin_*.py' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
+            --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st.excluded.jsonl --ignore-glob='tests/integration/test_dsh_*.py' --ignore-glob='tests/integration/test_member_origin_*.py' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
+            --out results/windows-st.excluded.jsonl --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -902,14 +903,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-st-identity.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-identity.jsonl \
-            tests/integration/test_dsh_*.py tests/integration/test_member_origin_*.py 2>&1 | tee results/windows-st-identity.log
+            tests/integration/test_dsh_* tests/integration/test_member_origin_* 2>&1 | tee results/windows-st-identity.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st-identity.excluded.jsonl tests/integration/test_dsh_*.py tests/integration/test_member_origin_*.py 2>&1 | tee results/windows-st-identity.excluded.log
+            --out results/windows-st-identity.excluded.jsonl tests/integration/test_dsh_* tests/integration/test_member_origin_* 2>&1 | tee results/windows-st-identity.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
