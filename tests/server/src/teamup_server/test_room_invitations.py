@@ -6,6 +6,8 @@ import pytest
 from teamup_server.collaboration import Collaboration, CollaborationError
 from test_contract import KEYS, credential
 
+from tests._same_account import answered_no
+
 
 @pytest.fixture
 def team(tmp_path):
@@ -72,10 +74,10 @@ def test_invitation_uses_the_private_dm_and_requests_a_deliberate_join(team):
         assert collaboration.inbox(token, 0, 50, ("dm",)) == []
     with pytest.raises(CollaborationError, match="not_found"):
         collaboration.dm_history(observer_token, dm_id, 0, 50)
-    assert collaboration.dm_history(peer_token, dm_id, 0, 50)["messages"] == [
+    assert collaboration.dm_history(peer_token, dm_id, 0, 50)["messages"] == answered_no(
         legacy,
         dm_fields,
-    ]
+    )
     assert collaboration.list_rooms(peer_token) == []
     with pytest.raises(CollaborationError, match="not_found"):
         collaboration.read_board(peer_token, room_id)

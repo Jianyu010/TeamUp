@@ -5,6 +5,7 @@ import sys
 from contextlib import closing
 from uuid import uuid4
 
+from tests._same_account import answered_no
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import Api, Server, allow, new_secret
@@ -79,9 +80,9 @@ def test_voluntary_session_handoff_and_owner_override(ws):
             assert (
                 bound["cooldown_remaining_seconds"] == 0 and not bound["wake_connected"]
             )
-            assert (await second("read_messages", room_id=room))["messages"] == [
+            assert (await second("read_messages", room_id=room))["messages"] == answered_no(
                 message
-            ]
+            )
             assert (await second("connect_wake"))["wake_connected"] is True
 
             forced = await first("connect_binding", member_id=mid, force=True)

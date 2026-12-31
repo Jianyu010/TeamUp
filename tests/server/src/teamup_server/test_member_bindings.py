@@ -24,6 +24,8 @@ from test_contract import (
 )
 from test_server_accounts import PASSWORD, bind, login_token
 
+from tests._same_account import answered_no
+
 
 @pytest.fixture
 def deployment(tmp_path):
@@ -1373,6 +1375,6 @@ def test_source_purged_before_migration_preserves_only_legacy_retry_evidence(
             404,
             "not_found",
         )
-        assert get(client, "target", f"{path}/messages").json()["messages"] == [
+        assert get(client, "target", f"{path}/messages").json()["messages"] == answered_no(
             retained
-        ]
+        )

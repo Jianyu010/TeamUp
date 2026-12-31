@@ -1432,6 +1432,16 @@ BRANCH_OVERRIDE_SUCCESS = (
 )
 OVERRIDE_PENDING = f"`{LABEL}`: "
 BASE_CHANGED = "the PR's base changed; push to run tier 1 again"
+# Every green `merge-gate` description, in one place. A base change judged another diff (CI and
+# the review do not re-run on `edited`), so `guard` takes each of them back to pending and the
+# sweep judges each again. One list for both, so a new kind of green can't be forgotten in one.
+GREEN_DESCRIPTIONS = (
+    AUTO_SUCCESS,
+    FORK_SUCCESS,
+    BRANCH_SUCCESS,
+    OVERRIDE_SUCCESS,
+    BRANCH_OVERRIDE_SUCCESS,
+)
 # The sweep's job has 5 minutes and its script fetch may take 2: no PR is started after
 # SWEEP_BUDGET_S, and no API call is made after SWEEP_BUDGET_S + SWEEP_GRACE_S (150 s < 180 s).
 SWEEP_BUDGET_S = 120.0
@@ -1478,9 +1488,7 @@ def sweep(
                 if tier1_workflow_failed(gh, sha):
                     continue
             elif ready or not (
-                description
-                in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS)
-                or description.startswith(AUTO_PENDING)
+                description in GREEN_DESCRIPTIONS or description.startswith(AUTO_PENDING)
             ):
                 continue
             auto(gh, int(pull["number"]), required, run_url, wait=False)
@@ -1688,8 +1696,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
         # blocks the merge and stays.
         if (
             "base" in (event.get("changes") or {})
-            and gh.gate_description(sha)
-            in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS)
+            and gh.gate_description(sha) in GREEN_DESCRIPTIONS
         ):
             gh.status(sha, "pending", f"{AUTO_PENDING}{BASE_CHANGED}", run_url)
             # revoke may have failed the gate between the read and this write; a failed tier-1

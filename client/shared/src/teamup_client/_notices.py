@@ -310,6 +310,34 @@ class NoticeStore:
                     PRIMARY KEY (harness_instance_id, session_key)
                 ) WITHOUT ROWID
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_proofs (
+                    harness_instance_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS session_proofs_state AFTER UPDATE OF state ON sessions
+                BEGIN
+                    DELETE FROM session_proofs
+                    WHERE harness_instance_id = OLD.harness_instance_id
+                      AND session_key = OLD.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS session_proofs_gone AFTER DELETE ON sessions
+                BEGIN
+                    DELETE FROM session_proofs
+                    WHERE harness_instance_id = OLD.harness_instance_id
+                      AND session_key = OLD.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS worker_installations (
+                    harness_instance_id TEXT PRIMARY KEY
+                ) WITHOUT ROWID
+            """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
             if "harness" not in columns:
                 db.execute("ALTER TABLE sessions ADD COLUMN harness TEXT")
@@ -1952,7 +1980,41 @@ class NoticeStore:
                 (harness, harness_instance_id, session_key),
             )
 
-    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None):
+    def remember_worker_history(self, pairs: set[tuple[str, str]]) -> None:
+        """Older journals lack the installation. Only a unique exact match is evidence."""
+        if not pairs:
+            return
+        with self._db:
+            self._db.execute("""
+                WITH history AS (
+                    SELECT harness_instance_id, session_key, member_id FROM session_member_bindings
+                    UNION
+                    SELECT harness_instance_id, session_key, member_id FROM retired_sessions
+                )
+                INSERT OR IGNORE INTO worker_installations (harness_instance_id)
+                SELECT MIN(harness_instance_id) FROM history
+                WHERE (session_key, member_id) IN (
+                    SELECT value ->> 0, value ->> 1 FROM json_each(?)
+                )
+                GROUP BY session_key, member_id HAVING COUNT(*) = 1
+            """, (json.dumps(list(pairs)),))
+
+    def reserve_worker_installation(self, install: str) -> None:
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO worker_installations VALUES (?)", (install,))
+
+    def worker_installation(self, install: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM worker_installations WHERE harness_instance_id = ?", (install,)
+        ).fetchone() is not None
+
+    def session_proof(self, install: str, session: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM session_proofs WHERE harness_instance_id = ? AND session_key = ?",
+            (install, session),
+        ).fetchone() is not None
+
+    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None, owner_decision=False):
         with self._db:
             pending = self._db.execute(
                 "SELECT member_token FROM sessions WHERE harness_instance_id = ? "
@@ -1978,6 +2040,12 @@ class NoticeStore:
                 "WHERE harness_instance_id = ?2 AND session_key = ?3",
                 (state, harness_instance_id, session_key),
             )
+            if result.rowcount and owner_decision and state == "approved":
+                if self.worker_installation(harness_instance_id):
+                    raise sqlite3.IntegrityError("Installation reserved for workers")
+                self._db.execute(
+                    "INSERT INTO session_proofs VALUES (?, ?)", (harness_instance_id, session_key)
+                )
         return result.rowcount == 1
 
     def sessions_owing_release(self):
