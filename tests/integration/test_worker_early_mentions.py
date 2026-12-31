@@ -624,10 +624,11 @@ def test_a_refused_message_about_the_end_is_not_sent_again(lab, reads, relay, li
     assert relay.notices == 1
 
 
-@pytest.mark.parametrize("withdrawn", ["policy", "membership"])
+@pytest.mark.parametrize("withdrawn", ["policy", "membership", "task"])
 def test_permission_withdrawn_after_a_lost_message_ends_the_retries(
         lab, reads, relay, limits, monkeypatch, withdrawn):
-    """The message got lost. Before each new try the Client asks again whether it may send it."""
+    """The message got lost. Before each new try the Client asks again whether it may send it:
+    the policy, the member and the open task."""
     monkeypatch.setattr(recovery, "NOTICE", b"will not answer this mention")
     policy = lab.policy.read_bytes()
     with expired(lab, reads, limits) as (task, message, before):
@@ -638,6 +639,8 @@ def test_permission_withdrawn_after_a_lost_message_ends_the_retries(
         if withdrawn == "policy":
             lab.policy.unlink()
             wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
+        elif withdrawn == "task":
+            lab.call("finish_task", task_id=task["task_id"])
         else:
             worker = launched(lab, task)["member"]
             with closing(sqlite3.connect(lab.db)) as db:  # The Server's own record of it.
