@@ -1644,6 +1644,7 @@ def test_handling_during_recovery_beats_an_older_server_page(tmp_path, already_c
         rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
         snap = {
             "kind": "mention",
+            "wake_taken": False,
             "event_id": 21,
             "message": {**notice(21), "text": "ping"},
         }
