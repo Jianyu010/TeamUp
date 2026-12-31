@@ -555,7 +555,8 @@ def test_check_runs_are_tagged_with_their_workflow(
                     "check_runs": [
                         {"name": "hygiene", "check_suite": {"id": 5}},
                         {"name": "other", "check_suite": {"id": 6}},
-                    ]
+                    ],
+                    "total_count": 2,
                 }
             if path.startswith(f"/actions/runs?head_sha={SHA}"):
                 if "page=1" not in path:
@@ -2116,7 +2117,10 @@ def _filler(count: int, first: int = 0) -> list[dict[str, Any]]:
 
 class PagedGitHub(FakeGitHub):
     """Serves ``/commits/{sha}/check-runs`` page by page; ``unreadable_from`` fails that page
-    and every page after it. ``check_reads`` records each page the gate asked for."""
+    and every page after it. ``check_reads`` records each page the gate asked for.
+
+    Like GitHub, it names the number of runs in ``total_count`` on every page. ``totals`` gives
+    other numbers, and ``leave_out_total`` answers without the field."""
 
     def __init__(
         self,
@@ -2124,13 +2128,16 @@ class PagedGitHub(FakeGitHub):
         unreadable_from: int | None = None,
         pull: dict[str, Any] | None = None,
         totals: list[Any] | None = None,
+        leave_out_total: bool = False,
     ) -> None:
         super().__init__(pull)
         self.pages_of_runs = pages  # not `pages`: that name is the real GitHub method under test
         self.unreadable_from = unreadable_from
-        self.totals = totals  # the ``total_count`` GitHub advertises on each page, when given
         self.check_reads: list[int] = []
         self.runs = [run for page in pages for run in page]
+        # The ``total_count`` GitHub advertises on each page.
+        self.totals = [len(self.runs)] if totals is None else totals
+        self.leave_out_total = leave_out_total
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return GitHub.check_runs(self, sha)  # the fetch under test, not the canned list
@@ -2146,7 +2153,7 @@ class PagedGitHub(FakeGitHub):
         answer: dict[str, Any] = {
             "check_runs": self.pages_of_runs[page - 1] if page <= len(self.pages_of_runs) else []
         }
-        if self.totals is not None:
+        if not self.leave_out_total:
             answer["total_count"] = self.totals[min(page, len(self.totals)) - 1]
         return answer
 
@@ -2189,7 +2196,7 @@ def test_a_required_check_that_failed_on_the_second_page_removes_ready() -> None
 
 def test_an_unreadable_second_page_keeps_the_gate_pending() -> None:
     """Page one is green and page two cannot be read: the list is not complete, so no success."""
-    gh = PagedGitHub([_filler(98) + list(GREEN), []], unreadable_from=2)
+    gh = PagedGitHub([_filler(98) + list(GREEN), []], unreadable_from=2, totals=[120])
     with suppress(urllib.error.URLError):  # the gate may raise instead of posting
         auto(gh, 7, REQUIRED, "run")
     assert all(state == "pending" for _, state, _ in gh.posted)
@@ -2225,7 +2232,7 @@ def test_an_unreadable_second_page_keeps_the_gate_pending_and_ready_in_place() -
     """The Lab lead's decision for #968: a page that cannot be read is no reason to remove
     `ready`. The gate stays pending and the label stays until the list can be read again."""
     gh = PagedGitHub(
-        [_filler(98) + list(GREEN), []], unreadable_from=2,
+        [_filler(98) + list(GREEN), []], unreadable_from=2, totals=[120],
         pull={"labels": [{"name": LABEL}]},
     )
     gh.review_list, gh.review_run_list = [], []
@@ -2441,19 +2448,22 @@ def test_an_automatic_base_change_makes_earlier_evidence_stale() -> None:
 
 def test_a_check_runs_page_without_total_count_is_refused_even_when_it_looks_complete() -> None:
     """F9: without ``total_count`` a short page cannot prove that nothing is missing."""
-    gh = PagedGitHub([list(GREEN)])
+    gh = PagedGitHub([list(GREEN)], leave_out_total=True)
     with pytest.raises(urllib.error.URLError):
         gh.check_runs(SHA)
 
 
 def test_a_failing_required_check_cannot_get_lost_behind_a_page_without_total_count() -> None:
     """Page one lists a passing check and carries no total; the failing required check sits on
-    page two. The gate must not keep ``ready`` on the first page's word."""
+    page two. The gate must not post any success on the first page's word, and ``ready`` stays
+    until the list can be read."""
     failed = {**GREEN[0], "conclusion": "failure", "started_at": "2"}
-    gh = PagedGitHub([[GREEN[0], GREEN[1]], [failed]], pull={"labels": [{"name": LABEL}]})
+    gh = PagedGitHub(
+        [[GREEN[0], GREEN[1]], [failed]], leave_out_total=True,
+        pull={"labels": [{"name": LABEL}]},
+    )
     gh.review_list, gh.review_run_list = [], []
-    assert guard(gh, _ready_event(), REQUIRED, "run") is False
-    assert gh.posted != [(SHA, "success", OVERRIDE_SUCCESS)], "the failing check was lost"
+    _nothing_green_and_ready_stays(gh)
 
 
 @pytest.mark.parametrize(
