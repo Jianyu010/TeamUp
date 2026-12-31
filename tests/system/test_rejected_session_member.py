@@ -17,6 +17,7 @@ from contextlib import closing, contextmanager, suppress
 from uuid import uuid4
 
 import pytest
+from teamup_client.ipc import ClientError, call
 
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
@@ -83,6 +84,7 @@ class Door:
         self.port = port
         self.tokens = {}  # Session key to the member credential it registered with.
         self.passed = []  # (method, path, token, status, whether the Client got the answer)
+        self.refused = []  # (method, path, token) of what came while the Server was down.
         self.holds = []
         self.began = time.monotonic()
         self.events = []
@@ -201,7 +203,11 @@ class Door:
             self._stop(hold, client, f"{method} {path}")
         # Only now: the Server closes a connection that stays idle while a request is held.
         # One that is down refuses this, and the Client's connection just ends.
-        connection = socket.create_connection(("127.0.0.1", self.port))
+        try:
+            connection = socket.create_connection(("127.0.0.1", self.port))
+        except OSError:
+            self.refused.append((method, path, token))
+            raise
         with self._open(connection) as (server, answers):
             server.sendall(request)
             head, first, headers = self._head(answers)
@@ -358,6 +364,29 @@ async def held_was_delivered(door, held):
     """The order was made only if the Client still waited when the door let go."""
     await door.until(lambda: held.delivered is not None, "end of the held exchange")
     assert held.delivered, f"the Client had given up on the held exchange{door.story()}"
+
+
+async def connect_again(server, door, witness, member_id, token):
+    """Restart the Server so that the Client surely replaces the member's binding.
+
+    The Client does that when it asks for the member while the Server is down. If the Server
+    is back sooner, the binding stays as it was, so the Server waits here for that question.
+    """
+    await asyncio.to_thread(server.stop)
+    await door.until(lambda: (*CHECK, token) in door.refused, "member check without a Server")
+    await asyncio.to_thread(server.start)
+
+    async def connected():
+        while True:
+            try:
+                view = await server_view(witness, member_id)
+                if view["bound"] and view["wake_connected"]:
+                    return
+            except AssertionError:
+                pass  # The Client is still connecting again.
+            await asyncio.sleep(0.2)
+
+    await asyncio.wait_for(connected(), allow(30))
 
 
 async def enter_room(call, room, *, join):
@@ -609,11 +638,12 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))
 
 
-@pytest.mark.parametrize("answered", ["refused", "lost"])
+@pytest.mark.parametrize("answered", ["refused", "lost_before", "lost_after"])
 def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
     """A reconnect replaces the binding of a session that nobody rejected. The Client still
     records a refusal that arrives afterwards, so the member can read the Board and go on. If
-    the answer is lost, the member still hears the state of its own request (#1001)."""
+    the answer is lost, the member still hears the state of its own request, and the same one
+    whether the Client notices that before or after it has connected again (#1001)."""
     server, client, door = stack("reconnect1001")
     thread, witness_thread = str(uuid4()), str(uuid4())
 
@@ -636,7 +666,7 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
                 await enter_room(witness, room, join=False)
             method, path = MESSAGE
             held = door.hold(
-                method, path, door.tokens[thread], at="answer", drop=answered == "lost"
+                method, path, door.tokens[thread], at="answer", drop=answered != "refused"
             )
 
             async def attempt():
@@ -651,19 +681,10 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
 
             send = asyncio.create_task(attempt())
             await door.until(held.arrived.is_set, "answer to hold")
-            await asyncio.to_thread(server.restart)
-
-            async def connected():
-                while True:
-                    try:
-                        view = await server_view(witness, member_id)
-                        if view["bound"] and view["wake_connected"]:
-                            return
-                    except AssertionError:
-                        pass  # The Client is still connecting again.
-                    await asyncio.sleep(0.2)
-
-            await asyncio.wait_for(connected(), allow(30))
+            if answered == "lost_before":
+                held.go.set()
+                await send
+            await connect_again(server, door, witness, member_id, door.tokens[thread])
             held.go.set()
             answer = await send
             if answered == "refused":
@@ -678,7 +699,8 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
                 assert state == {
                     "state": "unknown", "reason": "outcome_unknown",
                     "holds_slot": True, "can_retry": True,
-                }
+                    "can_withdraw": False, "can_stop_trying": False,
+                }  # The reference is only in the result's metadata.
                 order = ["early", "next"]  # The same request recovers its receipt.
             for text in order:
                 await sender("send_message", room_id=room, client_message_id=text, text=text)
@@ -688,6 +710,92 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
 
     client.start()
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))
+
+
+@pytest.mark.parametrize("change", ["none", "reconnect", "rejected", "taken_over"])
+def test_a_lost_send_names_its_message_only_while_the_chat_may_control_it(stack, change):
+    """The answer to a send whose outcome is unknown is what ``message_status`` says at that
+    moment, also after a reconnect. A chat that was rejected or taken over between the send
+    and its answer gets no reference, and neither does its successor (docs/modules/room-sync.md,
+    "Reading failures", #1001)."""
+    server, client, door = stack("reference1001")
+    thread, successor, witness_thread = str(uuid4()), str(uuid4()), str(uuid4())
+
+    async def local(method, params, session=thread):
+        """One call as the MCP adapter makes it, with the whole error the Client answers."""
+        return await call(
+            client.socket_path, client.install_key, method, params, {"id": session, "kind": "codex"}
+        )
+
+    async def no_control(session):
+        with pytest.raises(ClientError) as refused:
+            await local("message_status", {"room_id": room, "client_message_id": "lost"}, session)
+        assert refused.value.code in {"not_found", "unauthorized"}, refused.value
+
+    async def exercise():
+        nonlocal room
+        async with (
+            client.session(thread=witness_thread) as witness,
+            client.session(thread=thread) as sender,
+            client.session(thread=successor) as second,
+        ):
+            await witness("register", name="Witness", description="Leads the room.")
+            room = (await witness("create_room", name="Reference 1001"))["room_id"]
+            await enter_room(witness, room, join=False)
+            member_id = (
+                await sender("register", name="Sender", description="Loses one answer.")
+            )["member_id"]
+            await enter_room(sender, room, join=True)
+            assert (await second("binding_status"))["bound_member"] is None
+            token = door.tokens[thread]
+            held = door.hold(*MESSAGE, token, at="answer", drop=True)
+            send = asyncio.create_task(local(
+                "send_message", {"room_id": room, "client_message_id": "lost", "text": "lost"}
+            ))
+            await door.until(held.arrived.is_set, "answer to hold")
+            if change == "reconnect":
+                await connect_again(server, door, witness, member_id, token)
+                await sender("binding_status")  # The Client has verified the chat again.
+            elif change == "rejected":
+                await client.owner("sessions", "reject", client.name, thread)
+                await released(client, door, member_id, thread)
+            elif change == "taken_over":
+                await second(
+                    "connect_binding", member_id=member_id, force=True, connect_wake=False
+                )
+            assert not send.done(), "the send ended before its answer was lost"
+            held.go.set()
+            with pytest.raises(ClientError) as lost:
+                await send
+            error = lost.value
+            assert error.code == "command_outcome_unknown", f"found {error}{door.story()}"
+            if change in {"none", "reconnect"}:
+                status = await local(
+                    "message_status", {"room_id": room, "client_message_id": "lost"}
+                )
+                assert status["operation_ref"]
+                assert error.disposition == status == {
+                    "state": "unknown", "reason": "outcome_unknown",
+                    "holds_slot": True, "can_retry": True,
+                    "can_withdraw": False, "can_stop_trying": False,
+                    "operation_ref": status["operation_ref"],
+                }
+            else:
+                if change == "rejected":
+                    assert error.disposition is None  # It hears no state at all any more.
+                else:
+                    assert "operation_ref" not in error.disposition, error.disposition
+                    assert error.disposition["state"] == "unknown"
+                    assert error.disposition["can_withdraw"] is False
+                    assert error.disposition["can_stop_trying"] is False
+                await no_control(thread)
+                await no_control(successor)
+            messages = (await witness("read_messages", room_id=room, limit=100))["messages"]
+            assert [m["text"] for m in messages if m["sender_member_id"] == member_id] == ["lost"]
+
+    room = None
+    client.start()
+    asyncio.run(asyncio.wait_for(exercise(), allow(150)))
 
 
 def test_rejecting_while_six_sends_are_queued_posts_none_that_was_still_waiting(stack):

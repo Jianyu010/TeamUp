@@ -237,3 +237,63 @@ test('a close is read and refused or forwarded however the request is framed, ne
     assert.deepEqual((await finishes()).at(-1), target);
   }, {launch, write});
 });
+
+test('a refused command carries both action flags to the page and never the reference', async () => {
+  // docs/modules/mcp-client-v1.md, "Results" (#1001). A stand-in MCP server refuses each finish
+  // with the next disposition of the list.
+  const known = {state:'unknown', reason:'outcome_unknown', holds_slot:true, can_retry:true};
+  const reference = 'a4f0c2f1-6b7e-4d3a-9f1a-2b3c4d5e6f70';
+  const none = {can_withdraw:false, can_stop_trying:false};
+  const cases = [
+    [{...none, operation_ref:reference}, none],
+    [{operation_ref:reference}, none],  // An older Client sends neither flag.
+    [{can_withdraw:false}, none],
+    [{can_stop_trying:false}, none],
+    [{can_withdraw:'true', can_stop_trying:1}, none],
+    [{can_withdraw:null, can_stop_trying:{}}, none],
+    // Each flag is read from its own field.
+    [{can_withdraw:true, can_stop_trying:false}, {can_withdraw:true, can_stop_trying:false}],
+    [{can_stop_trying:true}, {can_withdraw:false, can_stop_trying:true}],
+  ];
+  const refusing = `
+import {readFileSync, writeFileSync} from 'node:fs';
+let text = '';
+process.stdin.setEncoding('utf8').on('data', data => {
+  text += data;
+  let end;
+  while ((end = text.indexOf('\\n')) >= 0) {
+    const row = JSON.parse(text.slice(0, end)); text = text.slice(end + 1);
+    const answer = result => process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:row.id,result}) + '\\n');
+    if (row.method === 'initialize') answer({});
+    if (row.method !== 'tools/call') continue;
+    if (row.params.name !== 'teamup_finish_task') {
+      answer({structuredContent:row.params.name === 'teamup_list_rooms'
+        ? {rooms:[{room_id:'10000000-0000-0000-0000-000000000000',name:'Room'}]} : {members:[]}, content:[]});
+      continue;
+    }
+    const [disposition, ...rest] = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+    writeFileSync(process.argv[2], JSON.stringify(rest));
+    answer({isError:true, _meta:{disposition}, content:[{type:'text',text:'command_outcome_unknown: Unknown.'}]});
+  }
+});
+`;
+  let token;
+  const launch = dir => {
+    const child = spawn(process.execPath, [bridgePath, dir], {stdio:['ignore','pipe','pipe']});
+    child.stdout.on('data', chunk => { token ??= /#([0-9a-f]{64})/.exec(chunk.toString())?.[1]; });
+    return child;
+  };
+  const write = async (path, profile) => {
+    const dir = join(path, '..'), answers = join(dir, 'answers.json');
+    await writeFile(join(dir, 'mcp.mjs'), refusing);
+    await writeFile(answers, JSON.stringify(cases.map(([sent]) => ({...known, ...sent}))));
+    await writeFile(path, JSON.stringify({...JSON.parse(profile), args:[join(dir, 'mcp.mjs'), answers]}));
+  };
+  await withBridge(async port => {
+    const finish = '/api/tasks/40000000-0000-4000-8000-000000000000/finish?session=local-mcp&room=10000000-0000-0000-0000-000000000000';
+    for (const [sent, flags] of cases) {
+      const {body} = await post(port, token, finish, '', {length:true});
+      assert.deepEqual(body, {state:'command_outcome_unknown', disposition:{...known, ...flags}}, JSON.stringify(sent));
+    }
+  }, {launch, write});
+});
