@@ -730,3 +730,24 @@ def test_non_guide_with_clean_review_needs_final_approval(guide):
     assert not gh.status.called
     assert gate.auto_problems(gh, pr, required)
     assert gate.override(gh, pr, required, "run", sender="owner") == []
+
+
+# --- #1020 F10: an automatic retarget is a retarget for admission and fork policy too ---
+
+
+def test_an_automatic_retarget_needs_manual_workflow_approval(fork):
+    """admission.py refuses a PR whose source history was retargeted; GitHub records an
+    automatic retarget as ``automatic_base_ref_changed``, and it must count the same."""
+    gh, event, _run, _grant = fork
+    gh.history["/issues/7/events"].append({"event": "automatic_base_ref_changed", "created_at": "2024"})
+    ci.process(gh, event)
+    assert not gh.approved
+
+
+def test_an_automatic_retarget_after_the_grant_needs_a_new_scope_decision(fork):
+    """fork_policy.py asks for a new scope decision after a retarget since the grant; an
+    automatic one, after the grant, is such a retarget."""
+    gh, event, _run, grant = fork
+    gh.history["/issues/7/events"].append({"event": "automatic_base_ref_changed", "created_at": grant["created_at"]})
+    ci.process(gh, event)
+    assert not gh.approved

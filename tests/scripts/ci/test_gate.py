@@ -45,6 +45,7 @@ from scripts.ci.gate import (
     auto,
     auto_for_sha,
     guard,
+    ready_is_stale,
     request_review,
     revoke,
     sweep,
@@ -2375,3 +2376,95 @@ def test_the_sweep_judges_an_overridden_green_again_only_once_the_label_is_gone(
         assert gh.posted[-1][2] != OVERRIDE_SUCCESS or gh.posted[-1][1] != "success", (
             "the override stood"
         )
+
+
+# --- #1020: an automatic base change counts like one by hand, and a page without a total is no verdict ---
+
+
+def _ev(kind: str, created_at: str, label: str | None = None) -> dict[str, Any]:
+    event: dict[str, Any] = {"event": kind, "created_at": created_at}
+    if label is not None:
+        event["label"] = {"name": label}
+    return event
+
+
+def test_an_automatic_base_change_after_ready_makes_the_label_stale() -> None:
+    """F10: GitHub records an automatic retarget as ``automatic_base_ref_changed``. A ready
+    label from before it approves nothing: the base was changed under the approval."""
+    events = [
+        _ev("labeled", "2026-10-20T04:00:00Z", LABEL),
+        _ev("automatic_base_ref_changed", "2026-10-20T04:05:00Z"),
+    ]
+    assert ready_is_stale(events) is True
+
+
+def test_a_fresh_ready_after_an_automatic_base_change_counts() -> None:
+    events = [
+        _ev("automatic_base_ref_changed", "2026-10-20T04:05:00Z"),
+        _ev("labeled", "2026-10-20T04:06:00Z", LABEL),
+    ]
+    assert ready_is_stale(events) is False
+
+
+def test_a_base_change_by_hand_makes_ready_stale_also_in_the_same_second() -> None:
+    events = [
+        _ev("labeled", "2026-10-20T04:05:00Z", LABEL),
+        _ev("base_ref_changed", "2026-10-20T04:05:00Z"),
+    ]
+    assert ready_is_stale(events) is True
+    assert ready_is_stale([events[1], _ev("labeled", "2026-10-20T04:05:01Z", LABEL)]) is False
+
+
+class _EventsGitHub(FakeGitHub):
+    """Answers the PR's events from a list and reads the base change the real way."""
+
+    base_changed_at = GitHub.base_changed_at
+
+    def __init__(self, events: list[dict[str, Any]], *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.events = events
+
+    def pages(self, path: str, key: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        if "/events" in path:
+            return self.events
+        return super().pages(path, key=key, limit=limit)
+
+
+def test_an_automatic_base_change_makes_earlier_evidence_stale() -> None:
+    """The other place in the gate that knows only ``base_ref_changed``: tier 1 that ran
+    before an automatic retarget judged another diff and must not count."""
+    gh = _EventsGitHub([_ev("automatic_base_ref_changed", "2")])
+    assert "before the PR's base changed" in _reason(gh)
+    fresh = _EventsGitHub([_ev("automatic_base_ref_changed", "0")])
+    assert _state(fresh) == "success"
+
+
+def test_a_check_runs_page_without_total_count_is_refused_even_when_it_looks_complete() -> None:
+    """F9: without ``total_count`` a short page cannot prove that nothing is missing."""
+    gh = PagedGitHub([list(GREEN)])
+    with pytest.raises(urllib.error.URLError):
+        gh.check_runs(SHA)
+
+
+def test_a_failing_required_check_cannot_get_lost_behind_a_page_without_total_count() -> None:
+    """Page one lists a passing check and carries no total; the failing required check sits on
+    page two. The gate must not keep ``ready`` on the first page's word."""
+    failed = {**GREEN[0], "conclusion": "failure", "started_at": "2"}
+    gh = PagedGitHub([[GREEN[0], GREEN[1]], [failed]], pull={"labels": [{"name": LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ready_event(), REQUIRED, "run") is False
+    assert gh.posted != [(SHA, "success", OVERRIDE_SUCCESS)], "the failing check was lost"
+
+
+@pytest.mark.parametrize(
+    "pages, totals",
+    [
+        ([list(GREEN)], [len(GREEN)]),
+        ([_filler(100), list(GREEN)], [100 + len(GREEN), 100 + len(GREEN)]),
+    ],
+    ids=["one-page", "several-pages"],
+)
+def test_complete_results_with_a_correct_total_count_are_accepted(pages, totals) -> None:
+    gh = PagedGitHub(pages, totals=totals)
+    runs = gh.check_runs(SHA)
+    assert sorted(r["name"] for r in runs if not r["name"].startswith("filler-")) == sorted(REQUIRED)
