@@ -14,6 +14,7 @@ import asyncio
 import pytest
 from teamup_client._room_store import open_room_store
 from teamup_client.ipc import ClientError
+from teamup_mcp.main import outcome_support_hint
 from test_room_command_outcomes import SCOPE, older_store
 from test_room_commands import MEMBER, PARAMS, ROOM, Binding, Server
 
@@ -72,6 +73,12 @@ def close(server, store, ending, method="ack_board", **params):
     closed = refused(execute, server, store, method, **params)
     assert (closed.code, closed.disposition["can_retry"]) == ("command_outcome_unknown", False)
     server.deny, server.commands = False, commands
+    return closed
+
+
+def told(error, tool):
+    """Everything that a chat reads: the Client's text and what the adapter adds to it."""
+    return str(error) + outcome_support_hint(tool, {"room_id": ROOM}, error.code, error.disposition)
 
 
 ENDINGS = ["restored", "joined again", "refused", "capability lost"]
@@ -82,7 +89,9 @@ ENDINGS = ["restored", "joined again", "refused", "capability lost"]
 def test_after_a_closed_acknowledgement_the_same_version_can_be_acknowledged_again(tmp_path, ending, restart):
     server = GatedServer()
     with open_room_store(tmp_path / "client.sock") as store:
-        close(server, store, ending)
+        advice = told(close(server, store, ending), "teamup_ack_board").lower()
+        assert "read the board" in advice and "acknowledge" in advice, advice
+        assert not [wrong for wrong in ("do not post", "do not resend") if wrong in advice], advice
         assert not server.acknowledged
         if not restart:
             assert_free(server, store)
@@ -165,7 +174,10 @@ def test_no_other_closed_command_is_sent_again(tmp_path, method, ending):
     server.commands.append("publish_board")
     server.acknowledged = True
     with open_room_store(tmp_path / "client.sock") as store:
-        close(server, store, ending, method, **OTHERS[method])
+        closed = close(server, store, ending, method, **OTHERS[method])
+        assert told(closed, f"teamup_{method}") == (
+            "The room command outcome is unknown. Do not post again. Recovery has ended."
+            " Delivery remains unknown. Recovery has ended. Do not resend.")
         sent = len(server.attempts)
         acknowledge(server, store)  # A new acknowledgement in between frees nothing else.
         for _ in range(2):
