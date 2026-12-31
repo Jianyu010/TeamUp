@@ -276,11 +276,12 @@ def test_a_mention_over_the_limit_is_refused_for_good(lab, reads):
     allowed = marks(lab, task)
     over, = ask_while_stopped(lab, task, "two")
     before = turns(dsh)
-    with late_worker(lab, reads, "after", task, [over]):
+    with unrestored(lab, reads, "after", task):
         wait_until(lambda: any(row[0] == "followup_quota" for row in said(lab, "after")))
         wait_until(lambda: stored(lab)[over] not in OPEN)
         decision = stored(lab)[over]
         assert decision != "submitted"
+        restore(lab, reads, "after")  # The refusal did not have to wait for the worker.
     with client(lab, "again"):  # A refusal stays one: the next start doesn't ask the worker again.
         settled(lab, "again")
         assert not any(row[0] == "followup_quota" for row in said(lab, "again"))
@@ -310,6 +311,8 @@ def test_mentions_the_worker_took_never_run_again_after_a_crash(lab, reads):
     with late_worker(lab, reads, "after", task, taken):
         wait_until(lambda: marks(lab, task) == {running: "blocked", queued: "sent"})
         assert notices(lab, task) == [f"wake-{running}"]
+        # The journal's record decides the delivery state: the second mention was taken.
+        assert stored(lab)[taken[1]] == "submitted" and stored(lab)[taken[0]] not in OPEN
         ask(lab, task, "three")  # Later mentions are still answered, so nothing hangs.
         wait_until(lambda: len(answers(lab, task)) == 3)
         idle(lab, reads, task)
@@ -423,6 +426,23 @@ def test_a_mention_of_an_ended_task_ends_in_silence(lab, reads):
     assert turns(dsh) == before
 
 
+def test_nothing_goes_out_for_a_worker_that_was_removed_from_the_room(lab, reads):
+    dsh, task, _ = waiting_mention(lab, reads)
+    worker = launched(lab, task)["member"]
+    with closing(sqlite3.connect(lab.db)) as db:  # The Server's own record of the membership.
+        (membership,), = db.execute(
+            "SELECT membership_id FROM room_members WHERE room_id=? AND member_id=?", (task["room_id"], worker))
+    with lab.dev.daemon():
+        lab.call("remove_room_member", member_id=worker, membership_id=membership)
+    before = turns(dsh)
+    with client(lab, "after", impatient=True):
+        settled(lab, "after")
+        time.sleep(2)  # A retry comes after a second here.
+        assert list(sent(lab, task)) == [f"worker-{task['task_id']}"], "the lead was told something"
+        assert_redacted(lab, "after")
+    assert turns(dsh) == before
+
+
 def test_a_worker_the_client_gave_up_tells_the_lead(lab, reads):
     """The journal's process record is damaged, so the Client doesn't take the worker back."""
     dsh, task, message = waiting_mention(lab, reads)
@@ -488,6 +508,23 @@ def test_a_lost_message_about_the_end_is_sent_again_under_its_key(lab, reads, re
         assert [row["client_message_id"] for row in rows] == [key_of(lab, message), key_of(lab, later)]
         assert rows[0]["text"] == the_end(task) and "SECOND" in rows[1]["text"]
         assert turns(lab.root / "dsh") == before + 1
+
+
+def test_a_refused_message_about_the_end_is_not_sent_again(lab, reads, relay, limits, monkeypatch):
+    monkeypatch.setattr(recovery, "NOTICE", b"will not answer this mention")
+    with expired(lab, reads, limits) as (task, message, before):
+        relay.refuse_once = re.compile(b"will not answer this mention")
+        restore(lab, reads, "after")
+        wait_until(lambda: relay.notices, 30)
+        later, = ask(lab, task, "later")
+        wait_until(lambda: key_of(lab, later) in sent(lab, task), 30)
+        idle(lab, reads, task)
+        time.sleep(2)  # A retry comes after a second here.
+        assert relay.notices == 1, "a refused message was sent again"
+        assert [row["client_message_id"] for row in answers(lab, task)] == [key_of(lab, later)]
+        assert stored(lab)[message] not in (*OPEN, "submitted")
+        assert turns(lab.root / "dsh") == before + 1
+        assert_redacted(lab, "after")
 
 
 # --- a crash around the journal record -----------------------------------------------------------
