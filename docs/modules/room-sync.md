@@ -46,7 +46,7 @@ A call that is already inside the Client when its binding stops being current, s
 
 A verified reconnect can automatically attempt each eligible staged intent that has no dispatch attempt once. A command with any dispatch attempt and no definitive result is unknown and is never resent automatically, including by the reconnect queue. An explicit authorized same-key retry is an idempotent write that can recover the original receipt later with its captured request. Existing unkeyed callers correlate the same intent while it is unresolved and can submit a new operation after the prior result has been returned.
 
-Once recovery of an unknown `acknowledge_board` ends, the next explicit call for the same Board version starts a new operation under the usual access checks. Calls still share an open acknowledgement, and the Client preserves confirmed results.
+When recovery of an unknown `acknowledge_board` ends, the Client tells the caller to read the Board and acknowledge it again. The next explicit acknowledgement for that version starts a new operation under the usual access checks. Calls still share an open acknowledgement, and the Client preserves confirmed results.
 
 Use the optional local `client_request_id` on Join and Leave to distinguish a new deliberate intent from an earlier interrupted one. Reuse that key for a retry. A new key after confirming the current membership creates a new intent and preserves the old outcome. On the durable path, a keyed Leave with no current membership records a blocked, unsent intent so that its key cannot end a later membership. The Client strips the local key on the legacy HTTP path. Local approval revocation or an identity mismatch blocks earlier captured work even if the original member later becomes available.
 
