@@ -135,6 +135,6 @@ def reconciliation_prompt(notices: list[dict], epoch: int, board_version: int | 
         "pending and ask your owner before repeating it. Other work continues. After a takeover from "
         'another chat, "found nothing" counts only with evidence that the earlier chat can no longer act, '
         "or when the outside service deduplicates by a key that both holders share for this mention and "
-        "this action. Otherwise that one action waits for your owner's confirmation, and other work continues."
+        "this action; otherwise that one action waits for your owner's confirmation, and other work continues."
     )
     return "\n".join(lines)

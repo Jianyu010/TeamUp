@@ -62,6 +62,7 @@ class Coordinator:
         self._open_console = open_console
         self._review_worker = review_worker
         self._reachability_supported = True
+        self._presence_checked: set[str] = set()
         self._held_support: set[str] = set()
         self._workers: set[asyncio.Task] = set()
         self._hidden_checks: dict[tuple[str, str], asyncio.Event] = {}  # one per open stream
@@ -1091,6 +1092,7 @@ class Coordinator:
             return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return
+        self._presence_checked.add(session.binding.member_token)
         self.delivery.connecting(session)
         for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
             self._start_worker(session, worker(session.binding, session))
@@ -1247,6 +1249,14 @@ class Coordinator:
             sent_at = loop.time()
             renew_at = sent_at + PRESENCE_INTERVAL
             report = self.reachability(session)
+            if report["state"] == "held" and binding.member_token not in self._presence_checked:
+                self._presence_checked.add(binding.member_token)
+                try:
+                    caps = await self._upstream.request("GET", "/sync/capabilities", binding.member_token)
+                except (ClientError, OSError):
+                    caps = {}
+                if isinstance(caps, dict) and caps.get("reachability_held") is True:
+                    self._held_support.add(binding.member_token)
             held_supported = binding.member_token in self._held_support
             try:
                 await self._heartbeat(binding, report)

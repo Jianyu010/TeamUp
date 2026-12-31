@@ -174,6 +174,8 @@ class DeliveryManager:
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
         self._settlement: dict[tuple[str, str], tuple[str, int]] = {}
+        self._negotiated: dict[tuple[str, str], tuple[str, int]] = {}
+        self._sending_notices: set[tuple[str, int]] = set()
         self._connecting: dict[tuple[str, str], asyncio.Event] = {}
         self._requeue_keys: dict[str, tuple] = {}
         self._sync_generation: dict[str, object] = {}
@@ -223,6 +225,9 @@ class DeliveryManager:
         for key, (_, review) in tuple(self._release_reviews.items()):
             if review.target.scope == scope:
                 self._release_reviews.pop(key)
+        if self._negotiated.get(identity) == (scope, epoch):
+            self._negotiated.pop(identity)
+            self._settlement.pop(identity, None)
         self._scope_owners.pop(scope, None)
         self._held_scopes.pop(scope, None)
         self._hold_until.pop(scope, None)
@@ -643,17 +648,39 @@ class DeliveryManager:
         if waiting is not None:
             waiting.set()
         self._settlement.pop(session.identity, None)
+        target = self._bindings.wake_target(session.identity)
+        if target is None:
+            self._negotiated.pop(session.identity, None)
+            return
+        self._negotiated[session.identity] = (target.scope, target.binding_epoch)
         if supported:
-            target = self._target(session)
             self._settlement[session.identity] = (target.scope, target.binding_epoch)
+
+    async def _ensure_settlement(self, session: DeliverySession, target: WakeTarget, profile=None) -> None:
+        # A standalone delivery worker can run before a stream is connected.
+        # Confirm advertised support on the wire before relying on it.
+        if (session.identity in self._connecting
+                or self._negotiated.get(session.identity) == (target.scope, target.binding_epoch)):
+            return
+        if profile is None:
+            profile = await self._bindings.verify_session_member(session.identity)
+        if profile.get("wake_settlement") is not True or profile.get("binding_epoch") != target.binding_epoch:
+            return
+        try:
+            caps = await self._upstream.request("GET", "/sync/capabilities", target.member_token)
+        except (ClientError, OSError):
+            caps = {}
+        if self._target(session) == target and session.identity not in self._connecting:
+            self.set_settlement_support(session, isinstance(caps, dict) and caps.get("wake_settlement") is True)
 
     def _supports_settlement(self, target: WakeTarget) -> bool:
         return self._settlement.get(target.identity) == (target.scope, target.binding_epoch)
 
     def inbox_options(self, session: DeliverySession) -> dict[str, str]:
         target = self._target(session)
-        if target.member_id and target.lease and self._supports_settlement(target):
-            driver = self._drivers.get(target.lease.kind)
+        if target.member_id and self._supports_settlement(target):
+            kind = target.lease.kind if target.lease else target.session_kind
+            driver = self._drivers.get(kind) if kind else None
             if getattr(driver, "delivery_mode", None) == "queue":
                 return {"wake_settlement": "true"}
         return {}
@@ -672,6 +699,7 @@ class DeliveryManager:
         async with self._sync_locks.setdefault(scope, asyncio.Lock()):
             if self._synced_epochs.get(scope) == epoch:
                 return
+            await self._ensure_settlement(session, target)
             first = self._notices.first_recovery(scope, epoch)
             token, revision = target.member_token, target.revision
             generation = self._sync_generation.setdefault(scope, object())
@@ -977,7 +1005,7 @@ class DeliveryManager:
             review = _ReleaseReview(owner, target, slot, self._monotonic() + 120, self._release_generation)
             queue = await self._release_queue(review)
             if queue is None:
-                return blocked
+                return {**blocked, "reason": "turn_uncertain"} if lease.kind == "dsh" else blocked
             if queue != "empty":
                 return {**blocked, "queue": queue}
             events = slot.possible_mentions()
@@ -1118,7 +1146,8 @@ class DeliveryManager:
             # A slot left by an earlier binding still blocks this physical thread.
             slot is None or slot.phase in ("submitted", "failed", "waiting")
         ):
-            if self._notices.has_reconciliations(target.scope, target.binding_epoch):
+            if ((target.scope, target.binding_epoch) in self._sending_notices
+                    or self._notices.has_reconciliations(target.scope, target.binding_epoch)):
                 return {
                     "state": "reconciling", "unconfirmed": False, "poll": None,
                     "action": "Reconciliation notices are pending. Check the room, receipts and work in "
@@ -1220,6 +1249,10 @@ class DeliveryManager:
             try:
                 await self._wake_batch_attempt(target, slot._replace(phase=state), "finish")
             except ClientError as exc:
+                if exc.code == "binding_changed" and state == "submitted":
+                    # This epoch can no longer settle. Never replay the known input.
+                    self._notices.clear_dispatch_slot(dispatch_key, slot, state)
+                    raise
                 if exc.code != "not_found":
                     raise
                 # An older Server restored from before the feature has no batch to finish.
@@ -1342,6 +1375,10 @@ class DeliveryManager:
             try:
                 await self._wake_attempt(target, slot, action)
             except ClientError as exc:
+                if exc.code == "binding_changed" and state == "submitted":
+                    # This epoch can no longer settle. Never replay the known input.
+                    self._notices.clear_dispatch_slot(dispatch_key, slot, state)
+                    raise
                 if exc.code != "not_found":
                     raise
         self._notices.clear_dispatch_slot(dispatch_key, slot, state)
@@ -1465,6 +1502,8 @@ class DeliveryManager:
             slot = self._notices.dispatch_slot(dispatch_key)
             if slot is None:
                 return False
+            if slot.server_tracked and (slot.scope, slot.epoch) == (target.scope, target.binding_epoch):
+                await self._ensure_settlement(session, target)
             retract = False
             if slot.kind == "dm":
                 sender = self._notices.dm_sender(slot.scope, slot.event_id)
@@ -1818,6 +1857,8 @@ class DeliveryManager:
 
     def _notice_allowed(self, target: WakeTarget, notice: dict) -> bool:
         # A reconciliation is a room notice, not a new instruction from the original sender.
+        if "dm_id" in notice and not self._bindings.dm_allowed(target.identity, notice):
+            return False
         probe = notice if "dm_id" in notice else {**notice, "sender_member_id": None}
         return self._bindings.wake_allowed(target.identity, probe)
 
@@ -1873,6 +1914,8 @@ class DeliveryManager:
                 text = reconciliation_prompt(ready, target.binding_epoch, version)
                 if not self._notices.reserve_reconciliation(target.scope, ready):
                     continue
+                sending = (target.scope, target.binding_epoch)
+                self._sending_notices.add(sending)
                 # The reservation survives even a crash or lost response. No dispatch slot
                 # for this notice: it cannot produce another notice or fence later work.
                 try:
@@ -1885,6 +1928,8 @@ class DeliveryManager:
                         delivered = await driver(lease.address, lease.token, text, permitted=permitted) is True
                 except (ClientError, OSError, RuntimeError, ValueError):
                     delivered = False
+                finally:
+                    self._sending_notices.discard(sending)
                 if delivered:
                     self._notices.reconciliation_delivered(target.scope, ready)
 
@@ -2014,6 +2059,7 @@ class DeliveryManager:
             and profile.get("binding_epoch") != target.binding_epoch
         ):
             raise unavailable()
+        await self._ensure_settlement(session, target, profile)
         if self._target(session) != target or target.member_token != token:
             session.harness_changed.set()
             return "waiting", None
