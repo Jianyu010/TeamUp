@@ -253,6 +253,8 @@ _MEMBER_BINDING_SCHEMA = (
     """,
 )
 _PRESERVE_FORMER_BATCH_AMBIGUITY = """
+    wake_proof = CASE WHEN wake_attempt_epoch > 0 AND wake_attempt_epoch < ? AND wake_proof = '[]'
+        THEN NULL ELSE wake_proof END,
     former_batch_ambiguous = CASE
         WHEN wake_attempt_epoch > 0 AND wake_attempt_epoch < ? AND wake_attempt_number IS NULL THEN 1
         ELSE former_batch_ambiguous
@@ -923,6 +925,10 @@ _DEAF_REASONS = {
     "restricted": (
         "wake admits only selected senders, so TeamUp notices cannot start a turn",
         "Ask your owner to remove the sender restriction for this room",
+    ),
+    "held": (
+        "deliveries are held back because the end of a turn is unknown",
+        "Ask the owner to review the held chat in Workspace",
     ),
     "failing": (
         "the last 3 wake attempts failed",
@@ -4209,6 +4215,10 @@ class Collaboration:
         inbox_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(inbox_events)")
         }
+        # Missing proof on old rows stays unknown. [] means provably untaken,
+        # and a nonempty record identifies the first turn that took the event.
+        if "wake_proof" not in inbox_columns:
+            connection.execute("ALTER TABLE inbox_events ADD COLUMN wake_proof TEXT")
         if "processed_at" not in inbox_columns:
             connection.execute("ALTER TABLE inbox_events ADD COLUMN processed_at TEXT")
         if "wake_attempt_epoch" not in inbox_columns:
@@ -11956,6 +11966,8 @@ class Collaboration:
             _member(connection, token)
             return {
                 "message_chat_marks": True,
+                "reachability_held": True,
+                "wake_settlement": True,
                 "version": 1,
                 "server_generation": _server_generation(connection),
                 "commands": list(ROOM_COMMAND_KINDS),
@@ -12609,7 +12621,8 @@ class Collaboration:
         connection.execute("DELETE FROM member_joined_events WHERE room_id = ?", (room_id,))
         # The plus keeps the plan on the few outstanding wakes, not on all of the room's events.
         connection.execute(
-            "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
+            "UPDATE inbox_events SET wake_proof = NULLIF(wake_proof, '[]'), "
+            "wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
             "AND +message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
         )
         notified = [member["member_id"] for member in members]
@@ -15240,8 +15253,8 @@ class Collaboration:
         for recipient in recipients:
             connection.execute(
                 """
-                INSERT INTO inbox_events (event_id, member_id, message_id, kind)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO inbox_events (event_id, member_id, message_id, kind, wake_proof)
+                VALUES (?, ?, ?, ?, '[]')
                 """,
                 (
                     _next_id(connection, "event_id"),
@@ -16577,6 +16590,15 @@ class Collaboration:
             )
             return _reminder_projection(reminder)
 
+    @staticmethod
+    def _hand_out_mentions(connection, events, wake_settlement):
+        if not wake_settlement:
+            connection.executemany(
+                """UPDATE inbox_events SET wake_proof = NULL
+                   WHERE event_id = ? AND wake_proof = '[]'""",
+                ((event["event_id"],) for event in events if event["kind"] == "mention"),
+            )
+
     def inbox(
         self,
         token: str,
@@ -16585,18 +16607,19 @@ class Collaboration:
         kinds: Iterable[str],
         *,
         unprocessed: bool = False,
+        wake_settlement: bool = False,
     ) -> list[dict]:
         kind_filter = tuple(kinds)
         if not kind_filter:
             raise CollaborationError("invalid_request")
-        with self._transaction() as connection:
+        with self._transaction(write=not wake_settlement and "mention" in kind_filter) as connection:
             member_id = _member(connection, token)["member_id"]
             if unprocessed:
                 if "mention" not in kind_filter:
                     return []
                 rows = connection.execute(
                     f"""
-                    SELECT e.event_id, e.kind,
+                    SELECT e.event_id, e.kind, e.wake_proof, e.wake_attempt_epoch,
                         (e.former_batch_ambiguous OR e.wake_attempt_epoch < b.binding_epoch) AS ambiguous,
                         m.message_id, m.room_id, m.dm_id,
                         m.sender_member_id, m.client_message_id, m.text,
@@ -16621,10 +16644,16 @@ class Collaboration:
                         "event_id": record["event_id"],
                         "kind": record["kind"],
                         "message": _room_message(record),
+                        "wake_taken": (
+                            True if record["wake_proof"] not in (None, "[]") else
+                            False if wake_settlement and record["wake_proof"] == "[]"
+                            and record["wake_attempt_epoch"] is None else None
+                        ),
                         **({"wake_ambiguous": True} if record["ambiguous"] else {}),
                     }
                     for record in rows
                 ]
+                self._hand_out_mentions(connection, pending, wake_settlement)
                 return _annotate_delivery(connection, member_id, pending, events=True)
             rows = connection.execute(
                 f"""
@@ -16689,6 +16718,7 @@ class Collaboration:
                 )
                 events.extend({"kind": "member_joined", **dict(row)} for row in arrivals)
             events.sort(key=lambda event: event["event_id"])
+            self._hand_out_mentions(connection, events[:limit], wake_settlement)
             return _annotate_delivery(connection, member_id, events[:limit], events=True)
 
     def acknowledge_event(self, token: str, event_id: int) -> None:
@@ -16767,12 +16797,32 @@ class Collaboration:
             (member_id, epoch, finished, active_number, active_revision, manifest),
         )
 
+    @staticmethod
+    def _settle_wake_proof(connection, member_id, reserved, taken, coordinates):
+        if taken is None:
+            connection.executemany(
+                """UPDATE inbox_events SET wake_proof = NULL
+                   WHERE member_id = ? AND event_id = ? AND wake_proof = '[]'""",
+                ((member_id, event) for event in reserved),
+            )
+            return
+        if reserved[:len(taken)] != taken:
+            raise CollaborationError("invalid_request")
+        connection.executemany(
+            """UPDATE inbox_events SET wake_proof = ? WHERE member_id = ? AND event_id = ?
+               AND (wake_proof IS NULL OR wake_proof = '[]')""",
+            ((json.dumps(coordinates), member_id, event) for event in taken),
+        )
+
     def wake_batch(
         self, token: str, *, binding_epoch: int, batch_number: int, revision: int,
-        action: str, event_ids: list[int],
+        action: str, event_ids: list[int], taken_event_ids: list[int] | None = None,
     ) -> None:
         if (
             action not in {"reserve", "finish"}
+            or (taken_event_ids is not None and (
+                action != "finish" or any(type(i) is not int or i < 1 for i in taken_event_ids)
+            ))
             or type(binding_epoch) is not int
             or binding_epoch < 1
             or any(type(number) is not int or not 1 <= number <= _SQLITE_MAX_ID for number in (batch_number, revision))
@@ -16797,7 +16847,12 @@ class Collaboration:
                     assert active_revision is not None and manifest is not None
                     if revision < active_revision:
                         return
-                    self._clear_wake_batch_events(connection, member_id, binding_epoch, json.loads(manifest))
+                    reserved = json.loads(manifest)
+                    self._settle_wake_proof(
+                        connection, member_id, reserved, taken_event_ids,
+                        ["batch", binding_epoch, batch_number, revision],
+                    )
+                    self._clear_wake_batch_events(connection, member_id, binding_epoch, reserved)
                     active_number = active_revision = manifest = None
                 elif batch_number <= finished:
                     return
@@ -16838,7 +16893,7 @@ class Collaboration:
             connection.executemany(
                 f"UPDATE inbox_events SET {_PRESERVE_FORMER_BATCH_AMBIGUITY}, "
                 "wake_attempt_epoch = ?, wake_attempt_number = NULL WHERE event_id = ?",
-                ((binding_epoch, binding_epoch, event_id) for event_id in event_ids),
+                ((binding_epoch, binding_epoch, binding_epoch, event_id) for event_id in event_ids),
             )
 
     @staticmethod
@@ -16852,8 +16907,14 @@ class Collaboration:
         )
 
     def wake_attempt(
-        self, token: str, event_id: int, binding_epoch: int, action: str, attempt: int
+        self, token: str, event_id: int, binding_epoch: int, action: str, attempt: int,
+        taken_event_ids: list[int] | None = None,
     ) -> None:
+        if taken_event_ids is not None and (
+            action != "settle" or taken_event_ids not in ([], [event_id])
+            or any(type(i) is not int for i in taken_event_ids)
+        ):
+            raise CollaborationError("invalid_request")
         if action not in {"reserve", "settle", "retract"} or type(attempt) is not int or not 1 <= attempt <= _SQLITE_MAX_ID:
             raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
@@ -16862,7 +16923,10 @@ class Collaboration:
             if binding["binding_epoch"] != binding_epoch:
                 raise CollaborationError("binding_changed")
             if action != "reserve":
-                self._finish_wake_attempt(connection, member_id, event_id, binding_epoch, attempt)
+                self._finish_wake_attempt(
+                    connection, member_id, event_id, binding_epoch, attempt,
+                    [] if action == "retract" else taken_event_ids,
+                )
                 return
             event = self._readable_mention(connection, member_id, event_id)
             if not binding["wake_connected"]:
@@ -16882,12 +16946,13 @@ class Collaboration:
                 f"UPDATE inbox_events SET {_PRESERVE_FORMER_BATCH_AMBIGUITY}, "
                 "wake_attempt_epoch = ?, wake_attempt_number = ?, "
                 "last_wake_epoch = ?, last_wake_attempt = ? WHERE event_id = ?",
-                (binding_epoch, binding_epoch, attempt, binding_epoch, attempt, event_id),
+                (binding_epoch, binding_epoch, binding_epoch, attempt, binding_epoch, attempt, event_id),
             )
 
     @staticmethod
     def _finish_wake_attempt(
-        connection: sqlite3.Connection, member_id: str, event_id: int, epoch: int, attempt: int
+        connection: sqlite3.Connection, member_id: str, event_id: int, epoch: int, attempt: int,
+        taken_event_ids: list[int] | None,
     ) -> None:
         # Cleanup is restricted to the recipient. It reveals no room contents and
         # can run after a Board change. Keep its watermark even if it overtook reserve.
@@ -16901,6 +16966,9 @@ class Collaboration:
         if row is None:
             raise CollaborationError("not_found")
         if (row["wake_attempt_epoch"], row["wake_attempt_number"]) == (epoch, attempt):
+            Collaboration._settle_wake_proof(
+                connection, member_id, [event_id], taken_event_ids, ["single", epoch, attempt],
+            )
             connection.execute(
                 "UPDATE inbox_events SET wake_attempt_epoch = NULL, wake_attempt_number = NULL WHERE event_id = ?",
                 (event_id,),

@@ -212,7 +212,7 @@ def _refusal(error: ClientError) -> dict:
             **({"disposition": error.disposition} if error.disposition else {})}
 
 
-_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
+_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "held", "failing", "polling")
 
 
 def _valid_reachability(value: object) -> bool:
@@ -1279,7 +1279,7 @@ class ConsoleReader:
         for session in workspace["sessions"]:
             if session["state"] == "ready" and earlier and earlier(session["id"]):
                 session = {**session, "earlier_chat_blocked": True}
-            if session["state"] == "ready" and session["harness"] == "codex":
+            if session["state"] == "ready" and session["harness"] in ("codex", "dsh"):
                 session = dict(session)
                 if self._wake_unconfirmed(session["id"]):
                     session["wake_unconfirmed"] = True

@@ -324,7 +324,20 @@ class _OwnerReleaseBinding(_Body):
     owner_override: Annotated[bool, Field(strict=True)] = False
 
 
-class _WakeAttempt(_Body):
+class _WakeSettlement(_Body):
+    taken_event_ids: list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]] | None = Field(
+        default=None, max_length=64,
+    )
+
+    @field_validator("taken_event_ids")
+    @classmethod
+    def require_list(cls, value):
+        if value is None:
+            raise ValueError("Omit taken_event_ids when the outcome is unknown")
+        return value
+
+
+class _WakeAttempt(_WakeSettlement):
     attempt: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     action: Literal["reserve", "settle", "retract"]
@@ -358,7 +371,7 @@ class _RevivePrivateRoom(_Body):
     client_request_id: _ShortText | None = None
 
 
-class _WakeBatch(_Body):
+class _WakeBatch(_WakeSettlement):
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     revision: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
@@ -753,7 +766,7 @@ class _RoomCommand(_SyncRetirement):
 
 
 class _Reachability(_Body):
-    state: Literal["ready", "disabled", "no_driver", "restricted", "failing", "polling"]
+    state: Literal["ready", "disabled", "no_driver", "restricted", "held", "failing", "polling"]
     rooms: Annotated[
         list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
         Field(max_length=500, json_schema_extra={"uniqueItems": True}),
@@ -2212,6 +2225,7 @@ class Gateway:
             limit: _Limit = 50,
             kinds: str | None = None,
             unprocessed: bool = False,
+            wake_settlement: bool = False,
         ) -> dict:
             return {
                 "events": collaboration.inbox(
@@ -2219,7 +2233,7 @@ class Gateway:
                     after,
                     limit,
                     _event_kinds(kinds),
-                    unprocessed=unprocessed,
+                    unprocessed=unprocessed, wake_settlement=wake_settlement,
                 )
             }
 
@@ -2253,7 +2267,10 @@ class Gateway:
         def wake_attempt(
             token: _Bearer, event_id: Annotated[int, Path(gt=0)], body: _WakeAttempt
         ) -> dict:
-            collaboration.wake_attempt(token, event_id, body.binding_epoch, body.action, body.attempt)
+            collaboration.wake_attempt(
+                token, event_id, body.binding_epoch, body.action, body.attempt,
+                taken_event_ids=body.taken_event_ids,
+            )
             return {"event_id": event_id}
 
         @app.post("/v1/inbox/wake-batch", dependencies=[Depends(_require_utf8)])
@@ -2261,6 +2278,7 @@ class Gateway:
             collaboration.wake_batch(
                 token, binding_epoch=body.binding_epoch, batch_number=body.batch_number,
                 revision=body.revision, action=body.action, event_ids=body.event_ids,
+                taken_event_ids=body.taken_event_ids,
             )
             return _WakeBatchReceipt(batch_number=body.batch_number, revision=body.revision)
 

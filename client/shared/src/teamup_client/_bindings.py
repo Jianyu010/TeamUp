@@ -1947,6 +1947,7 @@ class BindingManager:
             driver_attached=lease is not None
             and self._drivers.get(lease.kind) is not None,
             failing=self._failing(session),
+            held=lease is not None and self._notices.dispatch_held(lease.dispatch_key),
         )
 
     def wake_readiness(self, session: Session) -> dict:

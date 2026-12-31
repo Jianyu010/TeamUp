@@ -6,6 +6,7 @@ const nameOrder = new Intl.Collator(undefined, {sensitivity: "base"});
 // Tooltips for an online member TeamUp cannot wake (member-liveness.md#display).
 const deafReasons = {
   disabled: "Online, but wake is turned off for this session",
+  held: "Online, but deliveries are held back because the end of a turn is unknown",
   no_driver: "Online, but nothing is attached that TeamUp could wake",
   restricted: "Online, but wake admits only selected senders",
   failing: "Online, but the last 3 wake attempts failed",
