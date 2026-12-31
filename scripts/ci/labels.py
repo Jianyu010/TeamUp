@@ -55,6 +55,7 @@ GATE_LABELS = {
     "3 · Linux Coverage": "gate/linux-coverage-failed",
     "3 · Linux ST": "gate/linux-st-failed",
     "3 · Linux ST · Workers": "gate/linux-st-workers-failed",
+    "3 · Linux ST · Workers · Mentions": "gate/linux-st-workers-mentions-failed",
     "3 · Linux ST · Console": "gate/linux-st-console-failed",
     "3 · Linux ST · 跨组件": "gate/linux-st-cross-failed",
     "3 · Contract": "gate/contract-failed",

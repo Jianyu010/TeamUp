@@ -172,6 +172,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
+| `gate/linux-st-workers-mentions-failed` | `3 · Linux ST · Workers · Mentions` |
 | `gate/ai-review-failed` | `3 · AI Review` run failed for this pull request number and exact head commit |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
@@ -260,6 +261,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
+| gate/linux-st-workers-mentions-failed | E99695 | Linux worker early mention integration tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
