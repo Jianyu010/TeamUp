@@ -14,6 +14,7 @@ from contextlib import closing
 
 import pytest
 import test_worker_notice_recovery as recovery
+from teamup_core._room_changes import rotate_generation
 from test_worker_client_loss import held, kill_client
 from test_worker_client_loss import lab as _lab_fixture
 from test_worker_early_mentions import (
@@ -499,3 +500,105 @@ def test_a_first_turn_that_may_have_started_is_never_resumed(lab, relay):
         db.execute("UPDATE launches SET state='starting' WHERE task=?", (task["task_id"],))
     with client(lab, "again", impatient=True):
         assert_nothing_more(lab, "again", dsh, [], 1)
+
+
+# --- a mention that waited behind a turn -------------------------------------------------------
+
+
+def test_a_mention_that_waited_behind_a_turn_survives_an_outage_past_its_end(lab, relay):
+    """The Server goes away while the mention waits behind another turn, and is still away when
+    that turn ends. The mention keeps its place and is answered once when the Server is back."""
+    with client(lab, "client", impatient=True):
+        dsh, task = ready_worker(lab)
+        before = turns(dsh)
+        hold_next(dsh)
+        first, = ask(lab, task, "one")
+        held(dsh)
+        second, = ask(lab, task, "two")
+        wait_until(lambda: len(marks(lab, task)) == 2)
+        assert list(marks(lab, task).values()) == ["running", "queued"]
+        relay.down()  # The Server goes away while "two" waits behind the turn of "one".
+        (dsh / "exit").touch()  # That turn ends while the Server is away.
+        wait_until(lambda: marks(lab, task)[int(key_of(lab, first)[5:])] == "blocked", 30)
+        time.sleep(3)  # The turn of "two" begins now, and the Server is still away.
+        assert list(marks(lab, task).values()) == ["blocked", "queued"], marks(lab, task)
+        relay.up()
+        wait_until(lambda: key_of(lab, second) in sent(lab, task), 40)
+        assert "SECOND" in sent(lab, task)[key_of(lab, second)]["text"]
+        assert turns(dsh) == before + 2, "a turn started twice"
+        assert list(marks(lab, task).values()) == ["blocked", "sent"]
+        assert key_of(lab, first) not in sent(lab, task)
+        everything = from_workers(lab)
+    with client(lab, "again", impatient=True):
+        assert_nothing_more(lab, "again", dsh, everything, before + 2)
+
+
+# --- a check before the turn that cannot be repeated ------------------------------------------------
+
+
+class ClosedByTheQueue:
+    """What happens to the requests of a turn that is still in its checks.
+
+    A marker that closes: the relay drops that request, and the Server's generation turns before
+    the Client can ask again. The queue then closes the request as unknown without a retry.
+    A marker that notes: the journal is read when a request with it goes out.
+    """
+
+    def __init__(self, lab, task, *steps):
+        self.lab, self.task, self.steps, self.seen = lab, task, list(steps), []
+
+    def search(self, data):
+        if not (data.startswith(b"POST") and self.steps and self.steps[0][0] in data):
+            return False
+        marker, closes = self.steps.pop(0)
+        self.seen.append((marker, dict(marks(self.lab, self.task))))
+        if not closes:
+            return False
+        with closing(sqlite3.connect(self.lab.db, autocommit=True, timeout=5)) as db:
+            rotate_generation(db)
+        return True
+
+
+@pytest.mark.parametrize("notice", ["told", "closed"], ids=["notice goes out", "notice is closed too"])
+def test_a_check_that_cannot_be_repeated_ends_the_turn_with_its_notice(lab, relay, notice):
+    """The queue closes a check before the turn as unknown without a retry. The turn ends at
+    once, is final first, and the lead gets the usual notice once under the original key. If the
+    queue closes the notice itself too, its attempts end and the next mention is still handled."""
+    with client(lab, "client", impatient=True):
+        dsh, task = ready_worker(lab)
+        before = turns(dsh)
+        steps = [(b'"acknowledge_board"', True),
+                 (b"will not answer this mention", notice == "closed")]
+        closed = ClosedByTheQueue(lab, task, *steps)
+        relay.drop = closed
+        message, = ask(lab, task, "one")
+        wait_until(lambda: len(marks(lab, task)) == 1, 30)
+        (event,) = marks(lab, task)
+        wait_until(lambda: marks(lab, task)[event] == "blocked", 30)
+        if notice == "told":
+            wait_until(lambda: key_of(lab, message) in sent(lab, task), 30)
+            assert closed.seen[-1][1][event] == "blocked", "the notice went out before the turn was final"
+            assert sent(lab, task)[key_of(lab, message)]["text"] == the_end(task)
+            assert sent(lab, task)[key_of(lab, message)]["mention_member_id"] == lab.leader
+            assert turns(dsh) == before, "a turn ran"
+            everything = from_workers(lab)
+            assert len(ended(lab, task)) == 1
+        else:
+            wait_until(lambda: len(closed.seen) == 2, 30)
+            assert closed.seen[-1][1][event] == "blocked", "the notice went out before the turn was final"
+            # The attempts end, so the next mention is not left waiting behind them. Its own
+            # turn meets the closed check again and ends like the first one.
+            later, = ask(lab, task, "later")
+            wait_until(lambda: len(marks(lab, task)) == 2, 30)
+            (later_event,) = set(marks(lab, task)) - {event}
+            wait_until(lambda: marks(lab, task)[later_event] == "blocked", 30)
+            wait_until(lambda: key_of(lab, later) in sent(lab, task), 30)
+            assert sent(lab, task)[key_of(lab, later)]["text"] == the_end(task)
+            assert key_of(lab, message) not in sent(lab, task)
+            assert turns(dsh) == before, "a turn ran"
+            everything = from_workers(lab)
+            assert sorted(ended(lab, task)) == sorted([key_of(lab, later)]), ended(lab, task)
+        relay.drop = None
+        assert_nothing_more(lab, "client", dsh, everything, turns(dsh))
+    with client(lab, "again", impatient=True):
+        assert_nothing_more(lab, "again", dsh, everything, turns(dsh))
