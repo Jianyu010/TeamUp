@@ -56,7 +56,9 @@ function invitationAnswer(result) {
   const word = invitationOutcomes.has(outcome?.state) && typeof outcome.can_retry === "boolean" ? outcome : null;
   if (word) {
     if (word.state === "refused") {
-      const why = refusalReason(result) ?? failures[result.state];
+      // Never beside a text that promises a retry: this key is gone.
+      const known = failures[result.state];
+      const why = refusalReason(result) ?? (known === failures.unavailable ? null : known);
       return {keep: false, text: why ? invitationRefused + " " + why : invitationRefused};
     }
     if (word.state === "confirmed") return {keep: false, text: invitationSent};

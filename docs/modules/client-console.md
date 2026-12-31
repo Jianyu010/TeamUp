@@ -521,7 +521,7 @@ Each child creation and invitation keeps one `client_request_id` per acting sess
 
 Without a word from the queue the page never says "refused":
 
-- A code that only comes back before anything is sent, or that ends the request (`not_found`, `forbidden` and the other codes of `changed`, `invalid_request`, `unsupported`): the key goes, and the page shows only the known text for that code.
+- A code that only comes back before anything is sent, or that ends the request (`not_found`, `forbidden` and the other codes of `changed`, `invalid_request`, `unsupported`): the key goes, and the page shows the Server's documented reason, otherwise the known text for that code.
 - `command_result_unavailable` is read as `confirmed`; `command_blocked` and `private_transport_unavailable` as `never_sent` with `can_retry: false`; `command_pending` and `command_not_sent` as `never_sent` with `can_retry: true`.
 - Every other code: the key stays, and the page says "TeamUp could not confirm the request. A retry repeats the same request."
 
