@@ -61,6 +61,11 @@ def _require(condition):
         raise ValueError("Worker handoff refused")
 
 
+def _closed_unknown(error: ClientError) -> bool:
+    outcome = error.disposition
+    return outcome is not None and outcome["state"] == "unknown" and not outcome["can_retry"]
+
+
 def _binding(status, installation, session, kind, member, epoch):
     bound = status.get("bound_member") or {}
     _require(
@@ -996,7 +1001,9 @@ class Supervisor:
                         mention_member_id=self._lead(worker), **({"wake_event_id": event} if event else {}),
                     )
                 except ClientError as exc:
-                    if sending and exc.code == "command_result_unavailable":
+                    if _closed_unknown(exc):
+                        _log("unanswered_unknown", worker.number, exc)
+                    elif sending and exc.code == "command_result_unavailable":
                         # The queue has the receipt even though it cannot return the message.
                         _log("unanswered_told", worker.number, exc)
                     elif exc.code == "unavailable" or (sending and exc.code in {
@@ -1114,30 +1121,34 @@ class Supervisor:
     async def _turn(self, worker, event=None):
         # The per-worker lock is held. Time spent behind another turn is free.
         waited = 0.0
-        while True:
+        while waited < MENTION_WAIT_SECONDS:
             start = time.monotonic()
             try:
                 task, request = await self._turn_checks(worker, event)
-                break
             except ClientError as exc:
+                if _closed_unknown(exc):
+                    break  # The check cannot be repeated. Its notice is a separate command.
                 if exc.code not in {"unavailable", "command_not_sent", "command_pending", "command_outcome_unknown"}:
                     raise
                 if exc.disposition and not exc.disposition["can_retry"]:
                     raise
+            else:
+                return await self._run_checked_turn(worker, event, task, request)
             connected = await self._confirmed(worker)
             if connected:
                 _require(self._permitted(worker))
             await asyncio.sleep(min(2, MENTION_WAIT_SECONDS - waited))
             if connected:
                 waited += time.monotonic() - start
-            if waited >= MENTION_WAIT_SECONDS:
-                if event is None:
-                    self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
-                else:
-                    self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND event=?", (worker.task, event))
-                await self._unanswered(worker, event)
-                return False
 
+        if event is None:
+            self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
+        else:
+            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND event=?", (worker.task, event))
+        await self._unanswered(worker, event)
+        return False
+
+    async def _run_checked_turn(self, worker, event, task, request):
         # Neither a failed gate nor a lost answer may replay a started turn.
         prompt = (
             "Work on this TeamUp task in the designated workspace. If there is a follow-up, "
