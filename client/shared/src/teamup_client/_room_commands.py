@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 
 from . import _hidden_rooms
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
-from ._room_store import CommandScope, RoomStore, StoredCommand
+from ._room_store import CommandScope, MessageOrigin, RoomStore, StoredCommand
 from ._upstream import Request, unavailable
 from .ipc import ClientError, command_disposition
 
@@ -175,6 +175,15 @@ def capture_context(kind: str, fields: dict, membership: Membership, metadata: d
                 raise unavailable()
         parameters.setdefault(name, value)
     return parameters
+
+
+def _message_origin(binding: Binding) -> MessageOrigin | None:
+    identity = getattr(binding, "session_id", None)
+    epoch = getattr(binding, "binding_epoch", None)
+    incarnation = getattr(binding, "incarnation", None)
+    if identity and incarnation and type(epoch) is int and epoch > 0:
+        return MessageOrigin(identity, epoch, incarnation)
+    return None
 
 
 def _fingerprint(value) -> str:
@@ -679,6 +688,7 @@ class RoomCommands[ActiveBinding: Binding]:
             command = self._store.stage_command(
                 scope, generation, membership.identifier, retry_key, intent, body,
                 dispatching=True, predecessor=draft.operation_id if draft else None,
+                origin=_message_origin(binding) if kind == "send_message" else None,
             )
             marked = True
             if command is None:
