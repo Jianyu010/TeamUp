@@ -19,6 +19,7 @@ from _stack import Server, clean_env, command
 
 from tests._env import PROCESS_START_TIMEOUT
 from tests._old_release import RELEASES, server_paths, unpack
+from tests._private import private_data_dir
 
 # What may stay different between an updated database and a new one, for each release: the line that
 # the failing test prints, and the reason. The order of the columns is no difference, because an
@@ -145,7 +146,8 @@ def parts(body):
 def test_an_updated_database_has_the_schema_of_a_new_one(ws, release, released):
     name, _ = release
     intended = set(INTENDED.get(name, {}))
-    updated, new = Server(ws, {}, db=ws.path("updated.db")), Server(ws, {}, db=ws.path("new.db"))
+    # On Windows a private folder takes one new database only, so each Server has a folder of its own.
+    updated, new = (Server(ws, {}, db=private_data_dir(ws.root, kind) / f"{kind}.db") for kind in ("updated", "new"))
     with released():
         updated.start().stop()
     for server in (updated, new):
