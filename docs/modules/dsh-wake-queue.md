@@ -13,6 +13,7 @@ All queue operations use `POST /wake/queue` at the same loopback origin and with
 | Action | Additional fields | Result |
 | --- | --- | --- |
 | `submit` | `text` | `accepted` only after DSH acknowledges `prompt` with mode `queue`. DSH deduplicates the request ID. A new revision uses `edit`. |
+| `inspect` | No text or item ID | Read the whole session without mutation. Return `inspected` with `queue` (`empty`, `pending`, or `unknown`) and `turn` (`idle`, `active`, or `unknown`). |
 | `observe` | Optional `itemId` | Inspect the current exact input and return `queued`, `in_progress`, `completed`, `failed_turn`, or `unknown`. |
 | `edit` | `itemId`, `text` | Edit only the matching pending TeamUp occurrence. `updated` acknowledges the native edit. `blocked` means it is no longer an editable pending occurrence and the edit made no write. |
 | `retract` | Optional `itemId` | Remove only a matching pending TeamUp occurrence. Return `retracted` only after DSH acknowledges removal. If the occurrence was claimed first, observe the matching turn instead. |
@@ -26,6 +27,8 @@ Malformed or unauthenticated requests are rejected before any mutation. The Clie
 ## An ended turn, and the owner's release
 
 The shared rule for a wake-up whose turn ended is in [MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026). This page only says what the bridge reports for it. `completed` and `failed_turn` are positive proof that the turn of the exact input ended. `queued` and `in_progress` mean that the turn may still run, and the Client waits. `unknown` means that nothing can be found out: the Client keeps the slot and the visible hold, and a timeout, a restart or an empty queue alone changes nothing. A fork ending or an interruption that may have been synthesized by a cold history read stays `unknown`, as above.
+
+For `inspect`, the request ID correlates a read and identifies no new input. Only a live Session Controller state (`active: true`) can establish an empty queue and an idle turn. The bridge reads the queue array and the `running` boolean in one sample. The Client requires both an empty queue and an idle turn on the final check. A missing or malformed result supplies no evidence. This inspection cannot establish that a particular input ran or ended.
 
 The owner's release for a held DSH slot follows the procedure of [Codex submission and turn correlation](harness-delivery.md#codex-submission-and-turn-correlation) with the bridge as the evidence. The bridge gets its own read-only inspection for the release: it reports separately whether the queue was read completely and is empty, whether it has items, and whether it is unreadable, and the same for an active turn. Any queued item blocks the release, also unrelated work, as for Codex; a live Agent is required, and without one the queue is unreadable. An older bridge without the inspection, or any unclear answer, means that the release is refused and the reason is shown. The mention set is bounded by the slot's manifests and their digests. The action is never exposed to an Agent, MCP or Driver, and it never resumes, interrupts or submits work to probe the session.
 
