@@ -74,6 +74,7 @@ class Supervisor:
         self.run_turn = run_turn
         self.active = {}
         self.owned = set()
+        self._registering: dict[str, str] = {}
         self.tasks = set()
         self.locks = {}
         self.recovering = {}
@@ -84,6 +85,11 @@ class Supervisor:
 
     def _lead(self, worker):
         return worker.consent.requester if worker.consent else self.lead
+
+    def registration_requester(self, identity: tuple[str, str]) -> str | None:
+        if self.owns(identity):
+            return self._registering.get(identity[1])
+        return None
 
     def owns(self, identity):
         return identity[0] == self.install_id and identity[1] in self.owned
@@ -663,10 +669,14 @@ class Supervisor:
         await self._new_task(worker)
         await self._owner("decide_session", **identity, state="approved")
         await self._check_authority(worker.consent)
-        member = await self._child(
-            worker, "register", name=f"{worker.kind} worker {worker.number}",
-            description=f"Local worker for task #{worker.number}.",
-        )
+        self._registering[worker.session] = self._lead(worker)
+        try:
+            member = await self._child(
+                worker, "register", name=f"{worker.kind} worker {worker.number}",
+                description=f"Local worker for task #{worker.number}.",
+            )
+        finally:
+            self._registering.pop(worker.session, None)
         worker.member = member["member_id"]
         await self._check_worker(worker)
         self.db.execute("UPDATE launches SET member=?, epoch=? WHERE task=?",

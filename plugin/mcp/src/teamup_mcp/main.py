@@ -747,7 +747,7 @@ async def _asks_for_features(socket_path, binding_key):
     try:
         answer = await _client_ipc.call(socket_path, binding_key, "adapter_features", {})
     except (ClientError, OSError, ValueError):
-        # No answer at all: the Client is away, older, or this is a stand-in.
+        # A missing or older Client gives no evidence of support.
         return False
     return isinstance(answer, dict) and answer.get("id_source") is True
 
@@ -1075,7 +1075,8 @@ def create_mcp(
     )
     methods = {entry.name: entry.name.removeprefix("teamup_") for entry in TOOLS}
     # What this Client answered about the source of a session ID. None: not asked yet.
-    features = {"id_source": None}
+    supports_source: bool | None = None
+    feature_lock = asyncio.Lock()
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -1089,8 +1090,8 @@ def create_mcp(
         session = None
         shared_dsh = False
         pin = None  # Diagnostic text only. It never selects a conversation.
-        # Where this call's session ID came from, from the code path taken and never from a
-        # tool argument or a setting. Claude Code and automatic detection send no value.
+        nonlocal supports_source
+        # Only an explicit identity path supplies a source. Detection never does.
         source = None
         try:
             if name not in methods:
@@ -1109,6 +1110,9 @@ def create_mcp(
                 raise invalid_authorization()
             elif identity_source == "standalone":
                 session = None
+            elif identity_source == "claude-code":
+                session = claude
+                source = "launch"
             elif identity_source == "antigravity":
                 session = antigravity_session(explicit=True)
                 source = "launch"
@@ -1138,10 +1142,10 @@ def create_mcp(
                 session = session or codex_session(server.request_context.meta)
             call_session = session
             if session is not None and source is not None:
-                if features["id_source"] is None:
-                    # Asked once before the first call that would carry the value.
-                    features["id_source"] = await _asks_for_features(socket_path, binding_key)
-                if features["id_source"]:
+                async with feature_lock:
+                    if supports_source is None:
+                        supports_source = await _asks_for_features(socket_path, binding_key)
+                if supports_source:
                     call_session = {**session, "id_source": source}
             if name == "teamup_create_room" and arguments.get("visible_to", ()) is None:
                 # Null is the same as leaving it out. Dropped here, after the ticket's digest
@@ -1199,7 +1203,7 @@ def create_mcp(
             if error.code in ("invalid_request", "unavailable"):
                 # The answer may be stale: an older Client, or one that was away. Ask again
                 # before the next call. This call is never repeated.
-                features["id_source"] = None
+                supports_source = None
             detail = error.message
             reason = refusal_reason(error.reason)
             if reason is not None:

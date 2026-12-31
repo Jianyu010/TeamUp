@@ -787,12 +787,15 @@ class Coordinator:
                 identity, params["state"], owner_decision=params.get("owner_decision", False)
             )
         if method == "record_session_origin":
-            return await self.bindings.record_session_origin(
-                identity,
-                params["origin"],
-                params["expected_member_id"],
-                requester_member_id=params.get("requester_member_id"),
-            )
+            try:
+                return await self.bindings.record_session_origin(
+                    identity,
+                    params["origin"],
+                    params["expected_member_id"],
+                    requester_member_id=params.get("requester_member_id"),
+                )
+            except ClientError as exc:
+                raise ClientError(exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}") from None
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":

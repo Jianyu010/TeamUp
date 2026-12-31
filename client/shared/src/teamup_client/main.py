@@ -557,7 +557,22 @@ async def _owner(args):
         if args.all_senders:
             params["all_senders"] = True
     elif args.decision is None:
-        method, params = "sessions", {}
+        report = await call(socket_path, key, "sessions", {})
+        try:
+            origins = await call(socket_path, key, "session_origins", {})
+        except ClientError:
+            origins = {"sessions": []}
+        by_session = {
+            (item["harness_instance_id"], item["session_key"]): item
+            for item in origins["sessions"]
+        }
+        for row in report["sessions"]:
+            current = by_session.get((row["harness_instance_id"], row["session_key"]), {})
+            kind = current.get("origin")
+            row["origin"] = kind if kind in ("normal", "worker", "unknown") else "can't be read"
+            if current.get("binding_pinned"):
+                row["binding_pinned"] = True
+        return report
     else:
         if args.session_key is None:
             raise ConfigError("Name the harness instance and session")
@@ -603,7 +618,14 @@ async def _owner(args):
         else:
             method = "decide_session"
             params["state"] = {"approve": "approved", "reject": "rejected"}[args.decision]
-    return await call(socket_path, key, method, params)
+            if args.decision == "approve" and sys.stdin.isatty():
+                if not _asks(f"Approve {args.harness_instance_id} {args.session_key} as your own session?"):
+                    return {"approved": False}
+                params["owner_decision"] = True
+    result = await call(socket_path, key, method, params)
+    if method == "decide_session" and params["state"] == "approved" and not params.get("owner_decision"):
+        print("Approved without a terminal. This records no proof of an owner decision.", file=sys.stderr)
+    return result
 
 
 ORIGIN_REFUSALS = {
@@ -654,19 +676,20 @@ async def _record_one(socket_path, key, row, kind, requester, *, asked):
         answer = await call(socket_path, key, "record_session_origin", params)
     except ClientError as error:
         named = f"{row['harness_instance_id']} {row['session_key']}"
+        print(f"{named} (requested member {row['member_id']}): {error.code}: {error.message}",
+              file=sys.stderr, flush=True)
         if error.code == "conflict" and asked:
             # A conflict alone never leads to a second question: only another, eligible
             # member of this session may be asked about, and only once in this run.
             again = await _origin_row(socket_path, key, row["harness_instance_id"], row["session_key"])
             if (
                 again is not None
-                and again["refusal"] is None
+                and again["eligible"]
                 and again["member_id"] is not None
                 and again["member_id"] != row["member_id"]
                 and _asks(_origin_question(kind, again, requester))
             ):
                 return await _record_one(socket_path, key, again, kind, requester, asked=False)
-        print(f"{named}: {error.code}: {error.message}", file=sys.stderr, flush=True)
         return 1
     print(json.dumps(answer, ensure_ascii=False, indent=2), flush=True)
     return 0

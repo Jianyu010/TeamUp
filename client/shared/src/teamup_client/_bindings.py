@@ -89,8 +89,8 @@ def valid_session(value):
         or isinstance(value, dict)
         and set(value) in ({"id", "kind"}, {"id", "kind", "id_source"})
         and SESSION_KEY(value["id"])
-        and value["kind"] in HARNESS_KINDS
-        and value.get("id_source", "call") in ID_SOURCES
+        and isinstance(value["kind"], str) and value["kind"] in HARNESS_KINDS
+        and ("id_source" not in value or isinstance(value["id_source"], str) and value["id_source"] in ID_SOURCES)
     )
 
 
@@ -300,7 +300,8 @@ class BindingManager:
         # version of the Client can use the store in between and record nothing (#854).
         self._never_sent: set[str] = set()
         self._release_owed.set()
-        self._worker_installations = self._origin_state()
+        if self._workers is not None:
+            notices.reserve_worker_installation(self._workers.install_id)
 
         saved_bindings = notices.session_member_bindings(self.state_profile)
         for binding in config.bindings:
@@ -1131,7 +1132,7 @@ class BindingManager:
             )
 
     async def _record_pin(self, session, profile) -> None:
-        binding, theirs = session.binding, False
+        binding, theirs, owner = session.binding, False, None
         if profile.get("owner_id") is not None:
             with suppress(ClientError):  # Then the Server decides.
                 owner = await self.verify_console_account()
@@ -1152,7 +1153,12 @@ class BindingManager:
                     member_auth=False,
                 )
             except ClientError as exc:
-                # The Server has just accepted the credential, so a conflict is about the account.
+                # A normal member also refuses a pin on re-enrollment.
+                if exc.code == "normal_member_pinned" or (
+                    exc.code == "conflict" and profile.get("owner_id") is not None and owner == profile["owner_id"]
+                ):
+                    session.pin_refused = True
+                    return
                 theirs = exc.code == "conflict"
                 if not theirs and exc.code != "unauthorized":
                     raise
@@ -1276,6 +1282,24 @@ class BindingManager:
             "session_key": binding.session_key,
             "member_token": binding.member_token,
         }
+        origin = self._enrollment_origin(session)
+        if origin:
+            try:
+                profile = await self._offer(
+                    binding.member_token, "/account/members", self.registration_token,
+                    {**body, "binding_pinned": False, **origin},
+                )
+            except ClientError as error:
+                if getattr(error, "http_status", None) != 405:
+                    raise
+                self.require_approved(session)
+                profile = await self._offer(
+                    binding.member_token, "/members", self.registration_token,
+                    {**body, "binding_pinned": False},
+                )
+            # The account-only fields must never reach the session.
+            public = {k: v for k, v in profile.items() if k not in {"origin", "cutoff_message_id"}}
+            return await self.confirm_member(session, public, owner_id)
         try:
             profile = await self._offer(
                 binding.member_token,
@@ -2483,6 +2507,8 @@ class BindingManager:
         owner_override: bool = False,
     ) -> dict:
         async with self._binding_changes, session.verification:
+            if self._workers is not None and session.identity[0] == self._workers.install_id:
+                raise ClientError("conflict", "Workers receive their members from the supervisor.")
             account = self._account_bearer(session, owner)
             if owner_override and not owner:
                 raise ClientError(
@@ -2556,6 +2582,18 @@ class BindingManager:
             pending_id, token = session.pending_bind
             if pending_id != target_id:
                 raise self.unsettled_error(session)
+            if self.is_static(session.identity):
+                # Preserve recovery of earlier transfers. A new credential has
+                # not left this Client and can be discarded if preflight fails.
+                try:
+                    members = await self._origin_members()
+                    self.require_approved(session)
+                    if any(m.get("member_id") == target_id and m.get("origin") == "normal" for m in members):
+                        raise ClientError("normal_member_pinned", "Use a session of its own for this member.")
+                except (ClientError, OSError, asyncio.CancelledError):
+                    if not earlier:
+                        self._clear_intent(session, token)
+                    raise
             held = incumbent if force else None
             if (
                 session.member_id == target_id
@@ -2729,7 +2767,7 @@ class BindingManager:
         """
         if identity[0] not in self._install_harnesses:
             raise ClientError("not_found", "Unknown session")
-        if owner_decision and identity[0] in self._worker_installations:
+        if owner_decision and self._worker_reserved(identity[0]):
             raise ClientError(
                 "conflict",
                 "This installation is or was set up for background workers, so the owner "
@@ -2746,11 +2784,10 @@ class BindingManager:
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
             return {"state": state, "server_release": self._reject(identity)}
-        if not self._notices.decide_session(*identity, state, server_url=self.state_profile):
+        if not self._notices.decide_session(
+            *identity, state, server_url=self.state_profile, owner_decision=owner_decision
+        ):
             raise ClientError("not_found", "Unknown session")
-        if owner_decision:
-            # The trigger ended any earlier proof with the decision above.
-            self._write_proof(identity)
         # No wait separates this from the store's transaction above.
         self._decisions[identity] = self._decisions.get(identity, 0) + 1
         self._refused_since.pop(identity, None)
@@ -3195,73 +3232,26 @@ class BindingManager:
             and not session.unbound
             and session.displaced_info is None
         )
-    def _origin_state(self) -> frozenset[str]:
-        """The Client's own record of how a member may be recorded (member-origin.md).
-
-        ``session_proofs`` holds the owner's own decision for exactly one session. A trigger
-        on ``sessions`` ends a proof with every change of its state and with its row, whatever
-        writes it, so an older Client cannot leave one behind. ``worker_installations``
-        remembers every installation that ever ran background workers: the policy may be
-        gone, the memory stays.
-        """
-        db = getattr(self._notices, "_db", None)
-        if db is None:  # A stand-in store keeps nothing of the Client's own.
-            return frozenset()
-        with db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS session_proofs (
-                    harness_instance_id TEXT NOT NULL,
-                    session_key TEXT NOT NULL,
-                    PRIMARY KEY (harness_instance_id, session_key)
-                ) WITHOUT ROWID
-            """)
-            db.execute("""
-                CREATE TRIGGER IF NOT EXISTS session_proofs_state AFTER UPDATE OF state ON sessions
-                BEGIN
-                    DELETE FROM session_proofs
-                    WHERE harness_instance_id = NEW.harness_instance_id
-                      AND session_key = NEW.session_key;
-                END
-            """)
-            db.execute("""
-                CREATE TRIGGER IF NOT EXISTS session_proofs_gone AFTER DELETE ON sessions
-                BEGIN
-                    DELETE FROM session_proofs
-                    WHERE harness_instance_id = OLD.harness_instance_id
-                      AND session_key = OLD.session_key;
-                END
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS worker_installations (
-                    harness_instance_id TEXT PRIMARY KEY
-                ) WITHOUT ROWID
-            """)
-            install = getattr(getattr(self._workers, "policy", None), "install", None)
-            if isinstance(install, str) and install:
-                db.execute("INSERT OR IGNORE INTO worker_installations VALUES (?)", (install,))
-        return frozenset(
-            row[0] for row in db.execute("SELECT harness_instance_id FROM worker_installations")
-        )
-
-    def _has_proof(self, identity: tuple[str, str]) -> bool:
-        """Whether the owner decided for exactly this session on this device."""
-        db = getattr(self._notices, "_db", None)
-        if db is None:
-            return False
+    def _worker_reserved(self, install: str) -> bool:
         try:
-            return db.execute(
-                "SELECT 1 FROM session_proofs WHERE harness_instance_id = ? AND session_key = ?",
-                identity,
-            ).fetchone() is not None
-        except sqlite3.Error:  # A database that never had the table has no proof.
-            return False
+            return self._notices.worker_installation(install)
+        except sqlite3.Error:
+            raise unavailable() from None
 
-    def _write_proof(self, identity: tuple[str, str]) -> None:
-        db = getattr(self._notices, "_db", None)
-        if db is None:
-            return
-        with db:
-            db.execute("INSERT OR REPLACE INTO session_proofs VALUES (?, ?)", identity)
+    def _enrollment_origin(self, session: Session) -> dict:
+        identity = session.identity
+        if self.account_token is None or self.is_static(identity):
+            return {}
+        try:
+            if self._notices.worker_installation(identity[0]):
+                requester = self._workers.registration_requester(identity) if self._workers else None
+                return {"origin": "worker", "requester_member_id": requester} if requester else {}
+            if self._notices.session_proof(*identity):
+                return {"origin": "normal"}
+        except sqlite3.Error:
+            # Unavailable evidence never grants a classification.
+            pass
+        return {}
 
     def knows_key(self, key: str) -> bool:
         """Whether a key belongs to the owner, an installation, a grant or a static binding."""
@@ -3289,7 +3279,7 @@ class BindingManager:
 
     def _origin_refusal(self, identity: tuple[str, str], member: dict | None) -> str | None:
         """Why this session may not be recorded at all, before the Server is asked."""
-        if identity[0] in self._worker_installations:
+        if self._worker_reserved(identity[0]):
             return "conflict"
         if self.is_static(identity) or (member is not None and member.get("binding_pinned") is True):
             return "binding_pinned"
@@ -3320,7 +3310,7 @@ class BindingManager:
         session = self.sessions.get(identity)
         if session is None:
             raise ClientError("not_found", "Unknown session")
-        if identity[0] in self._worker_installations:
+        if self._worker_reserved(identity[0]):
             raise ClientError(
                 "conflict",
                 "This installation is or was set up for background workers, so none of its "
@@ -3333,32 +3323,45 @@ class BindingManager:
             )
         if self.account_token is None:
             raise ClientError("unauthorized", "Sign in to record how a member came in")
-        member = await self._bound_now(session)
-        if (
-            member is None
-            or not isinstance(member.get("member_id"), str)
-            or member["member_id"].lower() != expected_member_id.lower()
-        ):
-            raise ClientError(
-                "conflict",
-                "The session holds another member now, or none at all. Nothing was recorded.",
+        async with self._binding_changes:
+            member = await self._bound_now(session)
+            self.require_approved(session)
+            if self._worker_reserved(identity[0]):
+                raise ClientError("conflict", "This installation is reserved for workers.")
+            if (
+                member is None
+                or not isinstance(member.get("member_id"), str)
+                or member["member_id"].lower() != expected_member_id.lower()
+            ):
+                raise ClientError(
+                    "conflict",
+                    "The session holds another member now, or none at all. Nothing was recorded.",
+                )
+            if member.get("binding_pinned") is True:
+                raise ClientError(
+                    "binding_pinned",
+                    "This member's binding is pinned, which several chats can share. "
+                    "Use a session of its own.",
+                )
+            body = {"origin": origin}
+            if requester_member_id is not None:
+                body["requester_member_id"] = requester_member_id
+            return await self._upstream.request(
+                "POST",
+                f"/account/members/{expected_member_id}/origin",
+                self.account_token,
+                body=body,
+                member_auth=False,
             )
-        if member.get("binding_pinned") is True:
-            raise ClientError(
-                "binding_pinned",
-                "This member's binding is pinned, which several chats can share. "
-                "Use a session of its own.",
-            )
-        body = {"origin": origin}
-        if requester_member_id is not None:
-            body["requester_member_id"] = requester_member_id
-        return await self._upstream.request(
-            "POST",
-            f"/account/members/{expected_member_id}/origin",
-            self.account_token,
-            body=body,
-            member_auth=False,
+
+    async def _origin_members(self) -> list[dict]:
+        listing = await self._upstream.request(
+            "GET", "/account/members", self.account_token,
+            query={"include_origin": "true"}, member_auth=False,
         )
+        if not isinstance(listing.get("members"), list):
+            raise unavailable()
+        return [member for member in listing["members"] if isinstance(member, dict)]
 
     async def session_origins(self) -> dict:
         """Every session this Client knows, with the member it holds and what the Server recorded.
@@ -3370,29 +3373,20 @@ class BindingManager:
         readable = False
         if self.account_token is not None:
             try:
-                listing = await self._upstream.request(
-                    "GET", "/account/members", self.account_token,
-                    query={"include_origin": "true"}, member_auth=False,
-                )
+                members = await self._origin_members()
+                readable = True
             except ClientError:
-                listing = {}
-            if isinstance(listing.get("members"), list):
-                members, readable = listing["members"], True
+                pass
         by_binding: dict[tuple[str, str], dict] = {}
-        by_member: dict[str, dict] = {}
         for member in members:
             if not isinstance(member, dict):
                 continue
             harness, session_key = member.get("bound_harness"), member.get("bound_session_key")
             if isinstance(harness, str) and isinstance(session_key, str):
                 by_binding[(harness, session_key)] = member
-            if isinstance(member.get("member_id"), str):
-                by_member[member["member_id"].lower()] = member
         rows = []
         for identity, session in sorted(self.sessions.items()):
             listed = by_binding.get(identity)
-            if listed is None and session.member_id is not None:
-                listed = by_member.get(session.member_id.lower())
             member_id = session.member_id
             if isinstance(listed, dict) and isinstance(listed.get("member_id"), str):
                 member_id = listed["member_id"]
@@ -3407,7 +3401,7 @@ class BindingManager:
                 "readable": readable,
             }
             row["refusal"] = self._origin_refusal(
-                identity, listed if isinstance(listed, dict) else ({"member_id": member_id} if member_id else None)
+                identity, listed
             )
             row["eligible"] = row["refusal"] is None and readable and row["origin"] == "unknown"
             rows.append(row)
