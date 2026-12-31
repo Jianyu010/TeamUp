@@ -33,6 +33,7 @@ from tests._source import MCP_PYTHONPATH
 PIN = "TEAMUP_DSH_SESSION"
 NATIVE = "DSH_SESSION_ID"
 REGISTER = {"name": "Reviewer", "description": "Reviews changes."}
+NO_CHAT_ID = "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin."
 CALLS = {"register": REGISTER, "binding_status": {}, "release_binding": {}, "list_rooms": {}}
 
 
@@ -87,6 +88,24 @@ def test_a_missing_chat_id_is_refused_with_its_cause_and_the_way_forward(socket_
 
     # An installation that asks its owner first shows that no approval is requested either.
     with_client(socket_dir, scenario, auto_approve=False)
+
+
+@pytest.mark.parametrize("source", ["dsh", None], ids=["per-chat", "autodetected"])
+def test_a_pin_of_only_spaces_is_a_missing_chat_id_and_selects_no_live_chat(socket_dir, source):
+    """#1051: the same answer in both modes, also where DSH names a chat that has a member."""
+    live = str(uuid4())
+
+    async def scenario(developer):
+        async with peer(developer, {PIN: live}) as session:
+            member = await tool(session, "register", **REGISTER)
+        before = developer.sessions()
+        async with peer(developer, {PIN: "   ", NATIVE: live}, source=source) as session:
+            for name, text in (await refusals(session)).items():
+                assert text == f"invalid_request: {NO_CHAT_ID}", name
+                assert member["member_id"] not in text and live not in text, name
+        assert developer.sessions() == before
+
+    with_client(socket_dir, scenario)
 
 
 def test_two_chat_ids_that_disagree_are_refused_and_neither_wins(socket_dir):

@@ -52,7 +52,7 @@ Add the row to `profiles/desktop/cordis.patch.yml` under `DSH_HOME` (`~/.dsh` on
       TEAMUP_BINDING_KEY: <the binding key of this TeamUp installation>
 ```
 
-- `command` is optional. Without it the plugin starts `teamup-mcp` from `PATH`. With it, name the `teamup-mcp` of your TeamUp Client installation; on Windows use its path there. The plugin adds `--identity-source dsh` itself, so you do not pass it.
+- `command` is optional. By default the plugin starts `teamup-mcp` from `PATH`. To choose an executable, use the path to `teamup-mcp` in your TeamUp Client installation. On Windows, point `command` directly at `teamup-mcp.exe` because a wrapper such as `cmd.exe` can exit first and leave the child process running. The plugin adds `--identity-source dsh` itself.
 - If `teamup-mcp` cannot start, the chat has no TeamUp tools, the plugin's log says why, and calls that would reach a shared entry are still refused.
 - The plugin starts `teamup-mcp --identity-source dsh`. A TeamUp Client whose `teamup-mcp` does not know that option refuses to start; update the Client. The chat then has no TeamUp tools, and the plugin's log says that connecting to `teamup-mcp` failed.
 - `TEAMUP_SOCKET` is the `socket_path` from your Client configuration, and `TEAMUP_BINDING_KEY` is the `binding_key` of the installation in the same file, under `installs`. Both files are private. Never paste the key into a chat, an issue or a log.
