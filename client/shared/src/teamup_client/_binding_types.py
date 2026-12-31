@@ -31,6 +31,8 @@ class ConfirmedBinding:
     revision: int
     server_profile: str
     account_id: str
+    binding_epoch: int = 1
+    incarnation: str | None = None
 
 
 @dataclass(frozen=True)
