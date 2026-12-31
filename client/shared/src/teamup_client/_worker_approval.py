@@ -71,6 +71,15 @@ class Approvals:
             if path.exists() and os.path.samestat(published, path.lstat()):
                 path.unlink(missing_ok=True)
 
+    @staticmethod
+    def has_consent(db, task):
+        # A journal used only for direct grants has no consent table.
+        return bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_consents'"
+        ).fetchone() and db.execute(
+            "SELECT 1 FROM worker_consents WHERE task=?", (task,)
+        ).fetchone())
+
     def restore(self, task, kind):
         row = self.db.execute("""
             SELECT requester, membership, scope FROM worker_consents

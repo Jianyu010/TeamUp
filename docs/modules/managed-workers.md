@@ -347,9 +347,9 @@ the origin from a matching digest or fills in missing IDs from today’s policy.
 These checks govern only the notice. The process proof above applies to
 every entry, even when no notice is allowed.
 
-If stopping a proven group fails, keep its record for the next start.
-Otherwise, after checking the process, settle an entry missing any of the
-three IDs locally. Clear the process record and reply link and mark its
+For an entry missing any of the three IDs, keep its record for the next
+start if stopping a proven group fails. Otherwise settle that entry locally
+after the process check. Clear the process record and reply link and mark its
 running replies `blocked` in one transaction. Write one redacted line to
 stderr. The launch still counts and the worker can answer new mentions
 after the usual checks. Keep a complete record for a different installation,

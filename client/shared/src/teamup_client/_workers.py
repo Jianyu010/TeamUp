@@ -178,9 +178,12 @@ class Supervisor:
                     task.cancel()
                 await asyncio.gather(*self.tasks, return_exceptions=True)
                 if self.revoked:
+                    # A legacy group that failed to stop still needs its proof.
                     self.db.execute(
                         "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
-                        "WHERE grant_id=? AND pid IS NOT NULL", (self.policy.digest,)
+                        "WHERE grant_id=? AND pid IS NOT NULL "
+                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
+                        (self.policy.digest,),
                     )
 
     def _reserve(self, task, kind, consent=None):
@@ -249,20 +252,36 @@ class Supervisor:
             except (ValueError, TypeError, OverflowError, OSError, RecursionError):
                 _log("leftover_invalid")
                 continue
+            install, room, lead = row[12:]
+            missing_origin = None in (install, room, lead)
             if proven:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except OSError:
                     _log("leftover_stop_failed", number)
+                    if missing_origin:
+                        continue  # Keep the proof for the next start.
                 else:
                     _log("leftover_stopped", number)
             else:
                 _log("leftover_unproven", number)
             # Process ownership above is independent of the notice destination.
             # Never infer a missing origin from the current grant.
-            install, room, lead = row[12:]
-            if install == self.install_id and room == self.room and is_uuid(lead):
-                pending.append((task, lead, number, kind, session, member, epoch, link, pid, started, state))
+            if missing_origin:
+                _log("interrupted_missing_origin", number)
+                self._try_settle_interruption(task, number)
+                continue
+            if install != self.install_id or room != self.room or not is_uuid(lead):
+                continue
+            if not self.approvals:
+                if lead != self.lead:
+                    continue
+                # Switching to a direct grant must not bypass the old consent.
+                if grant != self.policy.digest and Approvals.has_consent(self.db, task):
+                    _log("interrupted_not_sent", number)
+                    self._try_settle_interruption(task, number)
+                    continue
+            pending.append((task, lead, number, kind, session, member, epoch, link, pid, started, state))
         return pending
 
     def _interrupted_event(self, task, link, pid, started, state):
@@ -311,7 +330,9 @@ class Supervisor:
         finally:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
-        self.recovering.pop(task).set()
+        # Silent recovery happens before notice waiters are installed.
+        if waiter := self.recovering.pop(task, None):
+            waiter.set()
 
     def _try_settle_interruption(self, task, number):
         try:
