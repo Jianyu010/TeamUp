@@ -10,11 +10,14 @@ the real shell below.
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from test_labels import _job_names
@@ -143,11 +146,24 @@ def _shell_expanded(job: str) -> list[str]:
     words = " ".join(path if re.fullmatch(r"[\w./*?\[\]-]+", path) else shlex.quote(path) for path in paths)
     script = "shopt -s nullglob; " + (f"GLOBIGNORE={shlex.quote(':'.join(ignored))}; " if ignored else "")
     result = subprocess.run(
-        ["bash", "-c", f"{script}printf '%s\\n' {words}"], cwd=ROOT, env=minimal_env(),
+        [_bash(), "-c", f"{script}printf '%s\\n' {words}"], cwd=ROOT, env=minimal_env(),
         capture_output=True, text=True, check=False, timeout=allow(PROCESS_START_TIMEOUT),
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.split()
+
+
+def _bash() -> str:
+    """A real bash for the glob of a Linux job.
+
+    ``bash`` on a Windows runner's PATH is the WSL starter, which has no distribution. The
+    runner runs its own ``shell: bash`` steps with Git Bash, and that is the one taken here.
+    """
+    if os.name != "nt":
+        return shutil.which("bash") or "/bin/bash"
+    git = Path(r"C:\Program Files\Git\bin\bash.exe")
+    assert git.is_file(), f"no Git Bash at {git}"
+    return str(git)
 
 
 # ---- the Windows Server unit tests -----------------------------------------------------------
@@ -250,7 +266,9 @@ def test_pytest_itself_collects_every_worker_test_in_exactly_one_job():
             *(f"--ignore-glob={value}" if is_glob else f"--ignore={value}" for is_glob, value in run.ignored),
             *_shell_expanded(_jobs()[name]),
         ))
-    whole = tuple(sorted(str(path.relative_to(ROOT)) for path in (ROOT / "tests/integration").glob("test_worker_*.py")))
+    whole = tuple(sorted(
+        path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/integration").glob("test_worker_*.py")
+    ))
     with ThreadPoolExecutor(len(commands) + 1) as pool:
         everything, *parts = pool.map(_collect, [whole, *commands])
     # Sorted lists, not sets: a test that two jobs run is an error too.
