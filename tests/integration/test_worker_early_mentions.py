@@ -506,7 +506,7 @@ def test_a_mention_ends_in_silence_when_the_policy_is_withdrawn(lab, reads):
     dsh, task, message = waiting_mention(lab, reads)
     before, policy = turns(dsh), lab.policy.read_bytes()
     with unrestored(lab, reads, "after", task):
-        assert stored(lab)[message] == "waiting"
+        wait_until(lambda: stored(lab)[message] == "waiting")
         lab.policy.unlink()
         wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
         reads.lost = lambda: False
