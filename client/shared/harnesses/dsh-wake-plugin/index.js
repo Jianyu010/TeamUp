@@ -205,18 +205,23 @@ export async function startWakeBridge(
 
 export function apply(ctx, config = {}) {
   // Wake follows the agent, even if its tools are disabled or failed to start.
-  const missing = missingSetup(config);
-  const isLive = missing.length ? undefined : id => ctx.get('agents')?.get(id)?.id === id;
+  const connection = connectionOf(config);
+  const isLive = connection.state === 'none' ? undefined : id => ctx.get('agents')?.get(id)?.id === id;
   if (config.perChat !== undefined) {
     ctx.logger?.warn?.('TeamUp: perChat no longer counts. Every chat gets its own TeamUp process when the row '
-      + 'carries the launch and the connection; remove perChat from the plugin row.');
+      + 'carries the connection; remove perChat from the plugin row.');
   }
-  if (isLive) {
+  if (connection.state === 'complete') {
     const mount = scope => installPerChat(scope, config);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
+  } else if (connection.state === 'half') {
+    const mount = scope => installGuardOnly(scope, config, connection.missing);
+    if (ctx.inject) ctx.inject(['tools'], mount);
+    else mount(ctx);
   } else {
-    ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has no ' + missing.join(' and no ') + '.'
+    ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has no connection '
+      + '(TEAMUP_PROFILE, or TEAMUP_SOCKET with TEAMUP_BINDING_KEY).'
       + (pinnedSharedEntry(ctx) ? ' A shared entry that pins a chat still answers every chat as that chat.' : ''));
   }
   let mounted = false;
@@ -266,16 +271,41 @@ function warnSharedPin(ctx) {
   }
 }
 
-/** What the row still lacks before every chat gets its own process. There is no switch for it. */
-function missingSetup(config) {
+/** How the row connects to the Client. There is no switch for the route; the connection decides. */
+function connectionOf(config) {
   const settings = config?.env ?? config ?? {};
   const named = (value) => typeof value === 'string' && value.trim().length > 0;
-  const missing = [];
-  if (!named(config?.command)) missing.push('command');
-  if (!(named(settings.TEAMUP_PROFILE) || (named(settings.TEAMUP_SOCKET) && named(settings.TEAMUP_BINDING_KEY)))) {
-    missing.push('connection (TEAMUP_PROFILE, or TEAMUP_SOCKET with TEAMUP_BINDING_KEY)');
+  const profile = named(settings.TEAMUP_PROFILE);
+  const socket = named(settings.TEAMUP_SOCKET);
+  const key = named(settings.TEAMUP_BINDING_KEY);
+  if (profile || (socket && key)) return { state: 'complete' };
+  if (socket || key) return { state: 'half', missing: socket ? 'TEAMUP_BINDING_KEY' : 'TEAMUP_SOCKET' };
+  return { state: 'none' };
+}
+
+function guardMissing(ctx) {
+  const reason = typeof ctx.tools?.guard === 'function' ? 'failed to install' : 'is missing';
+  ctx.logger?.warn?.('TeamUp: DSH ' + hostVersion(ctx) + ' global tools.guard ' + reason
+    + '. No chat process starts and no TeamUp tools are registered; a shared TeamUp entry stays outside this plugin.');
+}
+
+/** A half connection is a mistake, not a wake-only row: refuse a shared entry and start no chat. */
+function installGuardOnly(ctx, config, missing) {
+  const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
+  const guard = exec => {
+    if (!exec.name.startsWith(prefix) && !/^mcp__.+__teamup_/.test(exec.name)) return;
+    return { reason: REFUSAL };
+  };
+  let unguard;
+  try {
+    unguard = ctx.tools.guard(guard);
+  } catch {
+    guardMissing(ctx);
+    return;
   }
-  return missing;
+  ctx.effect(() => unguard);
+  ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has '
+    + (missing === 'TEAMUP_SOCKET' ? 'TEAMUP_BINDING_KEY without TEAMUP_SOCKET' : 'TEAMUP_SOCKET without TEAMUP_BINDING_KEY') + '.');
 }
 
 // The SDK handles MCP framing and requests. Own the spawn so that closing a
@@ -483,9 +513,7 @@ function installPerChat(ctx, config) {
   try {
     unguard = ctx.tools.guard(guard);
   } catch {
-    const reason = typeof ctx.tools?.guard === 'function' ? 'failed to install' : 'is missing';
-    ctx.logger?.warn?.('TeamUp: DSH ' + hostVersion(ctx) + ' global tools.guard ' + reason
-      + '. No chat process starts and no TeamUp tools are registered; a shared TeamUp entry stays outside this plugin.');
+    guardMissing(ctx);
     return;
   }
   ctx.effect(() => unguard);
