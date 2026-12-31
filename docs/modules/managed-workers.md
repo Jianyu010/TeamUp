@@ -565,7 +565,11 @@ Only time connected to the Server counts. A missing answer while connected
 consumes that time. A disconnect
 pauses the clock. A retry does not reset it. At the limit the Client makes
 the turn final before attempting the same unanswered-mention notice under
-`wake-<event>`, with the same authority checks and delivery limits. A real
+`wake-<event>`, with the same authority checks and delivery limits.
+If the queue reports an unknown outcome with `can_retry: false`, a pre-start
+check ends the turn immediately as at the limit (including an admitted first
+turn), and a notice with that outcome ends its retries and frees later turns.
+A real
 refusal, withdrawn permission, a finished task or an ended worker stops the
 wait immediately and silently. Client shutdown stops the wait immediately
 too. A new Client may resume a still-queued turn once after fresh checks,
