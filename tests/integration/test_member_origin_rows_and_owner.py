@@ -17,6 +17,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from teamup_client.ipc import ClientError, call
+from test_adapter_source import CODEX, adapter, older_client, release  # noqa: F401 - a fixture
 from test_member_origin_approval import (
     PROVISION,
     Desk,
@@ -27,7 +28,6 @@ from test_member_origin_approval import (
     unknown_member,
     worker_desk,  # noqa: F401 - a fixture
 )
-from test_own_chat_mark import CODEX, adapter, older_client, release  # noqa: F401 - a fixture
 from test_worker_client_loss import client, lab  # noqa: F401 - a fixture
 
 from tests._env import minimal_env
