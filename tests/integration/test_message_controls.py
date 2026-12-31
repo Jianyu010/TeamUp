@@ -22,7 +22,6 @@ import asyncio
 import json
 import sqlite3
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
 from threading import Event
@@ -519,7 +518,6 @@ def test_the_same_members_new_session_retries_the_identical_request_and_gets_onl
     flag of the earlier chat."""
     with fixture_directory() as directory, _relay("send_message", True) as relay:
         sender = Developer(Path(directory), "alice", relay.server_port)
-        root = Path(directory)
         with _leader_stack(directory, sender, relay, 1) as (api, _child, _reads):  # the owner signs in to bind the session
             params = _prepare(api, sender, "send_message")
             room = params["room_id"]
@@ -627,7 +625,7 @@ def test_two_board_refusals_with_a_complete_chain_select_only_the_successor():
     the successor, and the earlier reference answers not_found."""
     with fixture_directory() as directory, _relay("send_message", False) as relay:
         sender = Developer(Path(directory), "alice", relay.server_port)
-        with _leader_stack(directory, sender, relay, 1) as (api, child, reads):
+        with _leader_stack(directory, sender, relay, 1) as (api, _child, _reads):
             params = _prepare(api, sender, "send_message")
             room = params["room_id"]
             first = _refuse_for_the_board(sender, api, room, relay)
