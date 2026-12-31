@@ -281,20 +281,33 @@ def test_the_owners_word_counts_for_the_member_that_was_shown(desk):  # noqa: F8
         assert [kind_of(desk, first), kind_of(desk, second)] == ["unknown", "normal"]
 
 
+def member_elsewhere(desk, session):  # noqa: F811
+    """A real member of the same account, on another device."""
+    account = json.loads(desk.dev.config_path.read_text())["account_token"]
+    return httpx.post(
+        f"http://127.0.0.1:{desk.server_port}{PROVISION}", headers={"Authorization": f"Bearer {account}"},
+        json={"harness_instance_id": "elsewhere", "session_key": session, "member_token": secrets.token_urlsafe(32),
+              "name": "Far Away", "description": "Works elsewhere."}, timeout=30, trust_env=False,
+    ).raise_for_status().json()["member_id"]
+
+
 def test_the_owners_connection_refuses_what_the_command_refuses(desk):  # noqa: F811
-    """The checks belong to the Client, not to the question at the terminal."""
+    """The checks belong to the Client, not to the question at the terminal. Each call names the real member,
+    so that only the session is wrong.
+    """
     with desk.client():
-        token = secrets.token_urlsafe(32)
-        assert desk.read("elsewhere", "their session", token)[0] == "unknown"  # The same account, another device.
+        far, near = member_elsewhere(desk, "their session"), unknown_member(desk)[1]
         shared = static_member(desk, "Shared Chats")
-        binding, = json.loads(desk.dev.config_path.read_text())["bindings"]
-        for install, session, member in (("elsewhere", "their session", str(uuid4())),
-                                         ("ordinary", str(uuid4()), str(uuid4())), ("desktop", "test-agent", shared)):
-            with pytest.raises(ClientError):
+        for install, session, member, code in (
+            ("elsewhere", "their session", far, "not_found"),  # Another device.
+            ("ordinary", str(uuid4()), near, "not_found"),  # No such session.
+            ("desktop", "test-agent", shared, "binding_pinned"),  # A static binding, which several chats can share.
+        ):
+            with pytest.raises(ClientError) as refused:
                 record(desk, session, member, install, origin="normal")
+            assert refused.value.code == code, session
         assert not asked_the_server(desk)
-        assert desk.read("elsewhere", "their session", token)[0] == "unknown"
-        assert desk.read("desktop", "test-agent", binding["member_token"])[0] == "unknown"
+        assert [kind_of(desk, member) for member in (far, near, shared)] == ["unknown"] * 3
         session, member = unknown_member(desk)
         record(desk, session, member, origin="normal")
         assert desk.kind(session) == "normal"
@@ -307,8 +320,9 @@ def test_the_owners_connection_refuses_a_worker_installation(worker_desk):  # no
 
     def refused():
         session, member = unknown_member(desk, "workers", "Busy Hand")
-        with pytest.raises(ClientError):
+        with pytest.raises(ClientError) as refusal:
             record(desk, session, member, "workers", origin="normal")
+        assert refusal.value.code == "conflict"
         assert not asked_the_server(desk)
         assert desk.kind(session, "workers") == "unknown"
 
