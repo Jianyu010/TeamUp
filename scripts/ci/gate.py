@@ -256,7 +256,7 @@ class GitHub:
             if not isinstance(batch, list) or len(batch) > 100:
                 raise urllib.error.URLError(f"invalid check-runs page {page}")
             count = data.get("total_count")
-            if count is not None and type(count) is not int:
+            if type(count) is not int:
                 raise urllib.error.URLError("invalid check-runs count")
             if page == 1:
                 total = count
