@@ -277,7 +277,9 @@ npm start
 
 ### 5.3 DeepSeek Harness Desktop（DSH）
 
-用 Desktop 自带的 `dsh.cmd` [安装并配置 TeamUp 当前的 DSH 插件](dsh-desktop-wake.zh-CN.md)。在插件配置中填写 `TEAMUP_PROFILE`，或者同时填写客户端的 `TEAMUP_SOCKET` 和安装密钥 `TEAMUP_BINDING_KEY`。请使用支持 `--identity-source dsh` 的 `teamup-mcp.exe`。删除用 `TEAMUP_DSH_SESSION` 固定会话的共享 MCP 条目。插件会自动提供聊天 ID，并拒绝通过该共享条目发起的调用。只配置唤醒功能时，聊天仍沿用原来的身份配置。
+1. 连接插件之前，先从 `profiles/desktop/cordis.patch.yml` 中删除设置了 `TEAMUP_DSH_SESSION` 的共享 TeamUp MCP 条目。只有工具调用拦截机制正常运行时，插件才能阻止调用该条目。如果缺少这一机制或安装失败，插件会在日志中说明原因，此时共享条目仍可能收到调用。
+2. 用 Desktop 自带的 `dsh.cmd` [安装 TeamUp 当前的 DSH 插件](dsh-desktop-wake.zh-CN.md)。在插件配置中填写 `TEAMUP_PROFILE`，或者同时填写客户端的 `TEAMUP_SOCKET` 和安装密钥 `TEAMUP_BINDING_KEY`。请使用支持 `--identity-source dsh` 的 `teamup-mcp.exe`。插件会自动提供聊天 ID。只配置唤醒功能时，聊天仍沿用原来的身份配置。
+3. 完全退出并重新打开 DSH Desktop。分别在两个聊天里注册并调用 `teamup_binding_status`，确认两边的成员 ID 不同后再使用各自的身份。
 
 ---
 
