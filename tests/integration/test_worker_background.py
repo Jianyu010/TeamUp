@@ -241,9 +241,9 @@ def assert_the_turn_was_not_started(lab, home, task, pid):  # noqa: F811
     assert len(lines) == 1, lines
     entry = json.loads(lines[0])
     assert entry["task_number"] == task["task_number"]
-    # The contract names no words for this line; it rules out the broken pipe. The exact
-    # failure is checked at the turn itself, in the two cases below.
-    assert entry["reason"] != "BrokenPipeError", entry
+    # "That line contains the fixed text `Worker turn was not started` and no private
+    # details."
+    assert "Worker turn was not started" in lines[0], lines[0]
     # One redacted line: no path, no process number, no key.
     assert str(lab.root) not in lines[0] and str(pid) not in lines[0]
     assert lab.dev.binding_key not in lines[0]
@@ -363,6 +363,9 @@ def test_a_late_save_fails_the_turn_as_not_started(tmp_path, monkeypatch, keeper
         ))
         try:
             if keeper_stopped:
+                async with asyncio.timeout(15):
+                    while not records:
+                        await asyncio.sleep(0.01)
                 await asyncio.sleep(0.5)  # The Client has had its chance to write "go".
                 os.kill(keepers[0].get_pid(), signal.SIGCONT)
             with pytest.raises(ValueError, match="Worker turn was not started"):
@@ -375,6 +378,28 @@ def test_a_late_save_fails_the_turn_as_not_started(tmp_path, monkeypatch, keeper
         assert records, "the save never began"
 
     asyncio.run(run())
+
+
+def test_a_go_that_can_no_longer_be_written_fails_the_turn_as_not_started(tmp_path, monkeypatch):
+    """"If writing "go" fails because the gate has already ended, the same outcome and stderr
+    text apply." The gate ends between the Client's last look and its write."""
+    from teamup_harnesses import workers
+
+    write, tried = os.write, []
+
+    def broken(fd, data):
+        if data != b"g":
+            return write(fd, data)
+        tried.append(fd)
+        raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(os, "write", broken)
+    with pytest.raises(ValueError, match="Worker turn was not started"):
+        asyncio.run(asyncio.wait_for(workers.run_turn(
+            "dsh", tmp_path / "unused", tmp_path, tmp_path, "probe", "original",
+            record=lambda *identity: True,
+        ), 15))
+    assert tried, "no go was written"
 
 
 def test_a_keeper_that_never_reports_leaves_no_reader_behind(tmp_path, monkeypatch):
