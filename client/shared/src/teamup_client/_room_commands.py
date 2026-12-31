@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
 from . import _hidden_rooms
@@ -321,6 +322,44 @@ class PendingMessage:
     close: Callable[[], Awaitable[None]]
 
 
+def _no_message() -> ClientError:
+    return ClientError("not_found", "No matching local message.")
+
+
+def _message_status(row: sqlite3.Row, current: bool) -> dict:
+    """Project only public evidence, including writes by a pre-upgrade Client."""
+    reason = row["reason"]
+    if row["confirmed"]:
+        state, reason = "confirmed", "confirmed"
+    elif row["blocked"] and reason in (None, "legacy_unclassified", "unavailable"):
+        # A still-open old writer may have set only the block bit.
+        state = "unknown" if row["attempts"] else "refused"
+        reason = "legacy_unclassified"
+    elif row["rejection"] or row["state"] == "refused":
+        state, reason = "refused", reason or row["rejection"]
+    elif row["attempts"]:
+        state = "unknown"
+        reason = reason or "outcome_unknown"
+    elif row["blocked"]:
+        state = "never_sent" if reason == "withdrawn" else "refused"
+    elif row["state"] == "temporary":
+        state, reason = "temporary", "unavailable"
+    else:
+        state, reason = "never_sent", "not_sent"
+    held = not (row["blocked"] or row["confirmed"] or row["rejection"])
+    retry = bool(current and row["retained"] and not row["confirmed"]
+                 and (not row["blocked"] or reason == "board_changed"))
+    value = command_disposition({
+        "state": state, "reason": reason or "legacy_unclassified",
+        "holds_slot": held, "can_retry": retry,
+    })
+    if value is None:
+        raise unavailable()
+    value.update(can_withdraw=False, can_stop_trying=False)
+    value["operation_ref"] = str(UUID(row["operation_ref"])) if current else None
+    return value
+
+
 class RoomCommands[ActiveBinding: Binding]:
     def __init__(
         self,
@@ -355,6 +394,62 @@ class RoomCommands[ActiveBinding: Binding]:
                     self._store.block_command(pending.operation_id, attempt=pending.attempts, redact=True)
 
         return PendingMessage(fields, close)
+
+
+    def message_status(
+        self, binding: ActiveBinding, room_id: str, client_message_id: str, *, operation_id: str | None = None
+    ) -> dict:
+        origin = _message_origin(binding)
+        if origin is None:
+            raise _no_message()
+        scope = CommandScope(binding.server_profile, binding.account_id, binding.member_id, room_id.lower())
+        keys: tuple[str, ...] = (_fingerprint(client_message_id),)
+        if event := wake_event_from_key(client_message_id):
+            keys += (_fingerprint(["wake_event_id", event]),)
+        matches = [
+            row for row, current in self._store.message_groups(actor=scope.actor, room_id=scope.room_id, keys=keys)
+            if current and row["origin_binding"] == origin.binding and row["binding_epoch"] == origin.epoch
+            and row["incarnation"] == origin.incarnation
+            and (operation_id is None or row["operation_id"] == operation_id)
+        ]
+        if len(matches) != 1:
+            raise _no_message()
+        return _message_status(matches[0], True)
+
+    def owner_messages(
+        self, profile: str, scopes: set[tuple[str, str]], *, binding: str | None = None,
+        member_id: str | None = None, operation_ref: str | None = None,
+    ) -> dict:
+        if member_id is not None and not any(member == member_id for member, _ in scopes):
+            raise _no_message()
+        entries = []
+        for row, current in self._store.message_groups(reference=operation_ref):
+            server, account, member = json.loads(row["actor"])
+            if server != profile or (member, account) not in scopes:
+                continue
+            if operation_ref is not None:
+                if current and row["operation_ref"] == UUID(operation_ref).hex:
+                    return _message_status(row, True)
+                continue
+            known = row["origin_binding"] is not None
+            if binding is not None:
+                if row["origin_binding"] != binding:
+                    continue
+            elif known or member != member_id:
+                continue
+            result = _message_status(row, current)
+            if current and not (
+                result["holds_slot"] or result["can_retry"] or result["reason"] == "legacy_unclassified"
+            ):
+                continue
+            entries.append({
+                **result, "room_id": row["room_id"], "member_id": member,
+                "binding_epoch": row["binding_epoch"], "created_at": row["created_at"],
+                "origin_known": known,
+            })
+        if operation_ref is not None:
+            raise _no_message()
+        return {"messages": entries}
 
     def invalidate_member(
         self, server_profile: str, account_id: str, member_id: str

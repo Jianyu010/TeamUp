@@ -274,8 +274,13 @@ class RoomStore:
         where = ["kind = 'send_message'", "retry_key IS NOT NULL"]
         args: list[str] = []
         if actor is not None:
-            where.append("""actor = ? AND room_id = ? AND
-                (message_key_hash = ? OR retry_key IN (SELECT value FROM json_each(?)))""")
+            # A wake alias can match only part of a chain by public key.
+            # Include older rows under that internal key before choosing a winner.
+            where.append("""(actor, room_id, retry_key) IN (
+                SELECT actor, room_id, retry_key FROM room_commands
+                WHERE kind = 'send_message' AND actor = ? AND room_id = ?
+                AND (message_key_hash = ? OR retry_key IN (SELECT value FROM json_each(?)))
+            )""")
             args.extend((actor, room_id or "", keys[0], json.dumps(keys)))
         if reference is not None:
             where.append("""(actor, room_id, retry_key) IN (
