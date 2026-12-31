@@ -283,27 +283,31 @@ class RoomStore:
                 WHERE kind = 'send_message' AND operation_ref = ?
             )""")
             args.append(UUID(reference).hex)
-        if actor is None and reference is None:
-            # Before listing, complete the additive migration for any rows
-            # inserted by still-open older writers. No invented chat origin.
-            missing = "kind = 'send_message' AND operation_ref IS NULL"
-            if self._db.execute(f"SELECT 1 FROM room_commands WHERE {missing} LIMIT 1").fetchone():
-                with self._db:
-                    self._db.execute(f"UPDATE room_commands SET operation_ref = lower(hex(randomblob(16))) WHERE {missing}")
         cursor = self._db.cursor()
         cursor.row_factory = sqlite3.Row
-        cursor.execute(f"""
+        query = f"""
             SELECT actor, room_id, retry_key, operation_id, predecessor, operation_ref,
                    origin_binding, binding_epoch, incarnation, created_at,
                    request IS NOT NULL AS retained, receipt IS NOT NULL AS confirmed,
                    attempts, blocked, rejection, state, reason
             FROM room_commands WHERE {" AND ".join(where)}
             ORDER BY actor, room_id, retry_key
-        """, args)
-        for _, history in groupby(cursor, lambda row: row[:3]):
-            rows = list(history)
-            current = _current_message(rows)
-            for row in rows:
+        """
+        rows = cursor.execute(query, args).fetchall()
+        # Still-open older writers can insert after migration. Only take the
+        # writer lock if this snapshot needs repair, then read it again under
+        # that lock. Never yield to a caller while holding the transaction.
+        if actor is None and reference is None and any(row["operation_ref"] is None for row in rows):
+            with self._db:
+                self._db.execute("""
+                    UPDATE room_commands SET operation_ref = lower(hex(randomblob(16)))
+                    WHERE kind = 'send_message' AND operation_ref IS NULL
+                """)
+                rows = cursor.execute(query, args).fetchall()
+        for _, history in groupby(rows, lambda row: row[:3]):
+            chain = list(history)
+            current = _current_message(chain)
+            for row in chain:
                 if current is None or row["operation_id"] == current:
                     yield row, current is not None
 
