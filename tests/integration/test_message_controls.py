@@ -593,7 +593,7 @@ def test_the_same_members_new_session_retries_the_identical_request_and_gets_onl
     with fixture_directory() as directory, _relay("send_message", True) as relay:
         sender = Developer(Path(directory), "alice", relay.server_port)
         root = Path(directory)
-        with _stack(root, 1, sender, relay) as (api, child, reads):
+        with _stack(root, 1, sender, relay) as (api, _child, _reads):
             params = _prepare(api, sender, "send_message")
             room = params["room_id"]
             message = {"room_id": room, "text": TEXT, "client_message_id": KEY}
