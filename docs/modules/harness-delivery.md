@@ -239,11 +239,15 @@ at its current revision. A slot from an earlier binding settles locally without 
 Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
 the omitted events. A queued, running or interrupted observation of an earlier manifest, an
 unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
-A failed turn needs the same second observation. It releases the slot only if the binding has
+A failed turn needs the same second observation. It releases the slot if the binding has
 changed, which returns every event to pending, or if every event in the earlier manifest it took is
 handled. In the second case it settles like a completed turn: that manifest is recorded as
 submitted, and the later confirmed and candidate events return to pending. The turn never contained
-those later events, so waiting for them to be handled would keep the thread blocked.
+those later events, so waiting for them to be handled would keep the thread blocked. With the
+shared rule of [MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026) the
+slot is also released when the turn ended and at least one event of the manifest it took is still
+open on the Server; the Client then queues one reconciliation notice for each open event, and the
+owner's release is not needed for that case.
 
 Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
 there. The next binding of that thread settles it under these rules.
@@ -298,12 +302,15 @@ turn, an empty queue, a timer nor a restart proves the turn ended. Automatic
 release would require a reliable signal and a separate contract.
 
 **Review the batch.** The Client setting **Allow owner release of interrupted
-Codex mentions** defaults to off. When enabled, only the authenticated human
-owner can use **Release chat without resending** in local Workspace.
-Limit this action to a blocked tracked Codex room mention batch under
-the current binding. A single tracked room mention counts as a batch of one for
-this procedure. Never expose release to an Agent, MCP or a Driver. Never resume,
-interrupt or submit work to probe the thread.
+mentions**, earlier **Allow owner release of interrupted Codex mentions**,
+defaults to off and covers a blocked tracked slot of Codex or DSH. When enabled,
+only the authenticated human owner can use **Release chat without resending** in
+local Workspace. Limit this action to a blocked tracked room mention batch of
+Codex or DSH under the current binding. A single tracked room mention counts as a
+batch of one for this procedure. Never expose release to an Agent, MCP or a
+Driver. Never resume, interrupt or submit work to probe the thread. An ended turn
+does not need this action: the Client releases the slot itself under the shared
+rule, and the action remains for an end that cannot be found.
 
 **Before moving a member**, warn the owner if the chat has a blocked slot.
 Explain that moving may leave the old chat blocked and offer release first when
@@ -321,9 +328,9 @@ Verify these three cases in isolation.
   the open confirmation and leave the old slot fenced. Only unhandled
   mentions remain eligible for normal successor recovery.
 
-**Check the queue.** If any item remains, Workspace shows that Codex still has
+**Check the queue.** If any item remains, Workspace shows that the harness still has
 queued work and disables release. Ask the owner to inspect the original chat in
-Codex. Wait for intended work to finish or manually remove only a queued item
+Codex or DSH Desktop. Wait for intended work to finish or manually remove only a queued item
 the owner recognizes and wants to cancel. If unsure, leave it alone and contact
 support. The Client never retracts an item through this action. An unreadable or
 incomplete queue also blocks release. After the queue clears, refresh the

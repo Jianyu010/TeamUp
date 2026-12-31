@@ -2522,6 +2522,16 @@
             }
           },
           {
+            "in": "query",
+            "name": "wake_settlement",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Wake Settlement",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -8309,6 +8319,7 @@
             "disabled",
             "no_driver",
             "restricted",
+            "held",
             "failing",
             "polling"
           ],
@@ -9012,6 +9023,16 @@
           "exclusiveMinimum": 0.0,
           "title": "Binding Epoch",
           "type": "integer"
+        },
+        "taken_event_ids": {
+          "items": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Taken Event Ids",
+          "type": "array"
         }
       },
       "required": [
@@ -9058,6 +9079,16 @@
           "exclusiveMinimum": 0.0,
           "title": "Revision",
           "type": "integer"
+        },
+        "taken_event_ids": {
+          "items": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Taken Event Ids",
+          "type": "array"
         }
       },
       "required": [

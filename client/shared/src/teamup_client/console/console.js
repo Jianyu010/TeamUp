@@ -1122,9 +1122,9 @@ function renderWorkspace() {
         "The previous chat may remain blocked. Use this chat and contact support.",
         "wake-unconfirmed wake-guidance"));
     }
-    if (session.wake_delivery?.reason) {
+    if (session.wake_delivery?.action) {
       const warning = node("small", session.wake_delivery.action, "wake-unconfirmed wake-guidance");
-      if (session.wake_delivery.reason !== "earlier_binding") {
+      if (session.wake_delivery.reason && session.wake_delivery.reason !== "earlier_binding") {
         if (session.wake_delivery.reason === "queue_pending") {
           warning.append(" Remove only a queued item you recognize and want to cancel. If unsure, contact support.");
         }
@@ -1133,7 +1133,7 @@ function renderWorkspace() {
       button.firstElementChild.append(warning);
     } else if (session.wake_unconfirmed === true) {
       const warning = node("small", "Wake unconfirmed", "wake-unconfirmed");
-      warning.title = "TeamUp is waiting for confirmation of a previous Codex wake.";
+      warning.title = "TeamUp is waiting for confirmation of a previous wake.";
       button.firstElementChild.append(warning);
     }
     button.dataset.session = session.id;
@@ -2175,9 +2175,9 @@ function releaseBlocked(queue, review = false) {
   releaseConfirm.hidden = true;
   get("release-refresh").hidden = false;
   releaseStatus.textContent = queue === "pending"
-    ? "Inspect the queue in Codex. Wait for intended work to finish or remove only an item you recognize and want to cancel. If unsure, contact support."
-    : queue === "unknown" ? "Check the Codex connection and wait for all work to stop before reviewing again."
-    : review ? "This chat can't be released right now. Check that Codex can be reached and that no turn is running, then refresh."
+    ? "Inspect the queue in the original chat. Wait for intended work to finish or remove only an item you recognize and want to cancel. If unsure, contact support."
+    : queue === "unknown" ? "Check the harness connection and wait for all work to stop before reviewing again."
+    : review ? "This chat can't be released right now. Check that the harness can be reached and that no turn is running, then refresh."
     : "Release could not be confirmed. Check access and connection, then review again. Completed mentions stay handled.";
 }
 
