@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import closing, contextmanager
 
 import pytest
@@ -1328,3 +1329,33 @@ def test_a_consent_of_another_grant_gives_no_notice(lab, mode):  # noqa: F811
         lines = [row for row in said(lab, "after") if "interrupt" in row[0]]
         assert len(lines) == 1, lines
         assert_redacted(lab, "after", pid)
+
+
+@pytest.mark.parametrize("scope", ["once", str(uuid.UUID(int=1))], ids=["ask", "on_join"])
+def test_a_direct_grant_tells_the_lead_whatever_an_older_consent_was(lab, scope):  # noqa: F811
+    """A direct grant needs no consent, so an older --ask or --on-join grant of the entry
+    doesn't silence the notice. No Client leaves this state today, because the titles of the
+    tasks differ between the grants. The test writes the older grant into the journal."""
+    dsh = lab.root / "dsh"
+    (dsh / "hold").write_text("2")
+    with client(lab, "before") as proc:
+        task = lab.create("dsh")
+        held(dsh)
+        kill_client(proc, [dsh])
+    entry = launched(lab, task)
+    assert entry["pid"] and entry["lead_id"] == lab.leader
+    with journal(lab) as db:
+        db.execute("UPDATE launches SET grant_id='older-grant' WHERE task=?", (task["task_id"],))
+        db.execute("CREATE TABLE IF NOT EXISTS worker_consents (task TEXT PRIMARY KEY, grant_id TEXT, "
+                   "kind TEXT, requester TEXT, membership TEXT, scope TEXT)")
+        db.execute("INSERT INTO worker_consents VALUES (?, 'older-grant', 'dsh', ?, ?, ?)",
+                   (task["task_id"], lab.leader, str(uuid.UUID(int=2)), scope))
+    key = f"worker-{task['task_id']}"
+    for name in ("after", "again"):
+        with client(lab, name):
+            wait_until(lambda: launched(lab, task)["pid"] is None)
+            assert notices(lab, task) == [key], "the lead was not told"
+            assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+            time.sleep(2)  # A second notice would come in this time.
+            assert notices(lab, task) == [key] and turns(dsh) == 2
+            assert_redacted(lab, name, entry["pid"], "older-grant")
