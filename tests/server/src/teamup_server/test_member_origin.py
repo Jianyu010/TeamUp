@@ -438,7 +438,7 @@ def test_of_two_calls_at_once_one_wins(world):
         assert world.kind(label) == won[0]
 
 
-@pytest.mark.parametrize("fields", [
+MALFORMED = pytest.mark.parametrize("fields", [
     {"origin": "worker"},
     {"origin": "worker", "requester_member_id": ""},
     {"origin": "normal", "requester_member_id": str(uuid4())},
@@ -447,6 +447,9 @@ def test_of_two_calls_at_once_one_wins(world):
     {"requester_member_id": str(uuid4())},
 ], ids=["worker without requester", "worker with empty requester", "normal with requester", "unknown", "launched",
         "requester without a kind"])
+
+
+@MALFORMED
 def test_a_malformed_kind_is_refused(world, fields):
     member = world.enroll("session")
     error(world.provision("new", **fields), 422, "invalid_request")
@@ -455,6 +458,31 @@ def test_a_malformed_kind_is_refused(world, fields):
     # Neither call left anything behind.
     world.recorded(member)
     world.create("new", "normal")
+
+
+@MALFORMED
+@pytest.mark.parametrize("route", ["one member", "list"])
+def test_the_member_is_checked_before_the_form_of_the_body(world, route, fields):
+    """Only a member that can still get a kind hears that the body is wrong."""
+    members = {
+        "foreign": (world.enroll("foreign", account="bob"), 404, "not_found"),
+        "retired": (world.enroll("retired"), 409, "member_retired"),
+        "normal": (world.create("normal", "normal"), 409, "conflict"),
+        "worker": (world.create("worker", "worker"), 409, "conflict"),
+        "unknown": (world.enroll("unknown"), 422, "invalid_request"),
+    }
+    assert world.post("/v1/members/me/retire", secret("retired")).status_code == 200
+    if route == "one member":
+        for member, status, code in members.values():
+            error(world.post(f"{MEMBERS}/{member}/origin", world.account["alice"], fields), status, code)
+    else:
+        entries = [{"member_id": member, **fields} for member, _, _ in members.values()]
+        response = world.post(f"{MEMBERS}/origin", world.account["alice"], {"members": entries})
+        assert response.status_code == 200, response.text
+        assert [(row["member_id"], row["status"], row["code"]) for row in response.json()["results"]] == [
+            (member, "refused", code) for member, _, code in members.values()]
+    assert [world.kind(label) for label in ("normal", "worker", "unknown")] == ["normal", "worker", "unknown"]
+    assert world.kind("foreign", account="bob") == "unknown"
 
 
 def test_a_list_records_the_valid_members_and_answers_for_each(world):
