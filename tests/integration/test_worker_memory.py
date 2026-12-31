@@ -7,7 +7,9 @@ its workers is the supervisor's journal, a file of its own next to the socket. T
 and the journal from outside, because no public operation can.
 """
 
+import json
 import os
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -16,14 +18,19 @@ from contextlib import closing, contextmanager
 from uuid import uuid4
 
 import pytest
+from teamup_client._local import private_file
 from teamup_client.ipc import ClientError
+from test_adapter_source import posix_socket, release, tapped  # noqa: F401 - release is a fixture
 from test_loop import client_is_ready, process, wait_for_start
 from test_member_origin_approval import (
     PROVISION,
+    configure,
     desk,  # noqa: F401 - a fixture
+    posix_terminal,
+    relayed,
     worker_desk,  # noqa: F401 - a fixture
 )
-from test_own_chat_mark import release  # noqa: F401 - a fixture
+from test_member_origin_rows_and_owner import kind_of, talk
 from test_worker_client_loss import client, held, lab, wait_until  # noqa: F401 - lab is a fixture
 
 from tests._env import minimal_env
@@ -84,12 +91,42 @@ def can_be_normal(desk, install="ordinary"):  # noqa: F811
 
 def nothing_is_normal(desk, session, member, *newcomers):  # noqa: F811
     """Neither way does, whatever the owner has decided about the newcomers."""
-    code = refused(desk, session, member)
+    assert refused(desk, session, member) == "unavailable"
     for newcomer in newcomers:
         desk.register(newcomer)
         assert desk.kinds_sent(newcomer) == {None}
         assert desk.kind(newcomer) == "unknown"
-    return code
+
+
+def journal(desk):  # noqa: F811
+    return desk.dev.socket_path.with_name(desk.dev.socket_path.name + ".workers.sqlite3")
+
+
+HISTORIES = pytest.mark.parametrize("history", ["memory", "journal"])
+UNAVAILABLE = "worker_history_unavailable"
+
+
+def make_unreadable(desk, history):  # noqa: F811
+    """The file of this history, which the owner's warning names."""
+    if history == "journal":
+        journal(desk).write_bytes(b"This is not a database. " * 200)
+        journal(desk).chmod(0o600)
+        return journal(desk)
+    desk.sql("ALTER TABLE worker_installations RENAME TO kept")
+    desk.sql("CREATE TABLE worker_installations (unreadable TEXT)")
+    return desk.dev.socket_path.with_name(desk.dev.socket_path.name + ".notices.sqlite3")
+
+
+def make_readable(desk, history):  # noqa: F811
+    if history == "memory":
+        desk.sql("DROP TABLE worker_installations")
+        desk.sql("ALTER TABLE kept RENAME TO worker_installations")
+        return
+    journal(desk).unlink()
+    os.close(private_file(journal(desk), create=True))
+    with closing(sqlite3.connect(journal(desk))) as db, db:  # The columns of v0.5.3. It names no worker.
+        db.execute("CREATE TABLE launches (task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER, "
+                   "kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT)")
 
 
 # A setup is switched on, and off again
@@ -185,20 +222,16 @@ def test_a_setup_that_cannot_be_remembered_does_not_take_effect(worker_desk):  #
 
 @pytest.mark.parametrize("when", ["while the client runs", "before it starts"])
 def test_an_unreadable_memory_never_counts_as_never_had_workers(desk, when):  # noqa: F811
-    def unreadable():
-        desk.sql("ALTER TABLE worker_installations RENAME TO kept")
-        desk.sql("CREATE TABLE worker_installations (unreadable TEXT)")
-
     with desk.client():
         can_be_normal(desk)
         session, member = member_without_a_kind(desk)
         vouched, approved = session_with_a_proof(desk), desk.knock()
         desk.decide(approved)
         if when == "while the client runs":
-            unreadable()
+            make_unreadable(desk, "memory")
             nothing_is_normal(desk, session, member, vouched, approved)
             return
-    unreadable()
+    make_unreadable(desk, "memory")
     with desk.client():
         settled(desk, session)
         nothing_is_normal(desk, session, member, vouched, approved)
@@ -227,20 +260,20 @@ def test_only_the_session_that_the_supervisor_registers_is_a_worker(worker_desk)
             assert {(body.get("origin"), body.get("requester_member_id"))
                     for _, body in desk.enrollments(session)} == {(None, None)}
             assert desk.kind(session, "workers") == "unknown"
-        # The worker itself registers again, without the supervisor.
-        done = len(desk.enrollments(worker))
-        assert done
+        # The worker's own session enrolls a new member, without the supervisor.
+        (_, first), = desk.enrollments(worker)
+        assert (first["origin"], first["requester_member_id"]) == ("worker", lab.leader)
+        before = desk.ask(worker, "binding_status", "workers")["bound_member"]["member_id"]
         desk.ask(worker, "release_binding", "workers")
-        desk.register(worker, "workers")
-        again = desk.enrollments(worker)[done:]
-        assert {body.get("origin") for _, body in again} <= {None}
+        member = desk.register(worker, "workers")
+        assert member != before
+        _, again = desk.enrollments(worker)
+        assert again[1]["member_token"] != first["member_token"]
+        assert (again[1].get("origin"), again[1].get("requester_member_id")) == (None, None)
+        assert kind_of(desk, member) == "unknown"
 
 
 # What v0.5.3 left behind
-
-
-def journal(desk):  # noqa: F811
-    return desk.dev.socket_path.with_name(desk.dev.socket_path.name + ".workers.sqlite3")
 
 
 def launches(desk, statement, *values):  # noqa: F811
@@ -272,22 +305,70 @@ def after_v0_5_3(worker_desk, release):  # noqa: F811
     return desk
 
 
+def is_for_workers(desk):  # noqa: F811
+    session, member = member_without_a_kind(desk, "workers")
+    assert refused(desk, session, member, "workers") == "conflict"
+    newcomer = desk.knock("workers")
+    with pytest.raises(ClientError) as error:
+        desk.decide(newcomer, install="workers", owner_decision=True)
+    assert (error.value.code, desk.state(newcomer)) == ("conflict", "pending")
+    can_be_normal(desk)  # Another installation of the same Client isn't affected.
+
+
 @posix_workers
 def test_workers_of_v0_5_3_are_remembered_after_the_update(after_v0_5_3):
     desk = after_v0_5_3  # noqa: F811
     before = journal(desk).read_bytes()
-    for _ in range(2):  # Also when the journal is gone, because the Client has its own memory by then.
+    with desk.client():
+        is_for_workers(desk)
+    assert journal(desk).read_bytes() == before, "the Client only reads the journal"
+    journal(desk).unlink()
+    with desk.client():  # By now the Client has a memory of its own.
+        is_for_workers(desk)
+
+
+@posix_workers
+def test_a_worker_of_v0_5_3_is_remembered_under_another_server_address(after_v0_5_3):
+    """The active address says nothing about it. What counts is the address stored for the credential."""
+    desk = after_v0_5_3  # noqa: F811
+    with relayed(desk.server_port) as elsewhere:
+        configure(desk.dev, server_url=f"http://127.0.0.1:{elsewhere.server_port}")
+        desk.relay = elsewhere
         with desk.client():
-            session, member = member_without_a_kind(desk, "workers")
-            assert refused(desk, session, member, "workers") == "conflict"
-            newcomer = desk.knock("workers")
-            with pytest.raises(ClientError):
-                desk.decide(newcomer, install="workers", owner_decision=True)
-            assert desk.state(newcomer) == "pending"
-            can_be_normal(desk)  # Another installation of the same Client isn't affected.
-        if journal(desk).exists():
-            assert journal(desk).read_bytes() == before, "the Client only reads the journal"
-            journal(desk).unlink()
+            is_for_workers(desk)
+
+
+def saved_for(desk, install, source):  # noqa: F811
+    """The pair of the worker's launch, in another source and for this installation."""
+    (session, member), = launches(desk, "SELECT session, member FROM launches")
+    (address,), = desk.sql("SELECT server_url FROM sessions JOIN credential_servers GROUP BY server_url")
+    if source == "saved binding":
+        desk.sql("INSERT INTO session_member_bindings (server_url, harness_instance_id, session_key, member_id, "
+                 "member_token, scope, state) VALUES (?, ?, ?, ?, ?, ?, 'unbound')",
+                 address, install, session, member, secrets.token_urlsafe(32), secrets.token_hex(32))
+    else:
+        desk.sql("INSERT INTO retired_sessions VALUES (?, ?, ?, ?, 'dsh', ?, 'Worker')",
+                 address, install, session, secrets.token_hex(32), member)
+
+
+@posix_workers
+@pytest.mark.parametrize("source", ["saved binding", "retired session"])
+def test_a_pair_of_two_installations_in_two_sources_names_neither(after_v0_5_3, source):
+    desk = after_v0_5_3  # noqa: F811
+    saved_for(desk, "ordinary", source)
+    with desk.client():
+        assert desk.sql("SELECT * FROM worker_installations") == []
+        can_be_normal(desk, "workers")
+        can_be_normal(desk)
+
+
+@posix_workers
+@pytest.mark.parametrize("source", ["saved binding", "retired session"])
+def test_an_installation_in_two_sources_counts_once(after_v0_5_3, source):
+    desk = after_v0_5_3  # noqa: F811
+    saved_for(desk, "workers", source)
+    with desk.client():
+        is_for_workers(desk)
 
 
 @posix_workers
@@ -302,41 +383,111 @@ def test_a_launch_without_an_exact_match_names_no_installation(after_v0_5_3, lau
         can_be_normal(desk)
 
 
-def test_a_journal_that_cannot_be_read_leaves_every_kind_open(desk):  # noqa: F811
+def test_without_a_journal_nothing_changes(desk):  # noqa: F811
+    for _ in range(2):
+        with desk.client():
+            can_be_normal(desk)
+            assert UNAVAILABLE not in desk.owner("sessions")
+        assert not journal(desk).exists()
+
+
+# While the history can't be read
+
+
+@HISTORIES
+def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # noqa: F811
     with desk.client():
         session, member = member_without_a_kind(desk)
         vouched, approved, other = session_with_a_proof(desk), desk.knock(), session_with_a_proof(desk)
         desk.decide(approved)
-        sender, _ = member_without_a_kind(desk)
-    journal(desk).write_bytes(b"This is not a database. " * 200)
-    journal(desk).chmod(0o600)
+        assert UNAVAILABLE not in desk.owner("sessions")
+    file, written = make_unreadable(desk, history), desk.dev.log.stat().st_size
     with desk.client():
         settled(desk, session)
-        assert nothing_is_normal(desk, session, member, vouched, approved)
-        # Everything else goes on: a new session is approved, and it chats.
-        newcomer = desk.knock()
-        desk.decide(newcomer)
-        desk.register(newcomer)
-        room = desk.ask(sender, "create_room", name="Goes on", visibility="public")["room_id"]
+        nothing_is_normal(desk, session, member, vouched, approved)
+        # The owner's word can't be recorded now, and nothing else is written in its place.
+        newcomer, proofs = desk.knock(), desk.proofs()
+        with pytest.raises(ClientError) as error:
+            desk.decide(newcomer, owner_decision=True)
+        assert (error.value.code, desk.state(newcomer), desk.proofs()) == ("unavailable", "pending", proofs)
+        # An ordinary approval works as always, also in a script, and the session chats.
+        done = desk.command("approve", "ordinary", newcomer)
+        assert done.returncode == 0, done.stderr
+        assert (desk.state(newcomer), desk.proofs()) == ("approved", proofs)
+        nothing_is_normal(desk, session, member, newcomer)
+        room = desk.ask(session, "create_room", name="Goes on", visibility="public")["room_id"]
         desk.ask(newcomer, "join_room", room_id=room, client_request_id="join")
         board = desk.ask(newcomer, "get_board", room_id=room)
         desk.ask(newcomer, "ack_board", room_id=room, version=board["version"])
-        sent = desk.ask(newcomer, "send_message", room_id=room, client_message_id="first", text="Hello")
-        assert sent["message_id"]
-    journal(desk).unlink()
-    with closing(sqlite3.connect(journal(desk))) as db, db:  # It can be read again, and names no worker.
-        db.execute("CREATE TABLE launches (task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER, "
-                   "kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT)")
-    journal(desk).chmod(0o600)
+        assert desk.ask(newcomer, "send_message", room_id=room, client_message_id="first", text="Hello")["message_id"]
+        # Only the owner reads about it.
+        assert desk.owner("sessions")[UNAVAILABLE] is True
+        for method in ("binding_status", "list_rooms", "notifications"):
+            assert UNAVAILABLE not in json.dumps(desk.ask(newcomer, method))
+        with pytest.raises(ClientError):
+            desk.ask(newcomer, "sessions")
+    log = desk.dev.log.read_bytes()[written:].decode(errors="replace")
+    warning, = (line for line in log.splitlines() if file.name in line)
+    config = json.loads(desk.dev.config_path.read_text())
+    for private in (session, member, vouched, newcomer, config["account_token"], config["installs"][0]["binding_key"]):
+        assert private not in warning
+
+    make_readable(desk, history)
     with desk.client():
         settled(desk, session)
+        assert UNAVAILABLE not in desk.owner("sessions")
         assert record(desk, session, member)["origin"] == "normal"
         desk.register(other)
         assert desk.kinds_sent(other) == {"normal"}
 
 
-def test_without_a_journal_nothing_changes(desk):  # noqa: F811
-    for _ in range(2):
-        with desk.client():
-            can_be_normal(desk)
-        assert not journal(desk).exists()
+@posix_terminal
+@HISTORIES
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_at_a_terminal_the_owner_hears_first_that_there_will_be_no_proof(desk, history, answer):  # noqa: F811
+    with desk.client():
+        session = desk.knock()
+    make_unreadable(desk, history)
+    with desk.client():
+        parts = talk(desk, "approve", "ordinary", session, steps=[(session, lambda: None, f"{answer}\n")])
+        assert len(parts) == 2, "one question is enough"
+        assert sum("proof" in line for line in parts[0].splitlines()) == 1, parts
+        assert (desk.state(session), desk.proofs()) == ("approved" if answer == "yes" else "pending", 0)
+        if answer == "yes":
+            desk.register(session)
+            assert desk.kinds_sent(session) == {None}
+            assert desk.kind(session) == "unknown"
+
+
+@posix_terminal
+def test_an_approval_that_loses_its_history_is_refused_and_not_repeated(desk):  # noqa: F811
+    """It could be read when the question was chosen, and can't be read any more when the owner says yes."""
+    with desk.client():
+        session = desk.knock()
+        parts = talk(desk, "approve", "ordinary", session,
+                     steps=[(session, lambda: make_unreadable(desk, "memory"), "yes\n")])
+        assert len(parts) == 2, "no second question"
+        assert "proof" not in parts[0]
+        assert "again" in parts[1], "the owner is asked to run the command again"
+        assert (desk.state(session), desk.proofs()) == ("pending", 0)
+
+
+@posix_terminal
+@posix_socket
+@pytest.mark.parametrize("history", ["readable", "unreadable"])
+def test_an_approval_whose_answer_is_lost_is_sent_once(desk, history):  # noqa: F811
+    with desk.client(), tapped(desk) as tap:
+        session = desk.knock()
+        if history == "unreadable":
+            make_unreadable(desk, "memory")
+        tap.lost.add("decide_session")
+        own = desk.dev.config_path.read_text()
+        configure(desk.dev, socket_path=str(tap.path))
+        try:
+            parts = talk(desk, "approve", "ordinary", session, steps=[(session, lambda: None, "yes\n")])
+        finally:
+            desk.dev.config_path.write_text(own)
+        assert len(parts) == 2, "no second question"
+        sent, = (request["params"] for request in tap.seen if request["method"] == "decide_session")
+        assert sent.get("owner_decision", False) is (history == "readable")
+        assert (desk.state(session), desk.proofs()) == ("approved", int(history == "readable"))
