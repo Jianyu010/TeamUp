@@ -172,7 +172,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
-| `gate/ai-review-failed` | `3 · AI Review` run failed |
+| `gate/ai-review-failed` | `3 · AI Review` run failed for this pull request number and exact head commit |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
 | `gate/workflow-lint-failed` | `2 · Workflow Lint` (actionlint and zizmor) |

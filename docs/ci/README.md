@@ -93,6 +93,10 @@ The reviewer assigns a severity to each finding. `critical` maps to P0, `high` t
 
 The automatic review runs once, on the pull request into `main`. For a pull request into any other branch the gate neither starts it nor waits for it.
 
+A review run belongs to the pull request number and exact head commit in its name, `OpenCode review of #<number> at <sha>`. The gate uses that pair to decide whether to start a review, count attempts, select a run to retry and verify who posted the review. The review failure label uses the same pair. A run missing either identifier cannot establish a verdict.
+
+While two open pull requests share a head, the commit status stays pending and the gate starts or retries neither review. Once only one remains open, its usual eligibility rules apply. Runs for the other pull request do not count.
+
 - `3 · Review Findings` says that the review takes place on the pull request into `main`.
 - `1 · Automation Limits` does not turn red there because of a missing review. The limit of 300 files stays.
 - A green `merge-gate` there is not a review. Its text says that an independent review in the Lab is still required, and nothing merges by itself: `merge.py` handles pull requests into `main` only.

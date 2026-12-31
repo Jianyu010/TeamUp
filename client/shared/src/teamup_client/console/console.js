@@ -2111,8 +2111,8 @@ async function loadReleaseOption() {
   releaseOption.checked = false;
   try {
     const result = await read("/api/codex-owner-release");
-    if (result.state === "ready" && !stage.hidden) {
-      releaseOption.checked = result.enabled === true;
+    if (result.state === "ready" && typeof result.enabled === "boolean" && !stage.hidden) {
+      releaseOption.checked = result.enabled;
       get("release-option").hidden = false;
       renderWorkspace();
     }
@@ -2127,11 +2127,19 @@ releaseOption.addEventListener("change", async () => {
   showPreferenceStatus("");
   try {
     const result = await read("/api/codex-owner-release", null, {body: {enabled}});
-    if (result.state !== "ready") throw new Error("setting");
-    releaseOption.checked = result.enabled;
+    if (result.state !== "ready") {
+      releaseOption.checked = !enabled;
+      showPreferenceStatus("TeamUp could not save the release setting.");
+    } else if (typeof result.enabled === "boolean") {
+      releaseOption.checked = result.enabled;
+    } else {
+      throw new Error("setting");
+    }
   } catch {
-    releaseOption.checked = false;
-    showPreferenceStatus("Could not verify the release setting. Refresh Workspace to check it.");
+    await loadReleaseOption();
+    showPreferenceStatus(get("release-option").hidden
+      ? "Could not verify the release setting. Refresh Workspace to check it."
+      : "The change was not confirmed. The checkbox shows the saved setting.");
   } finally {
     releaseOption.disabled = false;
     scheduleWorkspacePoll(0);

@@ -981,19 +981,20 @@ class DeliveryManager:
         assert target.lease is not None
         key = target.lease.dispatch_key
         handled = []
-        try:
-            for event in review.slot.possible_mentions():
-                self._check_release(review)
+        for event in review.slot.possible_mentions():
+            # Local expiry or withdrawal says nothing about Server completion.
+            self._check_release(review)
+            try:
                 result = await self._upstream.request(
                     "GET", f"/inbox/{event}/completion", target.member_token
                 )
                 if (not isinstance(result, dict) or type(result.get("event_id")) is not int
                         or result["event_id"] != event or type(result.get("handled")) is not bool):
                     raise unavailable()
-                handled.append(result["handled"])
-        except (ClientError, OSError):
-            self._handling_failures[key] = review.slot
-            raise
+            except (ClientError, OSError):
+                self._handling_failures[key] = review.slot
+                raise
+            handled.append(result["handled"])
         self._check_release(review)
         self._handling_failures.pop(key, None)
         return tuple(handled)
@@ -1056,8 +1057,9 @@ class DeliveryManager:
                 return blocked
             if await self._release_receipts(review) != review.handled:
                 return blocked
-            if await self._release_queue(review) != "empty":
-                return blocked
+            queue = await self._release_queue(review)
+            if queue != "empty":
+                return blocked if queue is None else {**blocked, "queue": queue}
             record = self._notices.begin_owner_release(owner, slot, self._clock())
             for event, done in zip(slot.possible_mentions(), review.handled, strict=True):
                 self._check_release(review)
@@ -1072,8 +1074,9 @@ class DeliveryManager:
             if not all(await self._release_receipts(review)):
                 self._handling_failures[key] = slot
                 return blocked
-            if await self._release_queue(review) != "empty":
-                return blocked
+            queue = await self._release_queue(review)
+            if queue != "empty":
+                return blocked if queue is None else {**blocked, "queue": queue}
             self._check_release(review)
             if not self._notices.commit_owner_release(key, slot, record):
                 return blocked

@@ -11,7 +11,7 @@ TeamUp is built around seven rules. This page states them in plain words, says w
 | 1 | A team has one Server | Nobody in the code; it is a deployment decision | No code checks it |
 | 2 | A person has one account there | The administrator who creates accounts | A username exists once; nothing links an account to a person |
 | 3 | A physical device has one Client | Nobody | **Not enforced yet, #991** |
-| 4 | A session has one member, the same way in every app | The Server | Yes, inside one account. DSH Desktop is an exception ([#957](https://github.com/Jianyu010/TeamUp/issues/957)) |
+| 4 | A session has one member, the same way in every app | The Server | Yes, within one account. In DSH Desktop, separate chat identities require the [current TeamUp plugin](../modules/dsh-chat-identity.md) |
 | 5 | A session of the same account can take a member over | The Server | Yes |
 | 6 | An account can be used on several devices | The Server allows it | Yes; nothing limits it |
 | 7 | The Console can hold several accounts for several Servers, or several ways to reach one. Only one is active at a time | The desktop window | Only for the window. **Not enforced yet, #991** |
@@ -64,7 +64,7 @@ TeamUp is built around seven rules. This page states them in plain words, says w
 
 **Today.** A session of one account holds at most one member, and a member is held by at most one session. The limit is per account: another account may hold its own member for the same harness and session key.
 
-DSH Desktop is the exception. It runs one shared adapter process for all its chats, and that process reads its session once, when it starts, from `TEAMUP_DSH_SESSION` or `DSH_SESSION_ID`. Without either, a call carries no session, and the Client then answers for the configured static binding. Either way, every chat that uses that entry is the same member. An installation key alone does not separate the chats, because the shared process still has only the one session it read at its start. One process for each chat will separate them. That is [issue #957](https://github.com/Jianyu010/TeamUp/issues/957), and it is not finished yet.
+TeamUp’s current DSH plugin starts one `teamup-mcp --identity-source dsh` process per live chat and supplies that chat’s session ID in `TEAMUP_DSH_SESSION`. The chats share an installation key and register separate members under the usual approval policy. This [per-chat identity support](../modules/dsh-chat-identity.md) is unreleased. It requires a Client connection in the plugin configuration. Without the plugin, or with wake delivery alone, a shared MCP entry pinned to one session still gives every chat using it the same identity.
 
 **Test today.** `tests/server/src/teamup_server/test_member_bindings.py` refuses a second member for a session that already holds one.
 
