@@ -19,10 +19,11 @@ export function supportsTrackedQueue(controller) {
     && typeof controller.updateQueue === 'function';
 }
 
-export function validQueueIdentity({ action, requestId, itemId }) {
+export function validQueueIdentity({ action, requestId, itemId, text }) {
   if (typeof requestId !== 'string' || !REQUEST_ID.test(requestId)) return false;
   if (itemId !== undefined && !isItemId(itemId)) return false;
   switch (action) {
+    case 'inspect': return itemId === undefined && text === undefined;
     case 'submit': return itemId === undefined;
     case 'edit': return itemId !== undefined;
     case 'observe':
@@ -58,6 +59,16 @@ async function submit(controller, { sessionId, requestId, text }, signal) {
   } catch (error) {
     return SUBMISSION_REFUSALS.has(error?.code) ? { status: 'failed' } : UNKNOWN;
   }
+}
+
+// A cold session can report running=false without a readable queue.
+async function inspectSession(controller, sessionId, signal) {
+  const state = await controller.state({ sessionId }, signal);
+  const result = { status: 'inspected', queue: 'unknown', turn: 'unknown' };
+  if (state?.active !== true) return result;
+  if (Array.isArray(state.queue)) result.queue = state.queue.length ? 'pending' : 'empty';
+  if (typeof state.running === 'boolean') result.turn = state.running ? 'active' : 'idle';
+  return result;
 }
 
 async function pendingInput(controller, { sessionId, requestId, itemId }, signal) {
@@ -156,6 +167,7 @@ async function waitForMutation(operation, signal) {
 export async function handleQueueRequest(controller, request, signal) {
   const { action, sessionId, text } = request;
   try {
+    if (action === 'inspect') return await inspectSession(controller, sessionId, signal);
     if (action === 'submit') return await submit(controller, request, signal);
     const pending = await pendingInput(controller, request, signal);
     if (action === 'observe') return pending ?? await observeTurn(controller, request, signal);
