@@ -437,6 +437,41 @@ def test_the_command_records_nothing_without_a_terminal(desk, form):  # noqa: F8
         assert desk.kind(session) == "unknown"
 
 
+# The empty device as input. A Windows console program takes `NUL` for a terminal, but nobody can answer there.
+
+
+def said_in_one_line(done, *shown):
+    """The one line on standard error. It asks nothing, so it shows none of what a question names."""
+    line, = (line for line in done.stderr.splitlines() if line.strip())
+    assert "terminal" in line and "?" not in line, line
+    assert not [name for name in shown if name in done.stdout + done.stderr]
+
+
+def test_an_approval_with_the_empty_device_as_input_is_written(desk):  # noqa: F811
+    with desk.client():
+        session = desk.knock()
+        done = desk.command("approve", "ordinary", session)
+        assert done.returncode == 0, done.stderr
+        assert (desk.state(session), desk.proofs()) == ("approved", 0)
+        assert json.loads(done.stdout) == {"state": "approved"}, "a script reads this"
+        said_in_one_line(done, session)
+
+
+@pytest.mark.parametrize("form", ["one session", "a worker", "all sessions"])
+def test_with_the_empty_device_as_input_no_question_about_a_kind_appears(desk, form):  # noqa: F811
+    with desk.client():
+        session, member = unknown_member(desk, name="Careful Reader")
+        done = desk.command("origin", *{
+            "one session": ["ordinary", session, "normal"],
+            "a worker": ["ordinary", session, "worker", "--requester", str(uuid4())],
+            "all sessions": [],
+        }[form])
+        assert done.stdout == ""
+        said_in_one_line(done, member, "Careful Reader")
+        assert not asked_the_server(desk)
+        assert desk.kind(session) == "unknown"
+
+
 # Back to v0.5.3 and forward again
 
 
