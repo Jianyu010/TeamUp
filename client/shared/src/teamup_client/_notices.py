@@ -1926,6 +1926,25 @@ class NoticeStore:
                 (harness, harness_instance_id, session_key),
             )
 
+    def remember_worker_history(self, pairs: set[tuple[str, str]]) -> None:
+        """Older journals lack the installation. Only a unique exact match is evidence."""
+        if not pairs:
+            return
+        with self._db:
+            self._db.execute("""
+                WITH history AS (
+                    SELECT harness_instance_id, session_key, member_id FROM session_member_bindings
+                    UNION
+                    SELECT harness_instance_id, session_key, member_id FROM retired_sessions
+                )
+                INSERT OR IGNORE INTO worker_installations (harness_instance_id)
+                SELECT MIN(harness_instance_id) FROM history
+                WHERE (session_key, member_id) IN (
+                    SELECT value ->> 0, value ->> 1 FROM json_each(?)
+                )
+                GROUP BY session_key, member_id HAVING COUNT(*) = 1
+            """, (json.dumps(list(pairs)),))
+
     def reserve_worker_installation(self, install: str) -> None:
         with self._db:
             self._db.execute("INSERT OR IGNORE INTO worker_installations VALUES (?)", (install,))

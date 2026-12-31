@@ -215,6 +215,7 @@ class BindingManager:
         signed_in_console: bool = False,
         dsh_connect=None,
         dsh_state_reader=None,
+        worker_history: Callable[[], set[tuple[str, str]] | None] | None = None,
     ):
         self.server_url = config.server_url
         self.server_label = server_address(config).label
@@ -300,6 +301,11 @@ class BindingManager:
         # version of the Client can use the store in between and record nothing (#854).
         self._never_sent: set[str] = set()
         self._release_owed.set()
+        self._pending_history = worker_history
+        if not self._history_ready():
+            logging.getLogger(__name__).warning(
+                "Worker history is unavailable. Member classification is paused until it can be read."
+            )
         if self._workers is not None:
             notices.reserve_worker_installation(self._workers.install_id)
 
@@ -3232,6 +3238,19 @@ class BindingManager:
             and not session.unbound
             and session.displaced_info is None
         )
+    def _history_ready(self) -> bool:
+        if self._pending_history is None:
+            return True
+        pairs = self._pending_history()
+        if pairs is None:
+            return False
+        try:
+            self._notices.remember_worker_history(pairs)
+        except sqlite3.Error:
+            return False
+        self._pending_history = None
+        return True
+
     def _worker_reserved(self, install: str) -> bool:
         try:
             return self._notices.worker_installation(install)
@@ -3240,7 +3259,7 @@ class BindingManager:
 
     def _enrollment_origin(self, session: Session) -> dict:
         identity = session.identity
-        if self.account_token is None or self.is_static(identity):
+        if self.account_token is None or self.is_static(identity) or not self._history_ready():
             return {}
         try:
             if self._notices.worker_installation(identity[0]):
@@ -3310,6 +3329,8 @@ class BindingManager:
         session = self.sessions.get(identity)
         if session is None:
             raise ClientError("not_found", "Unknown session")
+        if not self._history_ready():
+            raise ClientError("unavailable", "Worker history cannot be read. Nothing was recorded.")
         if self._worker_reserved(identity[0]):
             raise ClientError(
                 "conflict",

@@ -22,6 +22,24 @@ from .ipc import ClientError, call, require_worker_account
 _FAILURES = (ClientError, LocalError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError)
 
 
+def worker_history(socket_path) -> set[tuple[str, str]] | None:
+    """Read complete launch identities without opening a supervisor or creating a journal."""
+    path = socket_path.with_name(socket_path.name + ".workers.sqlite3")
+    try:
+        try:
+            os.close(private_file(path))
+        except FileNotFoundError:
+            return set()
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            return {
+                (session, member)
+                for session, member in db.execute("SELECT session, member FROM launches")
+                if isinstance(session, str) and session and isinstance(member, str) and member
+            }
+    except (LocalError, OSError, sqlite3.Error):
+        return None
+
+
 def _log(state, number=None, error=None):
     entry = {"worker_supervisor": state}
     if is_integer(number, 1):

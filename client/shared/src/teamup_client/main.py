@@ -78,7 +78,7 @@ from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
-from ._workers import Supervisor
+from ._workers import Supervisor, worker_history
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -86,7 +86,7 @@ from .providers.native import NativeInbox, NativeSender, NativeWatcher
 def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
-    dsh_connect=None, dsh_state_reader=None, workers=None,
+    dsh_connect=None, dsh_state_reader=None, workers=None, read_worker_history=None,
 ):
     if workers is not None:
         drivers = {**drivers, "managed-worker": workers}
@@ -94,6 +94,7 @@ def build_coordinator(
         config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
         dsh_connect=dsh_connect,
         dsh_state_reader=dsh_state_reader,
+        worker_history=read_worker_history,
     )
     delivery = DeliveryManager(
         bindings, upstream, notices, notice_output, notifier, drivers,
@@ -213,6 +214,7 @@ async def _activate_client(
                 zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
             ),
             workers=workers,
+            read_worker_history=partial(worker_history, config.socket_path),
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
