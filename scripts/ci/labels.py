@@ -19,7 +19,13 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from scripts.ci.gate import GitHub, latest_runs, load_policy, referenced_numbers
+from scripts.ci.gate import (
+    GitHub,
+    latest_runs,
+    load_policy,
+    referenced_numbers,
+    review_runs_for,
+)
 
 MANIFEST = Path(__file__).resolve().parents[2] / "docs" / "ci" / "labeling.md"
 MANIFEST_HEADING = "## Label inventory"
@@ -322,7 +328,7 @@ def label_pr(gh: GitHub, pull: dict[str, Any]) -> str:
         if isinstance(issue, dict) and "pull_request" not in issue:
             issues.append(n)
             types += [x for x in _names(issue) if x.startswith("type/")]
-    failing = gate_failures(gh.check_runs(sha), gh.review_runs(sha))
+    failing = gate_failures(gh.check_runs(sha), review_runs_for(gh, number, sha))
     # A reference that could not be read may be the link: leave `pr/no-issue` as it is this run.
     linked = bool(issues) or (unread and NO_ISSUE not in names)
     add, remove = plan_pr(names, failing, types, linked)
