@@ -337,10 +337,11 @@ launch budget.
 
 Before each send or retry, the installation, room and lead must all match
 the loaded policy, including the required consent for a shared worker.
-For a direct grant, a changed policy digest alone does not prevent a notice.
-Consent under `ask` or `on_join` belongs to one grant. Even a quota change
-invalidates it for the notice. The Client settles that interruption without
-sending and writes one redacted line to stderr. The usual member and
+Only the loaded policy decides. A direct grant requires its lead to match
+`lead_id`, regardless of earlier consent or a quota change. For `ask` and
+`on_join`, consent must match the loaded digest. Even a quota change
+invalidates earlier consent. Without current consent the Client settles
+silently and writes one redacted line to stderr. The usual member and
 open-task checks still apply.
 If any ID is missing or differs, the Client sends nothing. It never infers
 the origin from a matching digest or fills in missing IDs from today’s policy.
@@ -352,8 +353,10 @@ start if stopping a proven group fails. Otherwise settle that entry locally
 after the process check. Clear the process record and reply link and mark its
 running replies `blocked` in one transaction. Write one redacted line to
 stderr. The launch still counts and the worker can answer new mentions
-after the usual checks. Keep a complete record for a different installation,
-room or lead so that its own origin can recover it later.
+after the usual checks. Keep a complete record for a different installation
+or room. In the same installation and room, a different lead means silent
+settlement. Complete records that reach the notice check follow normal
+settlement even if stopping the group failed.
 
 **What the lead sees.** A turn that was interrupted by the end of its Client
 sends no reply. When the checks above pass, the next Client that finds the
@@ -438,16 +441,16 @@ columns. Rows they insert also have nulls.
 An older Server is unaffected. Downgrading the Client requires no journal
 conversion.
 
-**Names for the code and the tests.** The journal's `launches` table gains three
-nullable columns, `pid`, `pgid` and `started`, written with the reserved task
-before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
+**Names for the code and the tests.** The journal records `install_id`, `room_id`
+and `lead_id` at reservation and `pid`, `pgid` and `started` before "go".
+All six columns in `launches` are nullable. The keeper is a new module, `teamup_harnesses.keeper`, started by
 `teamup_harnesses.workers.run_turn` as `python -m teamup_harnesses.keeper`; the
 gate is the same module started with `--gate`. An older Client ignores the added
 columns if it predates the keeper.
 
 The nullable `launches.reply_event` links a mention to the recorded process
-number and start time. An interruption under an older Client may go
-unreported.
+number and start time. An older entry missing any origin ID is settled
+without a notice after the process check, subject to the stop failure rule above.
 
 | Journal on return | Recovery |
 | --- | --- |
@@ -591,6 +594,9 @@ Each line says what must be seen. The tests come from these.
 | The journal write succeeds after the gate’s 2 seconds have elapsed | The gate does not wait longer. The Client sends no "go" to an ended keeper. The CLI never runs. The turn fails with `Worker turn was not started` instead of `BrokenPipeError`. The Client clears the process record, counts the launch and writes one redacted line to stderr. That line contains the fixed text `Worker turn was not started` and no private details. If writing "go" fails because the gate has already ended, the same outcome and stderr text apply. As for a failed write, the lead receives neither a reply nor an interruption notice. The task stays open. |
 | The keeper is killed after the record | the turn ends as failed; the Client stops the CLI's group with the recorded proof, or the gate ends by itself if "go" had not been given |
 | A journal entry from an earlier policy, or from a launch that never became active | the same proof is required; nothing is stopped without it |
+| An origin ID is missing and cleanup succeeds | Settle without a notice. The worker can answer a new authorized mention. |
+| An origin ID is missing and stopping a proven group fails | Keep the record for the next start. Send nothing. |
+| The loaded policy requires consent and only the quota changed | Settle without a notice and write one redacted line to stderr. |
 | First turn interrupted, and the notice checks pass | the lead finds a message under `worker-<task>` that mentions the lead |
 | A later turn interrupted while it answered a mention, and the notice checks pass | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
 | A turn interrupted before the worker has a member | nothing is sent; a redacted line is on stderr |
@@ -638,6 +644,7 @@ contents the owner would not authorize the harness to process.
   or lead. No notice goes to either room or lead. A proven group is still
   stopped. An unproven group is left alone.
 - A Client reads an older entry without an installation ID. Even if the policy
-  digest matches, it sends nothing. After a downgrade the older Client can
-  still read the journal. A subsequent upgrade leaves any entries inserted
-  during the downgrade without IDs and silent.
+  digest matches, it settles the entry silently after successful cleanup.
+  After a downgrade the older Client can
+  still read the journal. On upgrade, entries inserted during the
+  downgrade lack IDs and follow the same silent settlement rule.
