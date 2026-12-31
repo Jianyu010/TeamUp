@@ -164,8 +164,9 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
         hooks = []
         # Windows waits once for both mentions and keeps the product's own limit.
         if outcome == "unknown" and sys.platform != "win32":
-            # The shorter wait stands only for a limit that two mentions can wait for.
-            assert ANTIGRAVITY_TIMEOUT <= 30
+            # The shorter wait would hide a product limit that leaves agentapi too little time,
+            # or that two mentions can't wait for within this test.
+            assert 5 <= ANTIGRAVITY_TIMEOUT <= 30
             hooks = [root / "shorter-wait"]
             hooks[0].mkdir()
             (hooks[0] / "sitecustomize.py").write_text(SHORTER_WAIT, encoding="ascii")
