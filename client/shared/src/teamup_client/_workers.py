@@ -384,48 +384,52 @@ class Supervisor:
                 await asyncio.sleep(30)
 
     async def _restore(self):
-        if self.restore_started is None:
-            self.restore_started = time.monotonic()
-        try:
-            rows = self.db.execute("""
-                SELECT task, number, kind, session, member, epoch, pid FROM launches
-                WHERE grant_id=? AND state='active'
-            """, (self.policy.digest,)).fetchall()
-            # Snapshot with the rows. A notice may settle while we await a
-            # different worker's authority check below.
-            recovering = set(self.recovering)
-            for row in rows:
-                worker = Worker(*row[:6])
-                if row[6] is not None and worker.task not in recovering:
-                    continue  # rejected process record
-                if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
-                        and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
-                    _log("restore_refused")
+        rows = self.db.execute("""
+            SELECT task, number, kind, session, member, epoch, pid FROM launches
+            WHERE grant_id=? AND state='active'
+        """, (self.policy.digest,)).fetchall()
+        # Snapshot with the rows. A notice may settle while we await a
+        # different worker's authority check below.
+        recovering = set(self.recovering)
+        temporary = None
+        for row in rows:
+            worker = Worker(*row[:6])
+            if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
+                    and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
+                _log("restore_refused")
+                continue
+            if worker.session in self.active:
+                continue
+            # The Client delivers this worker's mentions from the claim on, also when
+            # the attempt to take it back does not restore it.
+            self.owned.add(worker.session)
+            if row[6] is not None and worker.task not in recovering:
+                # The attempt ends here, and the Client still delivers this worker's
+                # mentions: one read identifies the session the claim now covers.
+                with suppress(*_FAILURES):
+                    await self._child(worker, "binding_status")
+                continue  # rejected process record
+            try:
+                if self.approvals:
+                    worker.consent = self.approvals.restore(worker.task, worker.kind)
+                await self._check_worker(worker)
+            except _FAILURES as exc:
+                if isinstance(exc, ClientError) and exc.code == "unavailable":
+                    # A Server that does not answer must not hold up another worker.
+                    temporary = temporary or exc
                     continue
-                if worker.session in self.active:
-                    continue
-                self.owned.add(worker.session)
-                try:
-                    if self.approvals:
-                        worker.consent = self.approvals.restore(worker.task, worker.kind)
-                    await self._check_worker(worker)
-                except _FAILURES as exc:
-                    if isinstance(exc, ClientError) and exc.code == "unavailable":
-                        raise
-                    _log("restore_refused", worker.number, exc)
-                    continue
-                self.active[worker.session] = worker
-                if (wake := self.restoring.get(worker.session)) is not None:
-                    wake.set()
-                for (event,) in self.db.execute(
-                    "SELECT event FROM replies WHERE task=? AND state='queued' ORDER BY event",
-                    (worker.task,),
-                ):
-                    self._schedule(self._reply(worker, event))
-        except _FAILURES:
-            # A temporary error ends the protection of the first call of a start.
-            self.restore_failed = True
-            raise
+                _log("restore_refused", worker.number, exc)
+                continue
+            self.active[worker.session] = worker
+            if (wake := self.restoring.get(worker.session)) is not None:
+                wake.set()
+            for (event,) in self.db.execute(
+                "SELECT event FROM replies WHERE task=? AND state='queued' ORDER BY event",
+                (worker.task,),
+            ):
+                self._schedule(self._reply(worker, event))
+        if temporary is not None:
+            raise temporary
         # A pass that ends has an outcome for every worker the journal holds.
         self.restored_once = True
         for wake in self.restoring.values():
@@ -501,6 +505,8 @@ class Supervisor:
                         scope, _ = await self._check_authority()
                         await self.sharing.refresh(scope)
             except _FAILURES as exc:
+                # A temporary error ends the protection of the first call of a start.
+                self.restore_failed = True
                 if last_error != type(exc):
                     _log("waiting", error=exc)
                 last_error = type(exc)
