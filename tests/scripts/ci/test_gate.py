@@ -21,8 +21,11 @@ from scripts.ci.gate import (
     AUTO_PENDING,
     AUTO_SUCCESS,
     BASE_CHANGED,
+    BRANCH_OVERRIDE_SUCCESS,
+    BRANCH_SUCCESS,
     CALL_RETRIES,
     CHANGED,
+    FORK_SUCCESS,
     HOLD,
     LABEL,
     NO_REVIEW,
@@ -439,9 +442,7 @@ def test_only_a_replaced_cancelled_run_is_left_out() -> None:
     assert tier1_problems(green + timed_out[:1], REQUIRED) == blocked[:1]
     assert tier1_problems(cancelled, REQUIRED) == blocked
     failed = {**GREEN[0], "conclusion": "failure", "started_at": "2"}
-    assert tier1_problems(GREEN + [failed], REQUIRED) == [
-        "`check` concluded failure"
-    ]
+    assert tier1_problems(GREEN + [failed], REQUIRED) == ["`check` concluded failure"]
 
 
 def test_a_rerun_of_the_same_workflow_replaces_its_earlier_run() -> None:
@@ -2122,9 +2123,13 @@ class PagedGitHub(FakeGitHub):
         totals: list[Any] | None = None,
     ) -> None:
         super().__init__(pull)
-        self.pages_of_runs = pages  # not `pages`: that name is the real GitHub method under test
+        self.pages_of_runs = (
+            pages  # not `pages`: that name is the real GitHub method under test
+        )
         self.unreadable_from = unreadable_from
-        self.totals = totals  # the ``total_count`` GitHub advertises on each page, when given
+        self.totals = (
+            totals  # the ``total_count`` GitHub advertises on each page, when given
+        )
         self.check_reads: list[int] = []
         self.runs = [run for page in pages for run in page]
 
@@ -2140,7 +2145,9 @@ class PagedGitHub(FakeGitHub):
         if self.unreadable_from is not None and page >= self.unreadable_from:
             raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
         answer: dict[str, Any] = {
-            "check_runs": self.pages_of_runs[page - 1] if page <= len(self.pages_of_runs) else []
+            "check_runs": self.pages_of_runs[page - 1]
+            if page <= len(self.pages_of_runs)
+            else []
         }
         if self.totals is not None:
             answer["total_count"] = self.totals[min(page, len(self.totals)) - 1]
@@ -2150,7 +2157,9 @@ class PagedGitHub(FakeGitHub):
 def test_check_runs_read_every_page() -> None:
     gh = PagedGitHub([_filler(100), list(GREEN)])
     runs = gh.check_runs(SHA)
-    assert sorted(r["name"] for r in runs if not r["name"].startswith("filler-")) == sorted(REQUIRED)
+    assert sorted(
+        r["name"] for r in runs if not r["name"].startswith("filler-")
+    ) == sorted(REQUIRED)
     assert len(runs) == 102
     assert gh.check_reads[0] == 1 and any(page > 1 for page in gh.check_reads)
 
@@ -2159,7 +2168,12 @@ def test_required_checks_that_passed_on_the_second_page_keep_ready() -> None:
     """The 24 checks of #968: all passed, all on page two. `ready` must stay."""
     required = [f"job-{i}" for i in range(24)]
     passed = [
-        {"name": name, "status": "completed", "conclusion": "success", "started_at": "1"}
+        {
+            "name": name,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "1",
+        }
         for name in required
     ]
     gh = PagedGitHub([_filler(100), passed], pull={"labels": [{"name": LABEL}]})
@@ -2189,9 +2203,7 @@ def test_an_unreadable_second_page_keeps_the_gate_pending() -> None:
     with suppress(urllib.error.URLError):  # the gate may raise instead of posting
         auto(gh, 7, REQUIRED, "run")
     assert all(state == "pending" for _, state, _ in gh.posted)
-    assert not any(
-        description == AUTO_SUCCESS for _, _, description in gh.posted
-    )
+    assert not any(description == AUTO_SUCCESS for _, _, description in gh.posted)
 
 
 def test_a_newer_failure_on_a_later_page_is_not_hidden_by_an_older_success() -> None:
@@ -2205,10 +2217,20 @@ def test_a_newer_failure_on_a_later_page_is_not_hidden_by_an_older_success() -> 
         "started_at": "2026-12-30T01:00:00Z",
         "check_suite": {"id": 5},
     }
-    newer = {**older, "id": 2, "conclusion": "failure", "started_at": "2026-12-30T02:00:00Z"}
+    newer = {
+        **older,
+        "id": 2,
+        "conclusion": "failure",
+        "started_at": "2026-12-30T02:00:00Z",
+    }
     gh = PagedGitHub([_filler(98) + [older, GREEN[1]], [newer]])
     gh.workflow_run_list = [
-        {"id": 9, "check_suite_id": 5, "path": ".github/workflows/pr.yml", "event": "pull_request"}
+        {
+            "id": 9,
+            "check_suite_id": 5,
+            "path": ".github/workflows/pr.yml",
+            "event": "pull_request",
+        }
     ]
     auto(gh, 7, REQUIRED, "run")
     # The gate posts no success over the failure that is already there; the failure is the
@@ -2221,7 +2243,8 @@ def test_an_unreadable_second_page_keeps_the_gate_pending_and_ready_in_place() -
     """The Lab lead's decision for #968: a page that cannot be read is no reason to remove
     `ready`. The gate stays pending and the label stays until the list can be read again."""
     gh = PagedGitHub(
-        [_filler(98) + list(GREEN), []], unreadable_from=2,
+        [_filler(98) + list(GREEN), []],
+        unreadable_from=2,
         pull={"labels": [{"name": LABEL}]},
     )
     gh.review_list, gh.review_run_list = [], []
@@ -2231,7 +2254,9 @@ def test_an_unreadable_second_page_keeps_the_gate_pending_and_ready_in_place() -
     assert not any(state == "success" for _, state, _ in gh.posted)
 
 
-def test_a_failed_second_group_on_a_later_page_is_not_hidden_by_a_passed_first_group() -> None:
+def test_a_failed_second_group_on_a_later_page_is_not_hidden_by_a_passed_first_group() -> (
+    None
+):
     """The reviewer's case on #968: a commit that heads both the pull request and `main` carries
     every required check twice, once per workflow. The passed group stays on page one and the
     failed group has sunk to page two. The gate must not post success."""
@@ -2253,8 +2278,18 @@ def test_a_failed_second_group_on_a_later_page_is_not_hidden_by_a_passed_first_g
     }
     gh = PagedGitHub([_filler(98) + [passed, GREEN[1]], [failed]])
     gh.workflow_run_list = [
-        {"id": 9, "check_suite_id": 5, "path": ".github/workflows/pr.yml", "event": "pull_request"},
-        {"id": 10, "check_suite_id": 6, "path": ".github/workflows/ci.yml", "event": "push"},
+        {
+            "id": 9,
+            "check_suite_id": 5,
+            "path": ".github/workflows/pr.yml",
+            "event": "pull_request",
+        },
+        {
+            "id": 10,
+            "check_suite_id": 6,
+            "path": ".github/workflows/ci.yml",
+            "event": "push",
+        },
     ]
     auto(gh, 7, REQUIRED, "run")
     # The gate posts no success over the failure that is already there; the failure is the
@@ -2292,7 +2327,9 @@ def _nothing_green_and_ready_stays(gh: PagedGitHub) -> None:
     assert not any(state == "success" for _, state, _ in gh.posted)
 
 
-def test_a_total_that_changes_between_pages_keeps_the_gate_pending_and_ready_in_place() -> None:
+def test_a_total_that_changes_between_pages_keeps_the_gate_pending_and_ready_in_place() -> (
+    None
+):
     for totals in ([220, 240, 220], [220, 200, 200], [220, None, 220]):
         gh = _ready_on_green_first_page()
         gh.totals = totals
@@ -2300,13 +2337,21 @@ def test_a_total_that_changes_between_pages_keeps_the_gate_pending_and_ready_in_
         assert 2 in gh.check_reads, totals  # the change was seen on a later page
 
 
-def test_a_short_last_page_below_the_total_keeps_the_gate_pending_and_ready_in_place() -> None:
+def test_a_short_last_page_below_the_total_keeps_the_gate_pending_and_ready_in_place() -> (
+    None
+):
     gh = _ready_on_green_first_page()
-    gh.totals = [240, 240, 240]  # 220 runs read, 240 advertised, last page short: incomplete
+    gh.totals = [
+        240,
+        240,
+        240,
+    ]  # 220 runs read, 240 advertised, last page short: incomplete
     _nothing_green_and_ready_stays(gh)
 
 
-def test_a_count_that_is_not_a_number_keeps_the_gate_pending_and_ready_in_place() -> None:
+def test_a_count_that_is_not_a_number_keeps_the_gate_pending_and_ready_in_place() -> (
+    None
+):
     for bad in ("many", 12.0, True, [220]):
         gh = _ready_on_green_first_page()
         gh.totals = [220, bad, 220]
@@ -2318,9 +2363,58 @@ def test_the_right_total_over_several_green_pages_still_passes_the_gate() -> Non
     assert _state(gh) == "success"
     assert gh.check_reads[:3] == [1, 2, 3]
     ready = PagedGitHub(
-        [_filler(100), _filler(98) + list(GREEN)], totals=[200, 200, 200],
+        [_filler(100), _filler(98) + list(GREEN)],
+        totals=[200, 200, 200],
         pull={"labels": [{"name": LABEL}]},
     )
     ready.review_list, ready.review_run_list = [], []
     assert guard(ready, _ready_event(), REQUIRED, "run") is False
     assert ready.posted == [(SHA, "success", OVERRIDE_SUCCESS)] and ready.removed == 0
+
+
+# --- #1019: after a base change every kind of green goes back to pending ------------------------------
+
+EVERY_GREEN = [
+    AUTO_SUCCESS,
+    FORK_SUCCESS,
+    BRANCH_SUCCESS,
+    OVERRIDE_SUCCESS,
+    BRANCH_OVERRIDE_SUCCESS,
+]
+
+
+def _green_id(description: str) -> str:
+    return description.split(" (")[0].split(";")[0][:40]
+
+
+@pytest.mark.parametrize("green", EVERY_GREEN, ids=_green_id)
+def test_a_base_change_takes_every_kind_of_green_back_to_pending(green: str) -> None:
+    """The other four kinds already go back; the maintainer's override must too, so that
+    nothing stays green that was not tested against the new base."""
+    gh = FakeGitHub()
+    gh.gates[SHA] = green
+    event = _event("edited", changes={"base": {"ref": {"from": "main"}}})
+    assert guard(gh, event, REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "pending", "automatic route: " + BASE_CHANGED)]
+
+
+@pytest.mark.parametrize("labeled", [False, True], ids=["label-gone", "label-kept"])
+def test_the_sweep_judges_an_overridden_green_again_only_once_the_label_is_gone(
+    labeled: bool,
+) -> None:
+    """A green by override whose base changed behind the gate: the sweep judges it again when
+    the ready label is gone, and leaves it alone while the label is there."""
+    gh = FakeGitHub()
+    gh.gates[SHA] = OVERRIDE_SUCCESS
+    if labeled:
+        gh.pr["labels"] = [{"name": LABEL}]
+    sweep(gh, REQUIRED, "run")
+    if labeled:
+        assert gh.posted == [], (
+            "the sweep judged a pull request that still has the label"
+        )
+    else:
+        assert gh.posted, "the sweep left the overridden green alone"
+        assert gh.posted[-1][2] != OVERRIDE_SUCCESS or gh.posted[-1][1] != "success", (
+            "the override stood"
+        )
