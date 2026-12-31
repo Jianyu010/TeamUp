@@ -769,19 +769,18 @@ async def _redeem(socket_path, binding_key, tool, arguments):
 def dsh_session(environ=os.environ, *, explicit=False) -> dict[str, str] | None:
     """Only the per-chat launcher supplies identity in explicit DSH mode."""
     pin = environ.get("TEAMUP_DSH_SESSION")
-    if explicit:
-        if not pin or not pin.strip():
-            raise ClientError(
-                "invalid_request",
-                "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.",
-            )
-        return {"id": pin, "kind": "dsh"}
-    native = environ.get("DSH_SESSION_ID")
+    native = None if explicit else environ.get("DSH_SESSION_ID")
+    chat = pin or native
+    if (explicit and not chat) or (chat and not chat.strip()):
+        raise ClientError(
+            "invalid_request",
+            "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.",
+        )
     if pin and native and pin != native:
         raise ClientError(
             "invalid_request", "TEAMUP_DSH_SESSION and DSH_SESSION_ID identify different DSH chats.",
         )
-    return {"id": pin or native, "kind": "dsh"} if pin or native else None
+    return {"id": chat, "kind": "dsh"} if chat else None
 
 
 def dsh_pin_notice(chat: str) -> str:
