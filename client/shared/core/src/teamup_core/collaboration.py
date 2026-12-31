@@ -3229,8 +3229,16 @@ class Collaboration:
         self._write_turn: tuple[str, float] | None = None
         # Health-check state (docs/modules/server-health.md). Recording never waits.
         self._last_commit: float | None = None
-        self._storage_errors: dict[str, tuple[float, int]] = {}
+        # Each fault: its first time, the sequence number of its latest record, and the
+        # time of a fault of the same kind that came while a commit was finishing.
+        self._storage_errors: dict[str, tuple[float, int, float | None]] = {}
         self._storage_error_seq = 0
+        # The record's own lock. It is held only while the record changes or is read,
+        # never across a write, so no stuck write keeps the health check from answering.
+        self._storage_errors_lock = Lock()
+        # The sequence number of the commit that is finishing, and whether it is the
+        # write test, while one is.
+        self._committing: tuple[int, bool] | None = None
         self._storage_closed_at: float | None = None
         # In a write transaction of a serving Server, the one time that everything in it uses.
         self._transaction_time: ContextVar[datetime | None] = ContextVar("transaction_time", default=None)
@@ -5208,16 +5216,20 @@ class Collaboration:
                     end_room_change_group(connection)
                 if write:
                     self._verify_storage()
-                    seq = self._storage_error_seq
-                    if self._storage is not None:
-                        with self._storage_condition:
-                            if self._storage_state not in (
-                                "open", "unguarded", "closing",
-                            ):
-                                raise CollaborationError("storage_closed")
+                    seq = self._begin_commit()
+                    try:
+                        if self._storage is not None:
+                            with self._storage_condition:
+                                if self._storage_state not in (
+                                    "open", "unguarded", "closing",
+                                ):
+                                    raise CollaborationError("storage_closed")
+                                connection.commit()
+                        else:
                             connection.commit()
-                    else:
-                        connection.commit()
+                    except BaseException:
+                        self._abandon_commit(seq)
+                        raise
                     self._note_commit(connection.total_changes > changes_before, seq)
                     self._checkpoint_due = True
                 else:
@@ -5257,27 +5269,70 @@ class Collaboration:
         turn = self._write_turn
         return None if turn is None else (turn[0], monotonic() - turn[1])
 
+    def _begin_commit(self, *, write_test: bool = False) -> int:
+        """Mark the commit that is finishing, with the sequence number of the faults it found.
+
+        A fault of the same kind that comes from now on is not ended by this commit: it
+        keeps the old age until the commit has succeeded, and then counts from its own
+        time.
+        """
+        with self._storage_errors_lock:
+            self._committing = (self._storage_error_seq, write_test)
+            return self._storage_error_seq
+
+    def _abandon_commit(self, seq: int) -> None:
+        """A commit that failed ends no fault, so everything keeps its first time."""
+        # Recording must never raise into a write.
+        with suppress(Exception), self._storage_errors_lock:
+            for name, (first, recorded, _pending) in list(self._storage_errors.items()):
+                if recorded > seq:
+                    self._storage_errors[name] = (first, recorded, None)
+            if self._committing is not None and self._committing[0] == seq:
+                self._committing = None
+
     def _note_storage_error(self, error: BaseException) -> None:
-        """Remember a storage fault by its kind; never waits, raises or writes."""
+        """Remember a storage fault by its kind; never raises and never waits for a write."""
         with suppress(Exception):  # Recording must never raise into a write.
             name = _storage_error_name(error)
             if name is None:
                 return
-            self._storage_error_seq += 1
-            # The same kind again keeps its first time, so that the 30 seconds do not
-            # start again, and takes the new sequence number, so that a commit which
-            # began before it does not end it.
-            first = self._storage_errors.get(name, (monotonic(), 0))[0]
-            self._storage_errors[name] = (first, self._storage_error_seq)
+            now = monotonic()
+            with self._storage_errors_lock:
+                self._storage_error_seq += 1
+                entry = self._storage_errors.get(name)
+                if entry is None:
+                    self._storage_errors[name] = (now, self._storage_error_seq, None)
+                    return
+                first, recorded, pending = entry
+                if self._committing is not None:
+                    committing, write_test = self._committing
+                    if recorded <= committing and (write_test or name != "SQLITE_FULL"):
+                        # The commit that is finishing ends the fault it found. The same
+                        # kind again keeps that first time until the commit has succeeded,
+                        # and takes the new sequence number, so that this commit does not
+                        # end it; then it counts from its own time.
+                        pending = now
+                # The same kind again keeps its first time, so that the 30 seconds do not
+                # start again.
+                self._storage_errors[name] = (first, self._storage_error_seq, pending)
 
     def _note_commit(self, wrote: bool, seq: int, *, write_test: bool = False) -> None:
-        """Record a commit and end the faults it settles; never waits, raises or writes."""
-        with suppress(Exception):  # Recording must never raise into a write.
-            if wrote:
-                self._last_commit = monotonic()
-            for name, (_first, recorded) in list(self._storage_errors.items()):
-                if recorded <= seq and (write_test or name != "SQLITE_FULL"):
+        """Record a commit and end the faults it settles; never raises and never waits for a write."""
+        if wrote:
+            self._last_commit = monotonic()
+        # Recording must never raise into a write.
+        with suppress(Exception), self._storage_errors_lock:
+            for name, (_first, recorded, pending) in list(self._storage_errors.items()):
+                if not (write_test or name != "SQLITE_FULL"):
+                    continue  # only a successful write test ends a full database
+                if recorded <= seq:
                     del self._storage_errors[name]
+                elif pending is not None:
+                    # The commit ended the fault it found; the one of the same kind that
+                    # came while it was finishing counts from its own time.
+                    self._storage_errors[name] = (pending, recorded, None)
+            if self._committing is not None and self._committing[0] == seq:
+                self._committing = None
 
     def seconds_since_commit(self) -> float | None:
         """Seconds since a write that changed something was last committed."""
@@ -5292,7 +5347,8 @@ class Collaboration:
                 "storage_closed",
                 0.0 if closed_at is None else monotonic() - closed_at,
             )
-        errors = self._storage_errors
+        with self._storage_errors_lock:
+            errors = dict(self._storage_errors)
         if not errors:
             return None
         name = min(errors, key=lambda key: errors[key][0])
@@ -5382,8 +5438,12 @@ class Collaboration:
                                 "INSERT INTO teamup_health_write_test VALUES (zeroblob(65536))"
                             )
                             connection.execute("DROP TABLE teamup_health_write_test")
-                            seq = self._storage_error_seq
-                            connection.commit()
+                            seq = self._begin_commit(write_test=True)
+                            try:
+                                connection.commit()
+                            except BaseException:
+                                self._abandon_commit(seq)
+                                raise
                             self._note_commit(True, seq, write_test=True)
                         except BaseException as error:
                             self._note_storage_error(error)
