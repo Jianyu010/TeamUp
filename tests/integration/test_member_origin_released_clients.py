@@ -10,6 +10,7 @@ tests/server/src/teamup_server/test_message_chat_marks.py.
 
 import asyncio
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -98,9 +99,11 @@ class Device:
         return who
 
     def command(self, *args):
+        """The owner's command, from the same release as the Client."""
+        path = os.pathsep.join([*map(str, self.sources), CLIENT_PYTHONPATH])
         return subprocess.run(
             [sys.executable, "-m", "teamup_client.main", "sessions", "--config", str(self.dev.config_path), *args],
-            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=self.dev.config_path.parent),
+            env=minimal_env({"PYTHONPATH": path}, home=self.dev.config_path.parent),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
         )
 
