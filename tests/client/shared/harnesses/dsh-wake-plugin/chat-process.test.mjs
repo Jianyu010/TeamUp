@@ -706,6 +706,32 @@ for (const guard of ['missing', 'throws']) {
   });
 }
 
+for (const missing of ['TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY']) {
+  for (const guard of ['missing', 'throws']) {
+    test(`a DSH whose tool guard ${guard === 'missing' ? 'is missing' : 'throws'} and a row that lacks ${missing}: the log names both once and nothing starts`, LONG, async (t) => {
+      const script = scripted('half-guard');
+      const shared = scripted('half-guard-shared');
+      const row = without(perChatRow(script), missing);
+      const host = await start(t, { guard, plugin: row, shared: { teamup: sharedEntry(shared) } });
+      const { version } = JSON.parse(readFileSync(join(root, 'profile/dsh/node_modules/@deepseek-ai/dsh-tools/package.json'), 'utf8'));
+      await host.chat(A);
+      await settledLog(host, /teamup.*guard/i, 'the guard failure');
+      await settledLog(host, new RegExp(missing), 'the missing half');
+      await delay(1000);
+      const own = ownLines(host);
+      assert.equal(own.filter((line) => line.includes(missing)).length, 1, own.join('\n'));
+      assert.equal(own.filter((line) => /guard/i.test(line) && line.includes(version)).length, 1, own.join('\n'));
+      const kept = Object.entries({ ...row, ...row.env }).filter(([name]) => /^TEAMUP_(SOCKET|BINDING_KEY)$/.test(name));
+      assert.equal(kept.length, 1);
+      assert.ok(!host.logs.join('\n').includes(kept[0][1]), 'the log shows no value of the connection');
+      assert.deepEqual(host.ownTools(A), {});
+      assert.deepEqual(script.events('start'), []);
+      assert.equal((await wake(host, '/wake', { sessionId: A, text: 'for A' })).status, 200);
+      assert.deepEqual(host.prompts.map(({ sessionId }) => sessionId), [A]);
+    });
+  }
+}
+
 test('a DSH without a session controller: every chat still has its own process and the shared entry is refused', LONG, async (t) => {
   const script = scripted('no-controller');
   const shared = scripted('no-controller-shared');
