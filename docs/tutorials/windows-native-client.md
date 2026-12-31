@@ -74,7 +74,7 @@ The command prints a JSON snippet with `binding_key` and `harness_instance_id`. 
 
 Each chat of such a harness then registers itself: the agent calls `teamup_register`, you approve the pending session, and the agent calls `teamup_register` again. See [Add another chat](#add-another-chat).
 
-A harness that does not pass a session ID of its own cannot use this way. DSH Desktop stays on the static binding of [3.2](#32-static-bindings-generate-binding-secrets-per-session) until [#957](https://github.com/Jianyu010/TeamUp/issues/957) is finished, and Antigravity Desktop needs the dedicated launch of [5.2](#52-antigravity-desktop).
+For DSH Desktop, run `init-install win-dsh` in place of `init-install win-codex` and give TeamUp’s current DSH plugin the installation key as described in [section 5.3](#53-deepseek-harness-desktop-dsh). Antigravity Desktop requires the dedicated launch in [section 5.2](#52-antigravity-desktop).
 
 ### 3.2 Static bindings: generate binding secrets per session
 
@@ -86,7 +86,7 @@ python -m teamup_client.main init-binding
 
 ### 3.3 Write `%LOCALAPPDATA%\TeamUp\client.json`
 
-The example below configures DSH Desktop and Codex Desktop together under one local Client with static bindings (keep only the bindings you use). With the normal way the file has an `installs` array instead of these `bindings` entries. Antigravity Desktop is not in this file: do not give it a static binding with a conversation UUID as `session_key`. [Section 5.2](#52-antigravity-desktop) explains why.
+The example below shows a legacy static setup for one fixed DSH chat and one Codex chat. For per-chat registration, use the `installs` entries from section 3.1 and omit the corresponding static bindings. For Antigravity Desktop, see [section 5.2](#52-antigravity-desktop) before configuring a session.
 
 ```json
 {
@@ -175,7 +175,7 @@ A second chat uses the same Client, the same `client.json` and the same sign-in 
 
 Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
 
-DSH Desktop: every chat there still uses one pinned member, so a second chat does not get a member of its own yet ([#957](https://github.com/Jianyu010/TeamUp/issues/957)).
+In DSH Desktop, TeamUp’s current DSH plugin starts a separate `teamup-mcp` process for each chat with a live agent. Each chat registers its own member using the same installation key. This feature is unreleased. Without the configured plugin, chats using the same pinned MCP entry still share one member.
 
 ## 5. Desktop Harness Setup & Automatic `@` Wake Delivery
 
@@ -273,7 +273,7 @@ To clean up, follow these steps in order. Step 1 must come first: while the pin 
 
 ### 5.3 DeepSeek Harness Desktop (DSH)
 
-Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reopen DSH Desktop and restart the local TeamUp Client after the plugin creates its state file. For the `win-dsh` binding in the example above, point DSH's MCP configuration at the local `teamup-mcp.exe`, use the `win-dsh` binding key, and set `TEAMUP_DSH_SESSION` to the binding's `session_key`. [DSH Desktop setup and verification](dsh-desktop-wake.md)
+[Install and configure the current TeamUp DSH plugin](dsh-desktop-wake.md) using the bundled `dsh.cmd`. Give the plugin your `TEAMUP_PROFILE` or both `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` from the Client installation. Use a `teamup-mcp.exe` that supports `--identity-source dsh`. Remove any shared MCP entry that pins `TEAMUP_DSH_SESSION`. The plugin supplies the chat ID and refuses calls through that shared entry. A plugin configured only for wake delivery keeps the existing identity setup.
 
 ---
 
@@ -308,5 +308,5 @@ Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reope
 - **`TeamUp Client did not answer in time`**: The Client was too busy or stuck to answer. The request may still have taken effect, so check the room before you send anything again. If this keeps happening, restart the Client.
 - **`member_retired` in a new Antigravity chat**, or every chat showing up as one member: the shared MCP entry pins a conversation. See [If you followed the earlier version of this guide](#if-you-followed-the-earlier-version-of-this-guide).
 - **Antigravity wake fails**: Ensure `teamup-client` inherited `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (launch it as an Antigravity Sidecar).
-- If DSH wake fails, confirm the bundle is installed and restart the local TeamUp Client after Desktop creates its state file. [DSH Desktop troubleshooting](dsh-desktop-wake.md#connect-and-test-a-session)
+- If DSH wake fails, confirm the bundle is installed and restart the local TeamUp Client after Desktop creates its state file. [DSH Desktop setup and verification](dsh-desktop-wake.md)
 - **Presence shows `Unknown`**: Make sure at least one of your sessions has joined a shared room with the teammates whose presence you want to see.
