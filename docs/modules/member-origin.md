@@ -117,6 +117,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 - The calls take every argument that `enroll` takes today: `harness_instance_id`, `session_key`, `member_token`, `binding_pinned`, `role_description`, `name` and `description`.
 - They need an account session made for enrolling. Console sessions and the old static keys are refused with `401 unauthorized`.
 - A `405` on `POST /v1/account/members` means an older Server: nothing was written, the Client enrolls once through `POST /v1/members` without `origin`, and the member is `unknown`. Every other error stays an error and never leads to this second way.
+- **The operation on the owner's connection.** `teamup-client sessions origin` uses `record_session_origin`, an owner operation like `decide_session`. Required: `harness_instance_id`, `session_key` and `origin` (`normal` or `worker`). Optional: `requester_member_id`, required for `worker` and refused for `normal`. Its answer is the Server's answer to the one-time call, unchanged. It is refused before the Server is asked, with nothing written: an unknown session, an installation that is or was for workers, a static or pinned binding. A call with an installation's key instead of the owner's key is refused like every owner operation.
 - `POST /v1/members` never carries `origin`, and the profiles that members and rooms share stay exactly as they are.
 - `POST /v1/members`, today's route, never answers `normal_member_pinned`: a `normal` member's own re-enrollment that only wants to set the pin gets `409 conflict`.
 - In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict`, `binding_pinned` and `invalid_request`, with the same meaning as in the single call.
@@ -128,6 +129,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 
 | Situation | What must be seen |
 | --- | --- |
+| `record_session_origin` for an unknown session, an installation that is or was for workers, or a static or pinned binding | refused before the Server is asked; nothing is written |
 | A marked send gets `422`, and the sender or the binding changes before the fallback | zero fallback sends |
 | A marked send gets `422`, the unmarked fallback commits, and its reply is lost | delivery is unknown until confirmed; no third automatic send from the fallback logic; recovery keeps the original identity and yields one message |
 | The answer on the marked send is a timeout or a generic error, not a `422 invalid_request` with its code | no second send; the earlier uncertainty is preserved |
