@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from functools import partial, wraps
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from inspect import iscoroutinefunction
 from time import monotonic
@@ -174,32 +174,6 @@ def _error_route(request: Request) -> str:
 
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
-
-
-class _ProgressRoute(APIRoute):
-    """A route whose handler, once it ran on a worker thread and came back, is progress.
-
-    The health check reads it (docs/modules/server-health.md). An answer that comes
-    before the handler runs, or without a worker thread, is no progress; whatever
-    status the handler itself ends with is.
-    """
-
-    def __init__(self, *args: Any, remember: Callable[[], None], **kwargs: Any) -> None:
-        endpoint = args[1] if len(args) > 1 else kwargs.get("endpoint")
-        if endpoint is not None and not iscoroutinefunction(endpoint):
-
-            @wraps(endpoint)
-            def counted(*values: Any, **named: Any) -> Any:
-                try:
-                    return endpoint(*values, **named)
-                finally:
-                    remember()
-
-            if len(args) > 1:
-                args = (args[0], counted, *args[2:])
-            else:
-                kwargs["endpoint"] = counted
-        super().__init__(*args, **kwargs)
 
 
 def _log_time(value: str) -> datetime:
@@ -935,8 +909,33 @@ class Gateway:
         def remember_finished() -> None:
             self._last_finished = monotonic()
 
+        class ProgressRoute(APIRoute):
+            """A route whose handler, once it ran on a worker thread and came back, is progress.
+
+            The health check reads it (docs/modules/server-health.md). An answer that comes
+            before the handler runs, or without a worker thread, is no progress; whatever
+            status the handler itself ends with is.
+            """
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                endpoint = args[1] if len(args) > 1 else kwargs.get("endpoint")
+                if endpoint is not None and not iscoroutinefunction(endpoint):
+
+                    @wraps(endpoint)
+                    def counted(*values: Any, **named: Any) -> Any:
+                        try:
+                            return endpoint(*values, **named)
+                        finally:
+                            remember_finished()
+
+                    if len(args) > 1:
+                        args = (args[0], counted, *args[2:])
+                    else:
+                        kwargs["endpoint"] = counted
+                super().__init__(*args, **kwargs)
+
         # Every route from here on records the progress of its handler.
-        app.router.route_class = partial(_ProgressRoute, remember=remember_finished)
+        app.router.route_class = ProgressRoute
 
         @app.exception_handler(CollaborationError)
         async def collaboration_error(
