@@ -36,9 +36,9 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 & $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.2.tgz')
 ```
 
-## 填写插件的启动命令和连接
+## 填写插件的连接
 
-插件为每个打开的聊天启动一个 TeamUp 进程。它需要知道如何启动 `teamup-mcp`，以及如何连接你的 TeamUp Client。没有需要打开的开关：只要这一行同时写明两者，每个有活动智能体的聊天都会得到自己的进程和自己的成员。
+插件为每个打开的聊天启动一个 TeamUp 进程。它需要知道如何连接你的 TeamUp Client。没有需要打开的开关：只要这一行写明如何连接，每个有活动智能体的聊天都会得到自己的进程和自己的成员。
 
 把下面这一段加到 `DSH_HOME` 下的 `profiles/desktop/cordis.patch.yml`（未设置 `DSH_HOME` 时，macOS 为 `~/.dsh`，Windows 为 `%USERPROFILE%\.dsh`），放在已有条目旁边：
 
@@ -52,11 +52,16 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
       TEAMUP_BINDING_KEY: <the binding key of this TeamUp installation>
 ```
 
-- `command` 是你的 TeamUp Client 安装里的 `teamup-mcp`；在 Windows 上请填写那里的路径。插件会自己加上 `--identity-source dsh`，不需要你传。
+- `command` 可以省略。省略时插件从 `PATH` 启动 `teamup-mcp`。填写时，请填写你的 TeamUp Client 安装里的 `teamup-mcp`；在 Windows 上请填写那里的路径。插件会自己加上 `--identity-source dsh`，不需要你传。
+- 如果 `teamup-mcp` 无法启动，该聊天就没有 TeamUp 工具，插件日志会说明原因，会到达共享条目的调用仍然会被拒绝。
+- 插件启动的是 `teamup-mcp --identity-source dsh`。如果你的 TeamUp Client 的 `teamup-mcp` 不认识这个选项，它会拒绝启动，请更新 Client。此时该聊天没有 TeamUp 工具，插件日志会说明连接 `teamup-mcp` 失败。
 - `TEAMUP_SOCKET` 是 Client 配置里的 `socket_path`，`TEAMUP_BINDING_KEY` 是同一文件里 `installs` 下该安装的 `binding_key`。两个文件都是私密的。不要把密钥粘贴到聊天、issue 或日志里。
 - 也可以不填这两个值，改为把 `TEAMUP_PROFILE` 指向 Client 配置旁边一个私密的 JSON 文件（权限 `0600`），其中包含 `socket_path` 和 `binding_key`。
+- 如果这一行里还留着 `perChat`，无论它的值是什么都会被忽略，插件会在日志里说明一次。请删除这个键。
 
-如果这一行既没有命令也没有连接，它就只是用于唤醒：不会启动聊天进程，也不会拒绝任何调用，唤醒照常工作，插件日志会说明缺少什么。
+如果这一行没有连接，它就只是用于唤醒，即使写了 `command` 也是如此：不会启动聊天进程，也不会拒绝任何调用，唤醒照常工作，插件日志会说明缺少连接。
+
+如果没有 `TEAMUP_PROFILE`，而连接只写了一半（只有 `TEAMUP_SOCKET` 没有 `TEAMUP_BINDING_KEY`，或相反），这是配置错误：不会启动聊天进程，但插件会拒绝会到达共享条目的调用，并在日志里指出缺少的字段。
 
 修改这一行之后，请完全退出并重新打开 DSH Desktop。
 
@@ -84,10 +89,10 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 
 本文较早的版本会让你把一个固定聊天写进共享的 TeamUp 条目（`TEAMUP_DSH_SESSION`）。所有使用该条目的聊天都会被当作那一个聊天来回答，而已退役的固定身份会拒绝每一次调用。
 
-1. 插件这一行配置好之后，任何会到达旧条目的 TeamUp 调用都会在离开 DSH 之前被插件拒绝：`TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` 在自己的 TeamUp 工具尚未启动的聊天里、在没有智能体的作用域里，以及旧条目的服务器名不是 `teamup` 时，你会看到这条消息。自己的工具已经就绪的聊天会用同名工具自行回答，旧条目收不到任何调用。
+1. 插件这一行配置好之后，任何会到达旧条目的 TeamUp 调用都会在离开 DSH 之前被插件拒绝：`TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` 在自己的 TeamUp 工具尚未启动的聊天里、在没有智能体的作用域里，以及旧条目的服务器名不是 `teamup` 时，你会看到这条消息。自己的工具已经就绪的聊天会用同名工具自行回答，旧条目收不到任何调用。这种拒绝依赖插件的工具守卫。如果守卫缺失或安装失败，插件会在日志里说明，并且无法保护另一个固定条目：请先移除旧条目，并在重启后确认，然后再依赖这种隔离。
 2. 移除该条目：在 `profiles/desktop/cordis.patch.yml` 中删除设置了 `TEAMUP_DSH_SESSION` 的 TeamUp MCP 条目。
 3. 完全退出并重新打开 DSH Desktop。
-4. 原来的固定聊天会保留它的成员，前提是该成员仍然有效且没有被其他会话接管；已退役的固定身份保持退役。其他聊天得到各自的成员。
+4. 原来的固定聊天会保留它的成员，前提是同一个会话 ID 仍持有一个有效且没有被其他会话接管的成员；已退役的固定身份保持退役。其他聊天得到各自的成员。
 
 ## 回退
 

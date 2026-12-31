@@ -36,9 +36,9 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 & $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.2.tgz')
 ```
 
-## Give the plugin its launch and connection
+## Give the plugin its connection
 
-The plugin starts one TeamUp process for each open chat. It needs to know how to start `teamup-mcp` and how to reach your TeamUp Client. There is no switch to turn on: as soon as the row says both, every chat with a live agent gets its own process and its own member.
+The plugin starts one TeamUp process for each open chat. It needs to know how to reach your TeamUp Client. There is no switch to turn on: as soon as the row says how to connect, every chat with a live agent gets its own process and its own member.
 
 Add the row to `profiles/desktop/cordis.patch.yml` under `DSH_HOME` (`~/.dsh` on macOS, `%USERPROFILE%\.dsh` on Windows when `DSH_HOME` is unset), next to the entries that are already there:
 
@@ -52,11 +52,16 @@ Add the row to `profiles/desktop/cordis.patch.yml` under `DSH_HOME` (`~/.dsh` on
       TEAMUP_BINDING_KEY: <the binding key of this TeamUp installation>
 ```
 
-- `command` is the `teamup-mcp` of your TeamUp Client installation; on Windows use its path there. The plugin adds `--identity-source dsh` itself, so you do not pass it.
+- `command` is optional. Without it the plugin starts `teamup-mcp` from `PATH`. With it, name the `teamup-mcp` of your TeamUp Client installation; on Windows use its path there. The plugin adds `--identity-source dsh` itself, so you do not pass it.
+- If `teamup-mcp` cannot start, the chat has no TeamUp tools, the plugin's log says why, and calls that would reach a shared entry are still refused.
+- The plugin starts `teamup-mcp --identity-source dsh`. A TeamUp Client whose `teamup-mcp` does not know that option refuses to start; update the Client. The chat then has no TeamUp tools, and the plugin's log says that connecting to `teamup-mcp` failed.
 - `TEAMUP_SOCKET` is the `socket_path` from your Client configuration, and `TEAMUP_BINDING_KEY` is the `binding_key` of the installation in the same file, under `installs`. Both files are private. Never paste the key into a chat, an issue or a log.
 - Instead of the two values you can set `TEAMUP_PROFILE` to a private JSON file with `socket_path` and `binding_key`, mode `0600`, beside the Client configuration.
+- If the row still carries `perChat`, either value is ignored and the plugin says so once in its log. Remove the key.
 
-A row that has neither a command nor a connection is set up only for waking: no chat process starts, nothing is refused, wakes keep working, and the plugin's log says what is missing.
+A row without a connection is set up only for waking, also when it names a `command`: no chat process starts, nothing is refused, wakes keep working, and the plugin's log says that the connection is missing.
+
+A row with half a connection and no `TEAMUP_PROFILE`, `TEAMUP_SOCKET` without `TEAMUP_BINDING_KEY` or the reverse, is a mistake: no chat process starts, but the plugin refuses calls that would reach a shared entry, and its log names the missing field.
 
 Fully quit and reopen DSH Desktop after you change the row.
 
@@ -84,10 +89,10 @@ A chat that was connected through a helper before keeps its member: the helper a
 
 Earlier versions of this page told you to put one fixed chat into a shared TeamUp entry with `TEAMUP_DSH_SESSION`. Every chat that uses that entry is answered as that one chat, and a retired pin refuses every call.
 
-1. With the plugin's row set up, the plugin refuses any TeamUp call that would reach the old entry, before it leaves DSH: `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` You see this in a chat whose own TeamUp tools have not started yet, in a scope without an agent, and for an old entry whose server name is not `teamup`. A chat whose own tools are ready answers the same tool names itself, and the old entry receives nothing.
+1. With the plugin's row set up, the plugin refuses any TeamUp call that would reach the old entry, before it leaves DSH: `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` You see this in a chat whose own TeamUp tools have not started yet, in a scope without an agent, and for an old entry whose server name is not `teamup`. A chat whose own tools are ready answers the same tool names itself, and the old entry receives nothing. The refusal depends on the plugin's tool guard. If the guard is missing or failed to install, the plugin says so in its log and cannot protect a separate fixed entry: remove the old entry and check after the restart before you rely on the isolation.
 2. Remove that entry: in `profiles/desktop/cordis.patch.yml`, delete the TeamUp MCP entry that sets `TEAMUP_DSH_SESSION`.
 3. Fully quit and reopen DSH Desktop.
-4. The chat that was pinned keeps its member when that member is live and no other session has taken it over; a retired pinned identity stays retired. Other chats get their own members.
+4. The chat that was pinned keeps its member when the same session ID still holds a live member that no other session has taken over; a retired pinned identity stays retired. Other chats get their own members.
 
 ## Going back
 
