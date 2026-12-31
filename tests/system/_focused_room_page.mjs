@@ -1,8 +1,9 @@
 // Drive the real focused-room page code against a real Console listener.
 //
 // usage: node _focused_room_page.mjs <page module> <origin> <plan>
-// plan: {"session": id, "room": id, "name": text,
+// plan: {"session": id, "room": id, "name": text, "stale": id,
 //        "steps": ["create" | "invite" | "invite:<member id>" | "revoke" | "reopen"]}
+// With "stale" the page keeps that session, which the Console does not know.
 // The Console's own authorization header arrives in TEAMUP_CONSOLE_AUTHORIZATION, so
 // that it stays out of the command line a failing run prints.
 //
@@ -73,12 +74,16 @@ async function request(path, params, action) {
     });
     result = await response.json();
   } catch {
-    calls.push({path, params: params ?? null, body: action?.body ?? null, status: null, state: null});
+    calls.push({
+      method: action ? "POST" : "GET", path, params: params ?? null,
+      body: action?.body ?? null, status: null, state: null, disposition: null,
+    });
     throw new Error("connection");
   }
   calls.push({
-    path, params: params ?? null, body: action?.body ?? null,
-    status: response.status, state: result?.state ?? null,
+    method: action ? "POST" : "GET", path, params: params ?? null,
+    body: action?.body ?? null, status: response.status, state: result?.state ?? null,
+    disposition: result?.disposition ?? null,
   });
   if (!response.ok && !action) throw new Error(response.status >= 500 ? "connection" : "request");
   return result;
@@ -91,6 +96,15 @@ async function loadWorkspace() {
   state.rooms = workspace.rooms ?? [];
   state.actor = state.sessions.find((session) => session.id === plan.session) ?? null;
   state.room = state.rooms.find((room) => room.id === plan.room) ?? null;
+  if (plan.stale && state.actor && state.room) {
+    // The page has not refreshed: it still holds a session the Console no longer knows.
+    state.actor = {...state.actor, id: plan.stale};
+    state.room = {
+      ...state.room,
+      memberships: state.room.memberships.map((membership) =>
+        membership.session === plan.session ? {...membership, session: plan.stale} : membership),
+    };
+  }
 }
 
 const text = (id) => get(id).textContent;
@@ -144,5 +158,5 @@ console.log(JSON.stringify({
   opened,
   steps,
   writes: calls.filter((call) => call.body).map((call) => ({path: call.path, body: call.body})),
-  calls: calls.map((call) => [call.path, call.status, call.state]),
+  calls: calls.map((call) => [call.method, call.path, call.status, call.state, call.disposition]),
 }));
