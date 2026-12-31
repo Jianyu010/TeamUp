@@ -1138,7 +1138,7 @@ class BindingManager:
             )
 
     async def _record_pin(self, session, profile) -> None:
-        binding, theirs, owner = session.binding, False, None
+        binding, theirs = session.binding, False
         if profile.get("owner_id") is not None:
             with suppress(ClientError):  # Then the Server decides.
                 owner = await self.verify_console_account()
@@ -1159,23 +1159,19 @@ class BindingManager:
                     member_auth=False,
                 )
             except ClientError as exc:
-                # A normal member also refuses a pin on re-enrollment.
-                if exc.code == "normal_member_pinned" or (
-                    exc.code == "conflict" and profile.get("owner_id") is not None and owner == profile["owner_id"]
-                ):
-                    session.pin_refused = True
+                if exc.code == "unauthorized":
                     return
-                theirs = exc.code == "conflict"
-                if not theirs and exc.code != "unauthorized":
+                if exc.code not in {"conflict", "normal_member_pinned"}:
                     raise
-        if theirs:
-            session.pin_refused = True
-            logging.getLogger(__name__).warning(
-                "Session %s %s works with a member of another account, so this account "
-                "cannot record whether its binding is pinned. To record it, start the "
-                "Client once signed in with the member's account.",
-                *session.identity,
-            )
+            else:
+                return
+        session.pin_refused = True
+        logging.getLogger(__name__).warning(
+            "Session %s %s could not record its pin. This can happen when the session "
+            "works with a member of another account or a normal member cannot be pinned. "
+            "Check the account and use a separate session for a normal member.",
+            *session.identity,
+        )
 
     async def verify_member(
         self,
