@@ -227,6 +227,28 @@ See [Client–Server v1](client-server-v1.md) for Member, Room, room summaries, 
 
 The changes from [#6](https://github.com/Jianyu010/TeamUp/issues/6) limit `history_policy` to `retained` or `since_joining`. If it is omitted, the Client and MCP leave it unset. `before` is a positive integer and an exclusive upper bound. It follows the polling semantics of `after` and `limit`. `q` is 1–200 characters and cannot consist entirely of whitespace. It maps to `GET /v1/rooms/{room_id}/search` and returns `{"matches":[Match]}`. Room search covers room messages only. See [Conversation history, search, and retention](conversation-history.md) for Match and the expiry metadata `expired_through_message_id` and `history_truncated`. The Client and MCP pass the results and any future expiry metadata through unchanged. MCP returns values as structured tool results. An invalid binding or a session declined by the owner returns `unauthorized`. A protocol error, invalid parameter, or unknown method returns `invalid_request`. An unregistered session gets `not_registered`, a session awaiting owner approval gets `session_pending`, and an unreachable upstream returns `unavailable`. The Client passes Server application error codes through, including 422 `invalid_peer`. Tool failures return the same code and a short reason to the Agent. Static bindings can proactively check notifications with `teamup-client notifications` using the same `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` environment variables. Sessions under an installation use `teamup_notifications` through MCP.
 
+## Local message controls
+
+Planned in [room sync step 2](room-sync.md#local-message-controls-step-2). These calls concern stored room messages only. Probe the running Client locally with `message_controls` and empty parameters for each authenticated connection. The result is `{"methods":[...]}`, listing each supported method for that caller separately. A missing method or an older Client rejecting the probe means `unsupported_capability`. A lost reply means `unavailable`. Never cache support across connections, send a fallback request or contact the Server.
+
+| Part | Session IPC | MCP tool | Required parameters |
+| --- | --- | --- | --- |
+| A | `message_status` | `teamup_message_status` | `room_id` (UUID), original `client_message_id` (nonblank, at most 128 characters) |
+| B | `withdraw_message` | `teamup_withdraw_message` | Both status fields and `operation_ref` from status |
+| C | `stop_trying` | `teamup_stop_trying` | Both status fields and `operation_ref` from status |
+
+Use the existing session envelope. Accept only the fields above. No chat list, identity override, supervisor parameters or bulk action. The reference is an opaque UUID distinct from the operation ID. It selects a record and grants no rights.
+
+**Owner CLI and IPC.** Use the [owner credential](#owner-commands) without a session object. All commands begin with `teamup-client sessions --config PATH`.
+
+- A adds `messages HARNESS_INSTANCE_ID SESSION_ID` (IPC `messages` with `harness_instance_id` and `session_key`). Include historical bindings for that identity, even if the chat has gone. For work without a recorded chat, use `messages --member MEMBER_ID` (IPC `messages` with only `member_id`). Check ownership of the recorded profile, account and member. Never attribute legacy work to a replacement.
+- Return `{"messages":[...]}` for unfinished messages, including reviewable drafts and recoverable unknowns even when the slot is free. Each entry adds `room_id`, `member_id`, `binding_epoch`, `created_at` (UTC RFC 3339) and `origin_known` (boolean) to the disposition below. Use null for unavailable historical epochs and times. Each current operation has its own reference, even if names and epochs repeat.
+- A adds `message-status`, B `withdraw-message`, C `stop-trying`. Use the corresponding IPC methods above with only `{"operation_ref":"…"}`. Prompt privately for the reference on a terminal, otherwise read that JSON object from standard input. Never put a reference or message key on the command line.
+
+**Results.** IPC `result`, CLI stdout JSON and MCP structured content carry the same [disposition](room-sync.md#reading-failures) with `state`, `reason`, `holds_slot`, `can_retry`, `can_withdraw`, `can_stop_trying` and `operation_ref`. Only authorized stored work gets a reference. Actions add boolean `applied`, true on a repeat only while the requested outcome still stands. Status and list exit 0 on success. Actions exit 0 for true and 3 for false. An unapplied action returns the winning state. Say what happened in the tool text, for example “Not withdrawn. It may already have been sent. Do not post again.” After a successful stop say “Recovery stopped. Delivery unknown. Do not resend.” A later confirmation says “Committed. Do not resend.”
+
+**Errors.** Use the v1 error envelope, CLI stderr JSON and exit 1, or MCP `isError` with code and safe text. Return `unauthorized` for rejected callers, `invalid_request` for malformed input, and the same `not_found` for missing or foreign work, an unverified scope or an incorrect or superseded reference. On local read or write failure or an incomplete reply, return `unavailable` and advise checking status. Never infer non-delivery. No response includes message text, caller key, receipt, credentials or private paths. Never log the key or reference.
+
 ## Board publication (#590)
 
 `teamup_publish_board` lets the acting leader's session publish a Board version through the existing durable [`publish_board` command](room-sync.md), which the Console also uses. The Client provides it. The MCP adapter and its agents are the affected callers. The Server and Console contracts are unchanged.
