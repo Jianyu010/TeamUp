@@ -771,7 +771,10 @@ class Upstream:
         if response.status_code != 200:
             if send:
                 raise _send_status_error(response, member_auth=member_auth)
-            raise _status_error(response, member_auth=member_auth)
+            error = _status_error(response, member_auth=member_auth)
+            if method == "POST" and path == "/account/members":
+                error.http_status = response.status_code
+            raise error
         try:
             result = decode_json(response.content)
         except (ValueError, RecursionError):
