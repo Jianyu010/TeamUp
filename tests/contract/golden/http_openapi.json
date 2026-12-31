@@ -9025,21 +9025,14 @@
           "type": "integer"
         },
         "taken_event_ids": {
-          "anyOf": [
-            {
-              "items": {
-                "exclusiveMaximum": 9.223372036854776e+18,
-                "exclusiveMinimum": 0.0,
-                "type": "integer"
-              },
-              "maxItems": 64,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Taken Event Ids"
+          "items": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Taken Event Ids",
+          "type": "array"
         }
       },
       "required": [
@@ -9088,21 +9081,14 @@
           "type": "integer"
         },
         "taken_event_ids": {
-          "anyOf": [
-            {
-              "items": {
-                "exclusiveMaximum": 9.223372036854776e+18,
-                "exclusiveMinimum": 0.0,
-                "type": "integer"
-              },
-              "maxItems": 64,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Taken Event Ids"
+          "items": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Taken Event Ids",
+          "type": "array"
         }
       },
       "required": [
