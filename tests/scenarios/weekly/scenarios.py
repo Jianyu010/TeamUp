@@ -9,6 +9,8 @@ from uuid import uuid4
 
 import httpx
 
+from tests._same_account import answered_no
+
 from . import tasks
 from .agents import Spec
 from .binding_swap import binding_swap
@@ -864,7 +866,7 @@ async def we07(options) -> str:
         # The receipt is the DM message plus the invitation's own fields (mcp-client-v1.md).
         receipt_only = {"invitation_id", "expires_at", "status", "invitation_token"}
         message = {k: v for k, v in invitation.items() if k not in receipt_only}
-        if dm != [message] or invitation.get("status") != "pending" or not (
+        if dm != answered_no(message) or invitation.get("status") != "pending" or not (
             child in invitation["text"]
             and "Release verification" in invitation["text"]
             and "board" in invitation["text"].lower()
