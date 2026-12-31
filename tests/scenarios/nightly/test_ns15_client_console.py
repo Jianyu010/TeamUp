@@ -17,6 +17,7 @@ from _stack import (
     new_secret,
 )
 
+from tests._same_account import answered_no
 from tests.scenarios._scenario_browser import (
     account_cli,
     browser_page,
@@ -275,7 +276,7 @@ def test_client_board_revision_pauses_and_restores_live_conversation(client_work
     board_path = f"/v1/rooms/{room}/board"
     params = {"session": room_session(console, local), "room": room}
 
-    assert api.history(peer, room) == [first, second]
+    assert api.history(peer, room) == answered_no(first, second)
     assert [
         row["id"] for row in console_read(console, "/api/room", **params)["messages"]
     ] == [str(first["message_id"]), str(second["message_id"])]
@@ -339,7 +340,7 @@ def test_client_board_revision_pauses_and_restores_live_conversation(client_work
     assert line["system"]["kind"] == "board_published"
     assert line["text"].startswith("TeamUp: Board version 2 published by ")
     resumed = api.call("POST", messages_path, peer.token, json=attempt)
-    assert api.history(peer, room) == [first, second, line, resumed]
+    assert api.history(peer, room) == answered_no(first, second, line, resumed)
     assert console_read(console, "/api/room", **params)["state"] == "board_ack_required"
 
     api.read_and_ack_board(local, room)

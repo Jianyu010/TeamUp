@@ -7,6 +7,8 @@ from teamup_server.collaboration import Collaboration
 from test_contract import KEYS, api, auth, credential, error
 from test_server_accounts import PASSWORD, bind, login_token
 
+from tests._same_account import answered_no
+
 PROFILE = {
     "name": "Release Lead",
     "description": "Coordinates releases and hands deployment off to the operator.",
@@ -160,7 +162,7 @@ def test_v10_identity_survives_upgrade_and_role_only_retry(tmp_path):
             "members": [{**expected, "acked_board_version": board["version"], "leadership_role": "leader"}],
         }
         assert client.get(f"{room_path}/messages", headers=member_headers).json() == {
-            "messages": [sent.json()],
+            "messages": answered_no(sent.json()),
         }
         old_body = {
             key: BODY[key]

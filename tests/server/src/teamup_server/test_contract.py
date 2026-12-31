@@ -23,6 +23,7 @@ import pytest
 from teamup_server.collaboration import Collaboration
 
 from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests._same_account import answered_no
 from tests._source import SERVER_PYTHONPATH
 from tests.server.src.teamup_server._live_server import (
     SERVER_REQUEST_TIMEOUT,
@@ -550,13 +551,13 @@ def test_room_history_starts_at_first_join_and_requires_board_ack(team):
     after = send(team, room_path, "after", text="  Preserve line\n").json()
     assert after["text"] == "  Preserve line\n"
     join(team, "target", room_path)
-    assert get(team, "target", f"{room_path}/messages").json() == {"messages": [after]}
+    assert get(team, "target", f"{room_path}/messages").json() == {"messages": answered_no(after)}
     assert get(team, "sender", f"{room_path}/messages?limit=1").json() == {
-        "messages": [before]
+        "messages": answered_no(before)
     }
     assert get(
         team, "sender", f"{room_path}/messages?after={before['message_id']}"
-    ).json() == {"messages": [after]}
+    ).json() == {"messages": answered_no(after)}
 
 
 def test_message_retry_allocates_one_message_and_one_event_per_recipient(team):
@@ -577,7 +578,7 @@ def test_message_retry_allocates_one_message_and_one_event_per_recipient(team):
     assert all(response.json() == message for response in responses)
     assert message["sender_member_id"] == member(team, "sender")
     assert get(team, "sender", f"{room_path}/messages").json() == {
-        "messages": [message]
+        "messages": answered_no(message)
     }
     assert get(team, "sender", "/inbox").json() == {"events": []}
     target_events = get(team, "target", "/inbox").json()["events"]
@@ -586,14 +587,14 @@ def test_message_retry_allocates_one_message_and_one_event_per_recipient(team):
         {
             "kind": "mention",
             "message": message,
-            "event_id": target_events[0]["event_id"],
+            "event_id": target_events[0]["event_id"], "same_account": False,
         }
     ]
     assert reader_events == [
         {
             "kind": "message",
             "message": message,
-            "event_id": reader_events[0]["event_id"],
+            "event_id": reader_events[0]["event_id"], "same_account": False,
         }
     ]
     error(send(team, room_path, "same", text="changed", target=target), 409, "conflict")
@@ -659,7 +660,7 @@ def test_ordered_room_mentions_survive_concurrent_retry_and_restart(tmp_path):
             )
         for label in labels:
             assert get(client, label, f"{path}/messages").json() == {
-                "messages": [message]
+                "messages": answered_no(message)
             }
             events = get(client, label, "/inbox").json()["events"]
             if label == "sender":
@@ -766,7 +767,7 @@ def test_v6_single_recipient_message_survives_mention_migration(tmp_path):
         )
         assert response.json() == legacy
         assert get(client, "target", f"{path}/messages").json() == {
-            "messages": [legacy]
+            "messages": answered_no(legacy)
         }
         assert get(client, "target", "/inbox").json() == original_events
 
@@ -865,9 +866,9 @@ def test_inbox_message_batch_authorizes_each_event_and_commits_deliveries_once(t
         assert post(client, "target", f"/inbox/{first_id}/ack").json() == {
             "event_id": first_id
         }
-        assert get(client, "target", f"{ready}/messages").json()["messages"][:2] == [
+        assert get(client, "target", f"{ready}/messages").json()["messages"][:2] == answered_no(
             first, second
-        ]
+        )
 
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
@@ -1028,13 +1029,13 @@ def test_retained_room_reads_pre_join_history_after_board_ack(team):
     join(team, "target", room_path)
     error(get(team, "target", f"{room_path}/messages"), 409, "board_ack_required")
     confirm(team, "target", room_path)
-    assert get(team, "target", f"{room_path}/messages").json() == {"messages": [early]}
+    assert get(team, "target", f"{room_path}/messages").json() == {"messages": answered_no(early)}
     assert get(
         team, "target", f"{room_path}/messages?after={early['message_id']}"
     ).json() == {"messages": []}
     later = send(team, room_path, "later").json()
     assert get(team, "target", f"{room_path}/messages").json() == {
-        "messages": [early, later]
+        "messages": answered_no(early, later)
     }
 
 
@@ -1060,6 +1061,7 @@ def test_history_before_pages_backwards_without_duplicates(team):
         ]
         for cursor in (2**70, ids[3], ids[1], ids[0])
     ]
+    messages = answered_no(*messages)
     assert walk == [messages[3:5], messages[1:3], messages[:1], []]
     # Both bounds apply together and huge supported ints stay bounded.
     assert (
@@ -1106,7 +1108,7 @@ def test_history_before_pages_backwards_without_duplicates(team):
     ).json() == {"messages": []}
     assert get(
         team, "reader", f"{room_path}/messages?before={newcomer['message_id'] + 1}"
-    ).json() == {"messages": [newcomer]}
+    ).json() == {"messages": answered_no(newcomer)}
     # Third parties and invalid bounds fail like the rest of the contract.
     assert enroll(team, "outsider").status_code == 200
     error(
@@ -1152,7 +1154,7 @@ def test_history_before_above_the_sqlite_max_is_an_unbounded_upper_edge(tmp_path
         for before in (2**63, 2**70):
             assert get(
                 client, "sender", f"{room_path}/messages?before={before}"
-            ).json() == {"messages": [lowly, maximum]}
+            ).json() == {"messages": answered_no(lowly, maximum)}
         assert get(client, "sender", f"{room_path}/messages?after={2**63}").json() == {
             "messages": []
         }
@@ -1217,7 +1219,7 @@ def test_search_authorizes_like_history_per_room_policy(team):
     kept_late = send(team, kept, "kept-post", text="needle sent after joining").json()
 
     # since_joining hides pre-join text from search exactly as from history.
-    assert get(team, "target", f"{limited}/messages").json()["messages"] == [late]
+    assert get(team, "target", f"{limited}/messages").json()["messages"] == answered_no(late)
     assert find(team, "target", limited, "NEEDLE") == find(
         team, "target", limited, "needle", after=0
     )
@@ -1225,10 +1227,10 @@ def test_search_authorizes_like_history_per_room_policy(team):
         match["message_id"] for match in find(team, "target", limited, "needle")
     ] == [late["message_id"]]
     # retained exposes pre-join text after the board acknowledgment.
-    assert get(team, "target", f"{kept}/messages").json()["messages"] == [
+    assert get(team, "target", f"{kept}/messages").json()["messages"] == answered_no(
         kept_early,
         kept_late,
-    ]
+    )
     assert [match["message_id"] for match in find(team, "target", kept, "needle")] == [
         kept_early["message_id"],
         kept_late["message_id"],
@@ -1371,7 +1373,7 @@ def test_created_at_is_utc_rfc3339_and_shared_across_send_retry_history_inbox(te
     target = member(team, "target")
     sent = send(team, room_path, "once", target=target).json()
     assert_utc_timestamp(sent["created_at"])
-    assert get(team, "sender", f"{room_path}/messages").json() == {"messages": [sent]}
+    assert get(team, "sender", f"{room_path}/messages").json() == {"messages": answered_no(sent)}
     assert get(
         team, "sender", f"{room_path}/messages?after={sent['message_id']}"
     ).json() == {"messages": []}
@@ -1381,7 +1383,7 @@ def test_created_at_is_utc_rfc3339_and_shared_across_send_retry_history_inbox(te
         {
             "kind": "mention",
             "message": sent,
-            "event_id": target_events[0]["event_id"],
+            "event_id": target_events[0]["event_id"], "same_account": False,
         }
     ]
 
@@ -1530,9 +1532,9 @@ def test_v2_upgrade_defaults_rooms_to_since_joining_and_keeps_ids_durable(tmp_pa
         events = get(client, "late", "/inbox").json()["events"]
         assert [event["event_id"] for event in events] == [19]
         assert [event["message"] for event in events] == [recreated.json()]
-        assert get(client, "old", f"{room_path}/messages").json()["messages"] == [
+        assert get(client, "old", f"{room_path}/messages").json()["messages"] == answered_no(
             recreated.json()
-        ]
+        )
 
 
 def test_the_server_logs_its_lifecycle_but_no_requests(tmp_path):

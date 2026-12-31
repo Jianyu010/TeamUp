@@ -2,6 +2,8 @@
 
 **Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code, Codex, Kimi, Antigravity Desktop, DeepSeek Harness Desktop, and ZCode Desktop adapters are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Codex correlates queued messages and turns by event identifier. Per-minute rate limiting remains pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
 
+The wake texts for a message from another session of the owner's account are specified in [Same-account orders](same-account-orders.md).
+
 ## Goal
 
 When A mentions B and B's owner permits wake, B's specific session receives the request within seconds and handles it like a cross-session message. The Client stores one local notice per event. After a transfer, it can wake the successor again for an unhandled event. If wake permission is missing, the session is offline, or the delivery outcome is unknown, the agent can check `teamup_notifications`. The Client configuration controls desktop alerts, which default to off on macOS.
