@@ -801,6 +801,8 @@ class Coordinator:
             raise ClientError("invalid_request", "Invalid owner method or parameters")
         if method == "sessions":
             report = {"sessions": self.lifecycle.session_report()}
+            if not self.bindings.worker_history_available(recheck=True):
+                report["worker_history_unavailable"] = True
             if warning := self.bindings.launcher_warning():
                 report["launcher_warning"] = warning
             return report
