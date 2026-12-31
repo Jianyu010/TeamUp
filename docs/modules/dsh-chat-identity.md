@@ -44,11 +44,11 @@ The route requires a working `tools.guard`. If it is missing or throws during in
 | A call that was running when the process ended | It ends with an error that says the result is unknown and that the agent should check before repeating it. **The plugin never repeats a call by itself**, so a message cannot be sent twice. |
 | No answer | Every call has the call limit. After it, the same result-unknown error. A late answer is dropped and never given to another call. |
 | Cancelled call | The plugin passes the cancellation on to the process. What TeamUp has already done stands. |
-| The chat closes or DSH ends | The plugin stops the process and everything it started. A process also ends by itself when its connection to the plugin closes. A process never serves another chat. |
+| The chat closes or DSH ends | The plugin stops the process and its descendants subject to the Windows limit below. A process also ends by itself when its connection to the plugin closes. A process never serves another chat. |
 
 Closing a chat immediately removes its tools and prevents new calls. Cleanup runs asynchronously so other chats, timers and the DSH event loop can continue. Closing during startup, a transport error and disposal all share one cleanup operation for that process. Separate chats clean up concurrently. DSH shutdown waits for every outstanding cleanup, including chats already closing. Report any cleanup failure once without exposing command arguments, tokens or paths.
 
-On Windows, use a separate Job Object with kill-on-close for each process tree. Assign the launcher before it can start children and prevent breakaway. If containment fails, do not let the launcher run. Keep the job handle even if the launcher exits first. Terminate the job and wait asynchronously until it has no active processes before closing the handle. A parent exit or a timeout alone cannot establish this. A helper such as `taskkill /T` cannot find the tree after the parent exits. If used, keep its two-second timeout.
+On Windows, while the launcher is alive, run `taskkill /T /F` against its PID asynchronously with a two-second timeout. Wait for that attempt to finish or time out before stopping the launcher alone if it is still running. If the launcher has already exited, `taskkill /T` cannot find its children through it. Cleanup cannot guarantee that those children have stopped. [Issue #1053](https://github.com/Jianyu010/TeamUp/issues/1053) tracks whether any child of the installed launcher actually survives.
 
 The limits, and what they are based on:
 
@@ -198,8 +198,8 @@ A takeover between two chats was tried on `experimental` at `e928dbd9c1648c09c92
 ## Startup and shutdown examples (#1051)
 
 - The controller arrives during normal startup. The bridge mounts without a waiting warning. If it stays absent for ten seconds, one warning appears. A later mount produces no second warning.
-- A chat closes while its launcher is starting. Another chat answers during cleanup. Quitting DSH waits for both process trees, including grandchildren of the closing launcher.
-- On Windows the launcher exits first. Closing the chat still stops the grandchild in its job. Two chats closing together clean up concurrently.
+- A chat closes during startup. Another chat answers while cleanup runs. Quitting DSH waits for all pending cleanups.
+- On Windows, two chats close with live launchers. Their `taskkill` attempts run concurrently while a third chat keeps answering. If one attempt times out after two seconds, the plugin then stops that launcher if it is still running.
 - With an empty pin and a native ID of only spaces, autodetection refuses the call.
 - A shared pin contains three spaces and the native ID names a live chat. Both identity modes give the same missing-ID error and neither chat receives a call.
 - A current plugin with an old MCP binary exposes no per-chat tools. A wake-only plugin with a shared pinned entry still uses the pinned member.
