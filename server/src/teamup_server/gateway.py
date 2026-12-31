@@ -8,16 +8,18 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from inspect import iscoroutinefunction
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import unquote_to_bytes
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -30,7 +32,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Send
 
 from . import admin_updates, transport_tickets
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
@@ -172,37 +174,6 @@ def _error_route(request: Request) -> str:
 
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
-
-
-class _RememberFinished:
-    """Record a request whose handler ran on a worker thread and returned.
-
-    The health check reads it (docs/modules/server-health.md). A validation failure
-    answers before the handler, so it is no progress.
-    """
-
-    def __init__(self, app: ASGIApp, remember: Callable[[], None]) -> None:
-        self._app = app
-        self._remember = remember
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
-
-        async def remember_send(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                route = scope.get("route")
-                endpoint = getattr(route, "endpoint", None)
-                if (
-                    endpoint is not None
-                    and not iscoroutinefunction(endpoint)
-                    and message["status"] != 422
-                ):
-                    self._remember()
-            await send(message)
-
-        await self._app(scope, receive, remember_send)
 
 
 def _log_time(value: str) -> datetime:
@@ -951,7 +922,33 @@ class Gateway:
         def remember_finished() -> None:
             self._last_finished = monotonic()
 
-        app.add_middleware(_RememberFinished, remember=remember_finished)
+        class ProgressRoute(APIRoute):
+            """A route whose handler, once it ran on a worker thread and came back, is progress.
+
+            The health check reads it (docs/modules/server-health.md). An answer that comes
+            before the handler runs, or without a worker thread, is no progress; whatever
+            status the handler itself ends with is.
+            """
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                endpoint = args[1] if len(args) > 1 else kwargs.get("endpoint")
+                if endpoint is not None and not iscoroutinefunction(endpoint):
+
+                    @wraps(endpoint)
+                    def counted(*values: Any, **named: Any) -> Any:
+                        try:
+                            return endpoint(*values, **named)
+                        finally:
+                            remember_finished()
+
+                    if len(args) > 1:
+                        args = (args[0], counted, *args[2:])
+                    else:
+                        kwargs["endpoint"] = counted
+                super().__init__(*args, **kwargs)
+
+        # Every route from here on records the progress of its handler.
+        app.router.route_class = ProgressRoute
 
         @app.exception_handler(CollaborationError)
         async def collaboration_error(

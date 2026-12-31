@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import closing, contextmanager
 
 import pytest
@@ -1048,9 +1049,10 @@ def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, t
 
 
 def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(lab, two, relay):  # noqa: F811
-    """The Client is killed after it took up an answer and before a process exists.
+    """An older Client was killed after it took up an answer and before a process existed.
 
-    Nobody can know whether that answer was sent, so the lead gets no message about it.
+    Nobody can know whether that answer was sent, so the lead gets no message about it. A Client
+    since #1057 writes `running` only together with the process, so the test writes the old mark.
     """
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
@@ -1058,9 +1060,10 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         others = interrupted_answer(lab, codex, other, "other")
         relay.swallow = task_read(stuck)  # The last thing the worker reads before it starts a process.
         stale = ask(lab, stuck, "stale")
-        wait_until(lambda: marks(lab, stuck)[stale] == "running")
         assert relay.swallowed.wait(15)
         kill_client(proc, [codex])
+    with journal(lab) as db:
+        db.execute("UPDATE replies SET state='running' WHERE event=?", (stale,))
     assert marks(lab, stuck) == {stale: "running"} and launched(lab, stuck)["pid"] is None
     with journal(lab) as db:
         db.execute(f"CREATE TRIGGER refuse BEFORE UPDATE ON replies WHEN OLD.task='{stuck['task_id']}' "
@@ -1081,7 +1084,8 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
         wait_until(lambda: marks(lab, stuck) == {stale: "blocked", queued: "sent"})
         assert said(lab, "writable").count((RETIRED, stuck["task_number"], None)) == 1
-        assert f"wake-{stale}" not in sent(lab, stuck) and notices(lab, stuck) == []
+        assert_no_notice_while(lab, 2, stuck)
+        assert f"wake-{stale}" not in sent(lab, stuck)
         assert notices(lab, other) == [f"wake-{others}"]
         assert_nothing_ran_again(lab, "writable", {dsh: 3, codex: 4})
 
@@ -1325,3 +1329,33 @@ def test_a_consent_of_another_grant_gives_no_notice(lab, mode):  # noqa: F811
         lines = [row for row in said(lab, "after") if "interrupt" in row[0]]
         assert len(lines) == 1, lines
         assert_redacted(lab, "after", pid)
+
+
+@pytest.mark.parametrize("scope", ["once", str(uuid.UUID(int=1))], ids=["ask", "on_join"])
+def test_a_direct_grant_tells_the_lead_whatever_an_older_consent_was(lab, scope):  # noqa: F811
+    """A direct grant needs no consent, so an older --ask or --on-join grant of the entry
+    doesn't silence the notice. No Client leaves this state today, because the titles of the
+    tasks differ between the grants. The test writes the older grant into the journal."""
+    dsh = lab.root / "dsh"
+    (dsh / "hold").write_text("2")
+    with client(lab, "before") as proc:
+        task = lab.create("dsh")
+        held(dsh)
+        kill_client(proc, [dsh])
+    entry = launched(lab, task)
+    assert entry["pid"] and entry["lead_id"] == lab.leader
+    with journal(lab) as db:
+        db.execute("UPDATE launches SET grant_id='older-grant' WHERE task=?", (task["task_id"],))
+        db.execute("CREATE TABLE IF NOT EXISTS worker_consents (task TEXT PRIMARY KEY, grant_id TEXT, "
+                   "kind TEXT, requester TEXT, membership TEXT, scope TEXT)")
+        db.execute("INSERT INTO worker_consents VALUES (?, 'older-grant', 'dsh', ?, ?, ?)",
+                   (task["task_id"], lab.leader, str(uuid.UUID(int=2)), scope))
+    key = f"worker-{task['task_id']}"
+    for name in ("after", "again"):
+        with client(lab, name):
+            wait_until(lambda: launched(lab, task)["pid"] is None)
+            assert notices(lab, task) == [key], "the lead was not told"
+            assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+            time.sleep(2)  # A second notice would come in this time.
+            assert notices(lab, task) == [key] and turns(dsh) == 2
+            assert_redacted(lab, name, entry["pid"], "older-grant")
