@@ -21,6 +21,7 @@ const reasons = {
   same_owner: "Same account",
   recent_activity: "Recent room activity",
 };
+const retry = "A retry repeats the same request.";
 const failures = {
   forbidden: "This session no longer leads the room.",
   not_found: "The room or member is unavailable to the selected session.",
@@ -32,10 +33,38 @@ const failures = {
   unauthorized: "This session is no longer authorized.",
   invalid_request: "Check the entries and try again.",
   unsupported: "This connection does not support focused room actions.",
-  unavailable: "TeamUp could not confirm the request. A retry repeats the same request.",
+  unavailable: "TeamUp could not confirm the request. " + retry,
 };
 const changed = ["conflict", "forbidden", "not_found", "membership_changed", "room_archived",
   "member_retired", "not_registered", "unauthorized"];
+// What the page says about an invitation whose answer was not a success (client-console.md).
+const invitationSent = "The invitation was sent, but its result can't be shown. Do not send it again.";
+const invitationNotSent = "The invitation was not sent.";
+const invitationRefused = "The invitation was refused.";
+
+// The outcomes the queue publishes (ipc.command_disposition); anything else is no word at all.
+const invitationOutcomes = new Set(["temporary", "never_sent", "refused", "unknown", "confirmed"]);
+// The codes of an older Client that prove a final outcome without a disposition.
+const invitationFinal = new Set(["command_result_unavailable", "command_blocked",
+  "private_transport_unavailable", "invalid_request", "unsupported", ...changed]);
+
+// What an answer proves about an invitation: "sent", "refused", "not sent" or "unproven".
+function invitationProof(result) {
+  const outcome = invitationOutcomes.has(result?.disposition?.state) ? result.disposition : null;
+  if (outcome) {
+    if (outcome.state === "confirmed") return "sent";
+    if (outcome.state === "refused") return "refused";
+    if (outcome.state === "temporary" || outcome.state === "never_sent") return "not sent";
+    return "unproven";
+  }
+  // An older Client names no disposition: only a code that proves an outcome counts.
+  const state = result?.state;
+  if (state === "command_result_unavailable") return "sent";
+  if (state === "command_blocked" || state === "private_transport_unavailable") return "not sent";
+  if (changed.includes(state) || state === "invalid_request" || state === "unsupported") return "refused";
+  if (state === "command_pending" || state === "command_not_sent") return "not sent";
+  return "unproven";
+}
 
 // Invitation accept and revoke carry expected_member only under the native
 // Windows shell. Browser and macOS requests keep their existing exact shape.
@@ -1411,7 +1440,7 @@ export function focusedRoomPanel(context) {
       ? loadChildren(false) : null;
   }
 
-  async function write({working, run, settled, done, statusTarget, undecided, finalMessage}) {
+  async function write({working, run, settled, done, statusTarget, undecided, pendingMessage, finalMessage}) {
     const current = scope;
     busy = true;
     render();
@@ -1430,12 +1459,12 @@ export function focusedRoomPanel(context) {
       } else {
         // `undecided` says whether this caller's request key stays. A caller without one
         // keeps it only while the answer is unavailable.
-        const kept = result.state === "unavailable" || undecided?.(result) === true;
+        const kept = undecided ? undecided(result) === true : result.state === "unavailable";
         if (!kept) settled?.(result);
         if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
         // The promise of a repeated request belongs to a kept key alone.
-        setStatus(refusalReason(result) ?? failures[result.state]
-          ?? (kept || !finalMessage ? failures.unavailable : finalMessage(result)), statusTarget);
+        setStatus(undecided ? (kept ? pendingMessage(result) : finalMessage(result))
+          : refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
         if (changed.includes(result.state)) {
           rows = null;
           leadState = "unknown";
@@ -1528,21 +1557,25 @@ export function focusedRoomPanel(context) {
       undecided: (result) => {
         // The key stays as long as nobody knows whether the invitation arrived. The
         // queue's own word decides; every final answer discards it (client-console.md).
-        const outcome = result?.disposition;
-        if (outcome?.state === "unknown" || outcome?.state === "temporary") return true;
-        // An unsent request keeps its place in the queue, a withdrawn one does not.
+        const outcome = invitationOutcomes.has(result?.disposition?.state) ? result.disposition : null;
         if (outcome?.state === "never_sent") return outcome.holds_slot === true;
-        // An explicitly unknown answer is no answer, also without a disposition.
-        return result?.state === "command_outcome_unknown";
+        if (outcome) return outcome.state === "unknown" || outcome.state === "temporary";
+        // Without the queue's word, only a code that proves a final outcome ends the request.
+        return !invitationFinal.has(result?.state);
       },
+      pendingMessage: (result) => invitationProof(result) === "not sent"
+        ? invitationNotSent + " " + retry : failures.unavailable,
       finalMessage: (result) => {
-        if (result?.state === "command_result_unavailable") {
-          return "The invitation was sent, but its result can't be shown. Do not send it again.";
+        const proof = invitationProof(result);
+        if (proof === "sent") return invitationSent;
+        if (proof === "not sent") return invitationNotSent;
+        if (proof === "refused") {
+          // The Server's own reason for a refusal stays on the page beside it.
+          const why = refusalReason(result);
+          return why ? invitationRefused + " " + why : invitationRefused;
         }
-        if (result?.disposition?.state === "never_sent" || result?.state === "command_not_sent") {
-          return "The invitation was not sent.";
-        }
-        return "The invitation was refused.";
+        // A final answer without a proof of its own says only that nobody knows.
+        return "TeamUp could not confirm the request.";
       },
       settled: () => requestIds.delete(key),
       done: async () => {
