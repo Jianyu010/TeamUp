@@ -219,7 +219,17 @@ def test_client_board_publish_permissions_and_conflict(client_workspace):
     text = {"rules": "Share reviewed drafts.", "protocol": "Post concise updates."}
     rejected = publish(console, remote, {"version": inspected["version"], **text})
     assert rejected.status_code == 403
-    assert rejected.json() == {"state": "forbidden"}
+    # The refusal carries the body-free disposition of "Reading failures": a terminal
+    # refusal of this request, no slot held, no retry.
+    assert rejected.json() == {
+        "state": "forbidden",
+        "disposition": {
+            "state": "refused",
+            "reason": "access_lost",
+            "holds_slot": False,
+            "can_retry": False,
+        },
+    }
 
     owned = api.create_room(local, "Local Board")
     params = {"session": session, "room": owned}
@@ -240,7 +250,15 @@ def test_client_board_publish_permissions_and_conflict(client_workspace):
     }
     conflict = publish(console, params, {**draft, "rules": "Conflicting edit"})
     assert conflict.status_code == 409
-    assert conflict.json() == {"state": "conflict"}
+    assert conflict.json() == {
+        "state": "conflict",
+        "disposition": {
+            "state": "refused",
+            "reason": "server_conflict",
+            "holds_slot": False,
+            "can_retry": False,
+        },
+    }
     assert console_read(console, ROOM_BOARD, **params) == response.json()
 
 
