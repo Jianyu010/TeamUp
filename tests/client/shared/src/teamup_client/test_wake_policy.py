@@ -973,11 +973,16 @@ def test_delivery_guidance_tracks_current_room_permission_without_mutating_slot(
             target = console.bindings.wake_target(IDENTITY)
             key = target.lease.dispatch_key
             slot = notices.begin_dispatch_slot(key, target.scope, target.binding_epoch, "mention", 8, True)
+            notices.update_dispatch_slot(key, slot, "in_flight")
+            running = await status()
+            assert running["wake_readiness"]["state"] == "ready"  # A normal turn holds nothing back.
+            assert running["wake_delivery"]["state"] == "in_flight"
             notices.update_dispatch_slot(key, slot, "submitting")
             notices.note_dispatch_wait(key, slot, 100)
             before = notices.dispatch_slot(key)
             live = await status()
-            assert live["wake_readiness"]["state"] == "ready"
+            assert live["wake_readiness"]["state"] == "held"
+            assert live["wake_readiness"]["blocker"] == "deliveries_held"
             assert live["wake_readiness"]["poll"] is None
             assert live["wake_delivery"]["poll"]["interval_seconds"] == 60
             assert live["wake_delivery"]["unconfirmed"]
