@@ -40,12 +40,11 @@ def _credential_id(member_token):
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
     # token or server does not inherit an earlier member's notifications.
-    identity = [
-        server_profile,
-        binding.harness_instance_id,
-        binding.session_key,
-        binding.member_token,
-    ]
+    return _credential_scope(server_profile, binding.harness_instance_id, binding.session_key, binding.member_token)
+
+
+def _credential_scope(server_profile, install, session, token):
+    identity = [server_profile, install, session, token]
     return hashlib.sha256(frame(identity)).hexdigest()
 
 
@@ -1927,23 +1926,45 @@ class NoticeStore:
             )
 
     def remember_worker_history(self, pairs: set[tuple[str, str]]) -> None:
-        """Older journals lack the installation. Only a unique exact match is evidence."""
+        """Only a unique installation for an exact launch pair establishes worker use."""
         if not pairs:
             return
+        matches: dict[tuple[str, str], set[str]] = {pair: set() for pair in pairs}
         with self._db:
-            self._db.execute("""
-                WITH history AS (
-                    SELECT harness_instance_id, session_key, member_id FROM session_member_bindings
-                    UNION
-                    SELECT harness_instance_id, session_key, member_id FROM retired_sessions
+            self._db.execute("BEGIN IMMEDIATE")
+            for install, session, member in self._db.execute("""
+                SELECT harness_instance_id, session_key, member_id FROM session_member_bindings
+                UNION ALL
+                SELECT harness_instance_id, session_key, member_id FROM retired_sessions
+            """):
+                if (session, member) in matches:
+                    matches[session, member].add(install)
+
+            # v0.5.3 can leave only the original credential and its confirmed
+            # member. Resolve those locally, including on earlier Server profiles.
+            launched = {session for session, _ in pairs}
+            for install, session, token in self._db.execute(
+                "SELECT harness_instance_id, session_key, member_token FROM sessions"
+            ):
+                if session not in launched:
+                    continue
+                addresses = self._db.execute(
+                    "SELECT server_url FROM credential_servers WHERE credential = ? AND server_url != ?",
+                    (_credential_id(token), UNKNOWN_SERVER),
                 )
-                INSERT OR IGNORE INTO worker_installations (harness_instance_id)
-                SELECT MIN(harness_instance_id) FROM history
-                WHERE (session_key, member_id) IN (
-                    SELECT value ->> 0, value ->> 1 FROM json_each(?)
-                )
-                GROUP BY session_key, member_id HAVING COUNT(*) = 1
-            """, (json.dumps(list(pairs)),))
+                for (address,) in addresses:
+                    if not address:
+                        continue
+                    member_row = self.binding_member(_credential_scope(address, install, session, token))
+                    if member_row and (session, member_row[0]) in matches:
+                        matches[session, member_row[0]].add(install)
+            self._db.executemany(
+                "INSERT OR IGNORE INTO worker_installations VALUES (?)",
+                [tuple(found) for found in matches.values() if len(found) == 1],
+            )
+
+    def check_worker_history(self) -> None:
+        self._db.execute("SELECT harness_instance_id FROM worker_installations LIMIT 1").fetchone()
 
     def reserve_worker_installation(self, install: str) -> None:
         with self._db:

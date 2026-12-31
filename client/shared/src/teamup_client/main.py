@@ -621,16 +621,29 @@ async def _owner(args):
             method = "decide_session"
             params["state"] = {"approve": "approved", "reject": "rejected"}[args.decision]
             if args.decision == "approve" and sys.stdin.isatty():
-                if not _asks(f"Approve {args.harness_instance_id} {args.session_key} as your own session?"):
+                report = await call(socket_path, key, "sessions", {})
+                ordinary = report.get("worker_history_unavailable") is True
+                if ordinary:
+                    print("Worker history is unavailable. This approval will carry no proof.", file=sys.stderr)
+                who = f"{args.harness_instance_id} {args.session_key}"
+                question = f"Approve {who}?" if ordinary else f"Approve {who} as your own session?"
+                if not _asks(question):
                     return {"approved": False}
-                params["owner_decision"] = True
-    result = await call(socket_path, key, method, params)
-    if method == "decide_session" and params["state"] == "approved" and not params.get("owner_decision"):
+                if not ordinary:
+                    params["owner_decision"] = True
+    try:
+        result = await call(socket_path, key, method, params)
+    except ClientError as error:
+        if method == "decide_session" and params["state"] == "approved" and error.code == "unavailable":
+            raise ClientError("unavailable", f"{error.message} Check sessions and run the command again.") from None
+        raise
+    if method == "decide_session" and params["state"] == "approved" and not sys.stdin.isatty():
         print("Approved without a terminal. This records no proof of an owner decision.", file=sys.stderr)
     return result
 
 
 ORIGIN_REFUSALS = {
+    "unavailable": "Worker history cannot be read. Nothing was recorded.",
     "not_found": "This Client does not know that session.",
     "conflict": "This session may not be recorded: its installation is or was set up for "
                 "background workers, or it holds no member.",

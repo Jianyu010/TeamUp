@@ -301,11 +301,12 @@ class BindingManager:
         # version of the Client can use the store in between and record nothing (#854).
         self._never_sent: set[str] = set()
         self._release_owed.set()
-        self._pending_history = worker_history
-        if not self._history_ready():
-            logging.getLogger(__name__).warning(
-                "Worker history is unavailable. Member classification is paused until it can be read."
-            )
+        self._read_history = worker_history
+        self._history_imported = False
+        self._history_warned = False
+        self._journal_basename = getattr(getattr(config, "socket_path", None), "name", "client")
+        if worker_history is not None:
+            self.worker_history_available()
         if self._workers is not None:
             notices.reserve_worker_installation(self._workers.install_id)
 
@@ -2769,6 +2770,9 @@ class BindingManager:
         """
         if identity[0] not in self._install_harnesses:
             raise ClientError("not_found", "Unknown session")
+        history_available = state == "approved" and self.worker_history_available(recheck=True)
+        if owner_decision and not history_available:
+            raise ClientError("unavailable", "Worker history cannot be read. No approval was recorded.")
         if owner_decision and self._worker_reserved(identity[0]):
             raise ClientError(
                 "conflict",
@@ -3234,17 +3238,28 @@ class BindingManager:
             and not session.unbound
             and session.displaced_info is None
         )
-    def _history_ready(self) -> bool:
-        if self._pending_history is None:
-            return True
-        pairs = self._pending_history()
-        if pairs is None:
-            return False
+    def _history_warning(self, filename: str) -> None:
+        if not self._history_warned:
+            logging.getLogger(__name__).warning(
+                "Cannot read worker history in %s. Member classification is unavailable.", filename
+            )
+            self._history_warned = True
+
+    def worker_history_available(self, *, recheck=False) -> bool:
         try:
-            self._notices.remember_worker_history(pairs)
+            self._notices.check_worker_history()
+            if self._read_history is not None and (recheck or not self._history_imported):
+                pairs = self._read_history()
+                if pairs is None:
+                    self._history_imported = False
+                    self._history_warning(self._journal_basename + ".workers.sqlite3")
+                    return False
+                if not self._history_imported:
+                    self._notices.remember_worker_history(pairs)
+                    self._history_imported = True
         except sqlite3.Error:
+            self._history_warning(self._journal_basename + ".notices.sqlite3 (worker_installations)")
             return False
-        self._pending_history = None
         return True
 
     def _worker_reserved(self, install: str) -> bool:
@@ -3255,7 +3270,7 @@ class BindingManager:
 
     def _enrollment_origin(self, session: Session) -> dict:
         identity = session.identity
-        if self.account_token is None or self.is_static(identity) or not self._history_ready():
+        if self.account_token is None or self.is_static(identity) or not self.worker_history_available(recheck=True):
             return {}
         try:
             if self._notices.worker_installation(identity[0]):
@@ -3325,7 +3340,7 @@ class BindingManager:
         session = self.sessions.get(identity)
         if session is None:
             raise ClientError("not_found", "Unknown session")
-        if not self._history_ready():
+        if not self.worker_history_available(recheck=True):
             raise ClientError("unavailable", "Worker history cannot be read. Nothing was recorded.")
         if self._worker_reserved(identity[0]):
             raise ClientError(
@@ -3386,6 +3401,8 @@ class BindingManager:
         The kinds come from the account's own member list on the Server, read every time, so
         nothing here can be outdated. ``readable`` is false when that list cannot be read.
         """
+        if not self.worker_history_available(recheck=True):
+            raise ClientError("unavailable", "Worker history cannot be read. Nothing was recorded.")
         members: list[dict] = []
         readable = False
         if self.account_token is not None:
