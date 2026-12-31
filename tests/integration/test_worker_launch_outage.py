@@ -3,21 +3,24 @@
 docs/modules/managed-workers.md, "The first task turn". Once the worker's session is approved, its
 registration, joining the room, the Board and joining the task are the first checks of its first
 turn: they wait like that turn (#1057), and each unanswered call is itself repeated. The Client,
-the Server and the journal are real; the relay loses the answers, and only the native CLI is a
-stand-in.
+the Server and the journal are real; the relay loses the answers, keeps requests from the Server
+and takes the Server away, and only the native CLI is a stand-in.
 """
 
 import asyncio
+import json
 import os
 import secrets
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 
 import pytest
 from teamup_client.ipc import call
+from teamup_core.collaboration import Collaboration
 from test_worker_client_loss import kill_client
 from test_worker_client_loss import lab as _lab_fixture
 from test_worker_early_mentions import from_workers, settled
@@ -65,6 +68,96 @@ class Lost:
         return self.passed_on(pair, state, target, data)
 
 
+class NeverArrived:
+    """The Server never gets the first of these writes, in this order, or none of them with
+    ``every``. The next time the Client asks for one, the relay waits until the test has looked
+    at the Server, so that the first request can be shown to have left no trace."""
+
+    def __init__(self, relay, *writes, every=False):
+        self.writes, self.every = list(writes), every
+        self.count = 0  # requests that never arrived
+        self.again = threading.Event()  # the Client asks a second time
+        self.looked = threading.Event()  # the test has seen the Server without the first request
+        self.dropped, self.held = set(), set()
+        self.passed_on = relay._request
+        relay._request = self.request
+
+    def request(self, pair, state, target, data):
+        if data.startswith(b"POST"):
+            for index, write in enumerate(self.writes):
+                if write in data:
+                    if self.every or index not in self.dropped:
+                        self.dropped.add(index)
+                        self.count += 1
+                        return False
+                    if index not in self.held:
+                        self.held.add(index)
+                        self.again.set()
+                        self.looked.wait(30)
+                    break
+        return self.passed_on(pair, state, target, data)
+
+
+class LostLater:
+    """The Server carries this write out, and the answer gets lost, for every such request after
+    the first ``skip``."""
+
+    def __init__(self, relay, write, skip):
+        self.write, self.skip, self.seen, self.count = write, skip, 0, 0
+        self.passed_on = relay._request
+        relay._request = self.request
+
+    def request(self, pair, state, target, data):
+        if data.startswith(b"POST") and self.write in data:
+            self.seen += 1
+            if self.seen > self.skip:
+                self.count += 1
+                state["lost"] = True
+        return self.passed_on(pair, state, target, data)
+
+
+class Kept:
+    """Every request the Client makes, and the place of each one whose answer gets lost."""
+
+    def __init__(self, relay):
+        self.asked, self.unanswered = [], []
+        self.passed_on = relay._request
+        relay._request = self.request
+
+    def request(self, pair, state, target, data):
+        self.asked.append(data)
+        result = self.passed_on(pair, state, target, data)
+        if state.get("lost"):
+            self.unanswered.append(len(self.asked) - 1)
+        return result
+
+
+def the_same_call(first, again):
+    """Whether ``again`` repeats ``first``: the same request line, the same credential and the
+    same key, or, for a call that carries none, the same parameters."""
+    def parts(request):
+        head, _, body = request.partition(b"\r\n\r\n")
+        line, *headers = head.split(b"\r\n")
+        credential = next((header.partition(b":")[2].strip() for header in headers
+                           if header.lower().startswith(b"authorization:")), b"")
+        return line, credential, json.loads(body)
+
+    line, credential, body = parts(first)
+    other_line, other_credential, other = parts(again)
+    if (line, credential, body["kind"]) != (other_line, other_credential, other["kind"]):
+        return False
+    key = body["parameters"].get("client_request_id")
+    if key is not None:
+        return key == other["parameters"].get("client_request_id")
+    return body["parameters"] == other["parameters"]
+
+
+def name_of(request):
+    """A room command by its kind and key, without the private parts of the request."""
+    body = json.loads(request.partition(b"\r\n\r\n")[2])
+    return f"{body['kind']} {body['parameters'].get('client_request_id', '(no key)')}"
+
+
 def in_the_room(lab):
     with closing(sqlite3.connect(lab.db)) as db:
         return {member for (member,) in db.execute(
@@ -74,6 +167,56 @@ def in_the_room(lab):
 def members(lab):
     with closing(sqlite3.connect(lab.db)) as db:
         return db.execute("SELECT count(*) FROM members WHERE member_id!=?", (lab.leader,)).fetchone()[0]
+
+
+def invitations(lab):
+    with closing(sqlite3.connect(lab.db)) as db:
+        return db.execute("SELECT issuer_member_id, invitee_member_id FROM room_invitations WHERE room_id=?",
+                          (lab.room,)).fetchall()
+
+
+def participants(lab, task):
+    with closing(sqlite3.connect(lab.db)) as db:
+        return db.execute("SELECT count(*) FROM task_participants WHERE task_id=?",
+                          (task["task_id"],)).fetchone()[0]
+
+
+def acknowledged(lab, member):
+    with closing(sqlite3.connect(lab.db)) as db:
+        row = db.execute("SELECT acked_board_version FROM room_members WHERE room_id=? AND member_id=?",
+                         (lab.room, member)).fetchone()
+    return row[0] if row else None
+
+
+def could_not_launch(task):
+    return f"TeamUp · the worker for task #{task['task_number']} could not launch. No answer will come."
+
+
+def could_not_start(task):
+    return f"TeamUp · the worker for task #{task['task_number']} could not start its first turn."
+
+
+def restore_server(lab):
+    """The Server comes back from a restore: its data generation is another one. The Server's own
+    ``rotate-sync-generation`` refuses while it serves, so this is the same core call."""
+    core = Collaboration(lab.db, {})
+    core.rotate_server_generation()
+    core.close()
+
+
+def assert_no_trace(lab, task, write, member, private=False):
+    """What the Server shows while the Client's second request is held: nothing of the first."""
+    if write == REGISTER:
+        assert members(lab) == lab.others, "the worker was enrolled by a request that never arrived"
+    elif write in (JOIN_ROOM, INVITE):
+        assert in_the_room(lab) == set() and (not private or invitations(lab) == []), \
+            "the worker is in the room, or invited, by a request that never arrived"
+    elif write == BOARD:
+        assert acknowledged(lab, member) is None, \
+            "the Board was acknowledged by a request that never arrived"
+    else:
+        assert participants(lab, task) == 0, \
+            "the worker joined the task by a request that never arrived"
 
 
 def launch(lab):
@@ -240,3 +383,127 @@ def test_a_finished_task_ends_a_waiting_launch(lab, relay):
         lost.on = False
         wait_until(lambda: launched_state(lab, task) == "blocked", 30)
         assert_over(lab, "client", dsh, task, [])
+
+
+# --- The additions asked for after the review, and the case for a changed Board ----------------
+
+
+def test_an_unanswered_call_is_repeated_as_itself(lab, relay):
+    """With the same credential and the same keys, and exactly one invitation.
+
+    Registration is left out: it carries no key and holds no place in the queue, and the Client
+    answers it by reading the member back.
+    """
+    make_private(lab)
+    kept = Kept(relay)
+    lost = Lost(relay, REGISTER, INVITE, JOIN_ROOM, BOARD, JOIN_TASK)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        assert_one_worker_answered(lab, "client", dsh, task)
+        assert lost.writes == [], "not every step was asked"
+        for place in kept.unanswered:
+            first = kept.asked[place]
+            if b'"kind"' not in first:
+                continue
+            assert any(the_same_call(first, again) for again in kept.asked[place + 1:]), \
+                f"this call was not repeated as itself: {name_of(first)}"
+        assert invitations(lab) == [(lab.leader, launched(lab, task)["member"])], \
+            "not exactly one invitation"
+
+
+def test_the_controller_reports_a_failure_in_the_words_of_the_contract(lab, relay, limits):
+    """The sentence, word for word. The reason stays on stderr."""
+    limits(wait=4, first=1)
+    Lost(relay, JOIN_ROOM, every=True)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        room = assert_the_controller_said_so(lab, dsh, task)
+        assert [row["text"] for row in room] == [could_not_launch(task)]
+
+
+@pytest.mark.parametrize("write", [REGISTER, JOIN_ROOM, BOARD, JOIN_TASK],
+                         ids=["register", "join the room", "the Board", "join the task"])
+def test_a_request_that_never_reaches_the_server_is_asked_again(lab, relay, write):
+    never = NeverArrived(relay, write)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        assert never.again.wait(30), "the Client did not ask again"
+        try:
+            assert_no_trace(lab, task, write, launched(lab, task)["member"])
+        finally:
+            never.looked.set()
+        assert_one_worker_answered(lab, "client", dsh, task)
+
+
+@pytest.mark.parametrize("write", [JOIN_ROOM, INVITE], ids=["the refused join", "the invitation"])
+def test_a_request_that_never_reaches_the_server_is_asked_again_in_a_private_room(lab, relay, write):
+    """Silence is no refusal: the join is asked again, is refused, and the worker is invited."""
+    make_private(lab)
+    never = NeverArrived(relay, write)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        assert never.again.wait(30), "the Client did not ask again"
+        try:
+            assert_no_trace(lab, task, write, launched(lab, task)["member"], private=True)
+        finally:
+            never.looked.set()
+        assert_one_worker_answered(lab, "client", dsh, task)
+        assert invitations(lab) == [(lab.leader, launched(lab, task)["member"])], \
+            "not exactly one invitation"
+
+
+def test_a_server_that_is_away_for_a_while_does_not_stop_the_launch(lab, relay, limits):
+    """Reads fail too, and the Server is back before the limit: nobody has to do anything, and
+    nothing happens twice. A disconnect pauses the clock, so the Server is away for longer than
+    the limit itself."""
+    limits(wait=6, first=1)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        wait_until(lambda: launched(lab, task)["member"], 30)
+        relay.down()
+        time.sleep(9)
+        assert launched_state(lab, task) == "queued", "the launch ended while the Server was away"
+        assert in_the_room(lab) == set() and turns(dsh) == 1
+        relay.up()
+        assert_one_worker_answered(lab, "client", dsh, task)
+
+
+def test_a_lost_task_join_under_a_changed_board_ends_the_launch_at_once(lab, relay):
+    """Nobody refused the worker, and it can't be admitted: the controller says so at once. The
+    limit is the real 30 minutes here, and the launch ends within seconds."""
+    never = NeverArrived(relay, JOIN_TASK, every=True)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        wait_until(lambda: never.count, 30)
+        board = lab.call("get_board")
+        lab.call("publish_board", expected_version=board["version"], rules="New rules",
+                 protocol="New protocol")
+        room = assert_the_controller_said_so(lab, dsh, task)
+        assert [row["text"] for row in room] == [could_not_launch(task)]
+
+
+def test_a_check_that_cannot_be_repeated_after_admission_keeps_the_worker(lab, relay):
+    """The launch is active, the first turn stays closed, and the lead is told once."""
+    lost = LostLater(relay, BOARD, skip=1)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        wait_until(lambda: lost.count and participants(lab, task) == 1, 30)
+        restore_server(lab)
+        wait_until(lambda: launched_state(lab, task) in ("active", "blocked"), 30)
+        assert launched_state(lab, task) == "active", said(lab, "client")
+        wait_until(lambda: lab.call("read_messages", limit=100)["messages"], 30)
+        room = lab.call("read_messages", limit=100)["messages"]
+        member = launched(lab, task)["member"]
+        assert [(row["sender_member_id"], row["client_message_id"], row["text"],
+                 row["mention_member_ids"]) for row in room] == [
+            (member, f"worker-{task['task_id']}", could_not_start(task), [lab.leader])]
+        assert turns(dsh) == 1, "the first turn ran"
+        settled(lab, "client")
+        time.sleep(2)
+        assert lab.call("read_messages", limit=100)["messages"] == room
+        assert lab.call("get_task", task_id=task["task_id"])["status"] == "open"
+    with client(lab, "again", impatient=True):
+        settled(lab, "again")
+        time.sleep(2)
+        assert lab.call("read_messages", limit=100)["messages"] == room, "the lead was told twice"
+        assert turns(dsh) == 1 and launched_state(lab, task) == "active"
