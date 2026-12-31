@@ -20,6 +20,7 @@ from _stack import Server, clean_env, command
 
 from tests._env import PROCESS_START_TIMEOUT
 from tests._old_release import V0_5_3, server_paths, unpack
+from tests._private import private_data_dir
 
 RELEASES = {"v0.5.3": V0_5_3}
 
@@ -146,7 +147,8 @@ def parts(body):
 
 def test_an_updated_database_has_the_schema_of_a_new_one(ws, release, released):
     name, _ = release
-    updated, new = Server(ws, {}, db=ws.path("updated.db")), Server(ws, {}, db=ws.path("new.db"))
+    # On Windows a private folder takes one new database only, so each Server has a folder of its own.
+    updated, new = (Server(ws, {}, db=private_data_dir(ws.root, kind) / f"{kind}.db") for kind in ("updated", "new"))
     with released():
         updated.start().stop()
     for server in (updated, new):
