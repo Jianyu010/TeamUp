@@ -622,7 +622,9 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
     assert sorted(needs) == sorted(writers)
     # Both splits are expected: the worker tests in jobs of their own, and the cross-component
     # tests in three parts. A workflow with either split missing fails here, not by a count.
-    worker_files = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "tests/integration").glob("test_worker_*.py"))
+    worker_files = sorted(
+        path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/integration").glob("test_worker_*.py")
+    )
     worker_jobs = [
         name for name in writers if name.startswith("linux-st") and name != "linux-st" and any(
             run.covers(file) for run in unrun_tests.runs(jobs[name]) if run.kind == unrun_tests.PYTHON
