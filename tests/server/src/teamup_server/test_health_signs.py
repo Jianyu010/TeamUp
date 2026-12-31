@@ -244,7 +244,7 @@ def test_a_warning_that_keeps_coming_back_is_logged_once_a_minute_with_its_count
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     """A whole Server in this process. Its clock is the real one plus ``ahead`` seconds."""
-    made = SimpleNamespace(ahead=0.0, core=None, key=new_secret())
+    made = SimpleNamespace(ahead=0.0, core=None, key=new_secret(), callers=[])
 
     class Recorded(main_module.Collaboration):
         def __init__(self, *args, **kwargs):
@@ -261,13 +261,31 @@ def server(tmp_path, monkeypatch):
             return anyio.to_thread.current_default_thread_limiter()
 
         made.threads = made.client.portal.call(limiter)
-        yield made
+        try:
+            yield made
+        finally:
+            # Whatever they waited for is released by now, also after a failure.
+            for caller in made.callers:
+                caller.join(allow(15))
+            assert not any(caller.is_alive() for caller in made.callers), "a request never ended"
+
+
+def answer_within(server, seconds, method, path):
+    """The answer of a request that must not need a worker thread. If it does need one, this
+    fails after ``seconds``, and the test goes on to free the threads."""
+    answers = []
+    caller = threading.Thread(
+        target=lambda: answers.append(server.client.request(method, path)), daemon=True
+    )
+    server.callers.append(caller)
+    caller.start()
+    caller.join(seconds)
+    assert answers, f"{method} {path} gave no answer within {seconds} s"
+    return answers[0]
 
 
 def ask(server):
-    started = time.monotonic()
-    response = server.client.get("/v1/health")
-    assert time.monotonic() - started < 2, "the contract's limit for a test"
+    response = answer_within(server, 2, "GET", "/v1/health")  # the contract's limit for a test
     return response.status_code, response.json()
 
 
@@ -301,7 +319,7 @@ def test_an_answer_without_a_worker_thread_does_not_hide_that_all_are_taken(serv
     with every_thread_taken(server):
         assert ask(server) == SLOW
         server.ahead += STUCK_AFTER
-        assert server.client.delete("/v1/version").status_code == 405
+        assert answer_within(server, allow(5), "DELETE", "/v1/version").status_code == 405
         assert ask(server) == STUCK, "a 405 counted as progress"
 
 
