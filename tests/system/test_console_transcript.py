@@ -423,7 +423,10 @@ def test_console_board_view_and_publish_use_the_local_member(transcript):
     assert stale.status_code == 409
     assert stale.json() == {
         "state": "conflict",
-        "disposition": {"state": "refused", "reason": "server_conflict", "holds_slot": False, "can_retry": False},
+        "disposition": {
+            "state": "refused", "reason": "server_conflict", "holds_slot": False, "can_retry": False,
+            "can_withdraw": False, "can_stop_trying": False,
+        },
     }
     api.call(
         "GET", f"/v1/rooms/{room}/messages", alice.token, error="board_ack_required"

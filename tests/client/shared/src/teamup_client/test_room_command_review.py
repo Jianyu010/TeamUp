@@ -67,6 +67,7 @@ def test_the_text_of_a_message_an_older_client_blocked_after_a_failed_read_is_er
             error = refused(server, store)
             assert error.disposition == {
                 "state": "refused", "reason": "legacy_unclassified", "holds_slot": False, "can_retry": False,
+                "can_withdraw": False, "can_stop_trying": False,
             }
     assert posts(server) == 0
 
@@ -152,6 +153,7 @@ def test_a_waiting_message_never_hears_another_messages_outcome(tmp_path):
         assert error.code == "command_pending"
         assert error.disposition == {
             "state": "temporary", "reason": "command_pending", "holds_slot": False, "can_retry": True,
+            "can_withdraw": False, "can_stop_trying": False,
         }
         assert row(store) == first, "the waiting message changed the first one"
         server.version = board
