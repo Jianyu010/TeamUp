@@ -125,10 +125,15 @@ class Health:
         if (
             commit_at is not None
             and self._failure_first is not None
+            and self._failure_last is not None
             and commit_at > self._failure_first
         ):
             # A commit ends what was counted before, except the wait for a worker thread.
-            self._failure_first = self._failure_last = None
+            # A failure that came after it stays, and the row counts from the commit.
+            if commit_at >= self._failure_last:
+                self._failure_first = self._failure_last = None
+            else:
+                self._failure_first = commit_at
 
         turn = collaboration.write_turn()  # type: ignore[attr-defined]
         if turn is not None and turn[1] >= STUCK_SECONDS:
