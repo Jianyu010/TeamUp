@@ -186,6 +186,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-ut-client-failed` | `3 · Windows UT · Client` |
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
+| `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
 | `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
@@ -273,6 +274,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-ut-client-failed | E99695 | Windows Client unit tests failed |
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |
+| gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
 | gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
@@ -280,5 +282,5 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-javascript-failed | E99695 | Windows JavaScript tests failed |
 | gate/linux-st-cross-move-failed | E99695 | Linux connection move and credential system tests failed |
 | gate/linux-st-cross-personal-failed | E99695 | Linux personal client and rejected session system tests failed |
-| gate/system-test-results-failed | E99695 | A cross-component system test job did not pass in this run |
+| gate/system-test-results-failed | E99695 | A cross-component or Windows integration job did not pass in this run |
 | gate/windows-coverage-failed | E99695 | Windows doesn't cover a test Linux ran |
