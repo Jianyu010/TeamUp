@@ -43,8 +43,10 @@ def owner_cli(monkeypatch, capsys, tmp_path, answer):
     async def call(socket, key, method, params):
         assert socket == config.socket_path and key == main.owner_key(config)
         calls.append((method, params))
-        if method == "message_controls":
-            return {"methods": ["messages", "message_status"]}  # the question about support comes first
+        if method == "message_controls" and not callable(answer):
+            # The question about support comes first. A callable stand-in answers it itself,
+            # so that it can refuse it like an older Client, or answer and then refuse.
+            return {"methods": ["messages", "message_status"]}
         if isinstance(answer, Exception):
             raise answer
         return answer(method, params) if callable(answer) else answer
@@ -180,6 +182,8 @@ def test_an_error_is_the_v1_envelope_on_stderr_with_exit_one(
     ):
 
         def answer(method, p, code_name=code_name):
+            if method == "message_controls":
+                return {"methods": ["messages", "message_status"]}  # a refusal after a successful question
             raise ClientError(code_name, "Nothing to say.")
 
         code, shown, _calls = run(
@@ -223,6 +227,8 @@ def test_nothing_private_appears_in_the_list_or_an_error(monkeypatch, capsys, tm
         assert forbidden not in dumped, forbidden
 
     def answer(method, params):
+        if method == "message_controls":
+            return {"methods": ["messages", "message_status"]}
         raise ClientError("not_found", "No such operation.")
 
     code, shown, _calls = run(
@@ -246,7 +252,7 @@ def test_an_older_client_refusing_the_question_means_not_supported(
     def answer(method, params):
         raise ClientError("invalid_request", "Unknown method.")
 
-    code, shown, _calls = run(
+    code, shown, calls = run(
         monkeypatch,
         capsys,
         tmp_path,
@@ -254,6 +260,7 @@ def test_an_older_client_refusing_the_question_means_not_supported(
         stdin=json.dumps({"operation_ref": REF}),
     )
     assert code == 1
+    assert calls == [("message_controls", {})], "a second call followed the refused question"
     assert json.loads(shown.err)["error"]["code"] == "unsupported_capability"
     assert (
         "not supported" in json.loads(shown.err)["error"]["message"].lower()

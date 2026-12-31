@@ -865,6 +865,28 @@
         "type": "object"
       }
     },
+    "teamup_message_status": {
+      "description": "Check this chat's stored room message without sending or retrying it. A missing result does not prove non-delivery.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "client_message_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "client_message_id"
+        ],
+        "type": "object"
+      }
+    },
     "teamup_notifications": {
       "description": "List received mentions, DM notices, room arrivals and departures, and focused room notices after an event ID. Focused room notices prompt leadership actions, child lease extension, review of tasks brought into the parent room, liveness check-ins, idle checks and unresponsive-member alerts. Open room or DM history for message text. Rows stay after delivery, so a full first page can hold only older rows: when a page returns limit rows, pass its last event_id as after until a shorter page returns. Reading a mention leaves it available for handoff. To mark a handled mention complete without a room reply, pass its event ID in complete_event_ids.",
       "inputSchema": {
