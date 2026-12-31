@@ -1142,12 +1142,13 @@ class Coordinator:
                         self._reachability_supported = True
                         self._held_support.discard(binding.member_token)
                         self.delivery.connecting(session)
-                        try:
-                            caps = await self._bound_request(
-                                session, session.revision, "GET", "/sync/capabilities", binding.member_token,
-                            )
-                        except (ClientError, OSError):
-                            caps = {}
+                        # Only queue drivers use wake settlement and held reports.
+                        caps = {}
+                        if self.delivery.has_queue_driver():
+                            with suppress(ClientError, OSError):
+                                caps = await self._bound_request(
+                                    session, session.revision, "GET", "/sync/capabilities", binding.member_token,
+                                )
                         if isinstance(caps, dict) and caps.get("reachability_held") is True:
                             self._held_support.add(binding.member_token)
                         self.delivery.set_settlement_support(

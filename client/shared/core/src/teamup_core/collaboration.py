@@ -16590,15 +16590,6 @@ class Collaboration:
             )
             return _reminder_projection(reminder)
 
-    @staticmethod
-    def _hand_out_mentions(connection, events, wake_settlement):
-        if not wake_settlement:
-            connection.executemany(
-                """UPDATE inbox_events SET wake_proof = NULL
-                   WHERE event_id = ? AND wake_proof = '[]'""",
-                ((event["event_id"],) for event in events if event["kind"] == "mention"),
-            )
-
     def inbox(
         self,
         token: str,
@@ -16612,11 +16603,12 @@ class Collaboration:
         kind_filter = tuple(kinds)
         if not kind_filter:
             raise CollaborationError("invalid_request")
-        with self._transaction(write=not wake_settlement and "mention" in kind_filter) as connection:
+
+        def read_page(connection: sqlite3.Connection) -> tuple[list[dict], list[int]]:
             member_id = _member(connection, token)["member_id"]
             if unprocessed:
                 if "mention" not in kind_filter:
-                    return []
+                    return [], []
                 rows = connection.execute(
                     f"""
                     SELECT e.event_id, e.kind, e.wake_proof, e.wake_attempt_epoch,
@@ -16639,6 +16631,7 @@ class Collaboration:
                     """,
                     (member_id, min(after, _SQLITE_MAX_ID), limit),
                 )
+                records = rows.fetchall()
                 pending = [
                     {
                         "event_id": record["event_id"],
@@ -16651,13 +16644,13 @@ class Collaboration:
                         ),
                         **({"wake_ambiguous": True} if record["ambiguous"] else {}),
                     }
-                    for record in rows
+                    for record in records
                 ]
-                self._hand_out_mentions(connection, pending, wake_settlement)
-                return _annotate_delivery(connection, member_id, pending, events=True)
+                marks = [r["event_id"] for r in records if not wake_settlement and r["wake_proof"] == "[]"]
+                return _annotate_delivery(connection, member_id, pending, events=True), marks
             rows = connection.execute(
                 f"""
-                SELECT e.event_id, e.kind, m.message_id, m.room_id, m.dm_id,
+                SELECT e.event_id, e.kind, e.wake_proof, m.message_id, m.room_id, m.dm_id,
                     m.sender_member_id, m.client_message_id, m.text,
                     m.mention_member_id, m.created_at, {_SYSTEM_LINE}, {_ADDITIONAL_MENTIONS}
                 FROM inbox_events AS e
@@ -16682,7 +16675,10 @@ class Collaboration:
                 (member_id, min(after, _SQLITE_MAX_ID), *kind_filter, limit),
             )
             events = []
+            untaken = set()
             for record in rows:
+                if not wake_settlement and record["kind"] == "mention" and record["wake_proof"] == "[]":
+                    untaken.add(record["event_id"])
                 message = (
                     {column: record[column] for column in _DM_EVENT_MESSAGE}
                     if record["kind"] == "dm"
@@ -16718,8 +16714,25 @@ class Collaboration:
                 )
                 events.extend({"kind": "member_joined", **dict(row)} for row in arrivals)
             events.sort(key=lambda event: event["event_id"])
-            self._hand_out_mentions(connection, events[:limit], wake_settlement)
-            return _annotate_delivery(connection, member_id, events[:limit], events=True)
+            page = events[:limit]
+            marks = [event["event_id"] for event in page if event["event_id"] in untaken]
+            return _annotate_delivery(connection, member_id, page, events=True), marks
+
+        with self._transaction() as connection:
+            page, marks = read_page(connection)
+            if not marks:
+                return page
+
+        # Permissions, marks and page membership may change while waiting for
+        # the writer. Only hand out the freshly authorized page after commit.
+        with self._transaction(write=True) as connection:
+            page, marks = read_page(connection)
+            if marks:
+                connection.executemany(
+                    "UPDATE inbox_events SET wake_proof = NULL WHERE event_id = ? AND wake_proof = '[]'",
+                    ((event_id,) for event_id in marks),
+                )
+        return page
 
     def acknowledge_event(self, token: str, event_id: int) -> None:
         with self._transaction(write=True) as connection:

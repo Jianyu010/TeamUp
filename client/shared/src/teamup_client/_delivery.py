@@ -639,6 +639,10 @@ class DeliveryManager:
         session.harness_changed.set()
         return True
 
+    def has_queue_driver(self) -> bool:
+        # A harness can identify itself after the inbox stream has opened.
+        return any(getattr(driver, "delivery_mode", None) == "queue" for driver in self._drivers.values())
+
     def connecting(self, session: DeliverySession) -> None:
         self._settlement.pop(session.identity, None)
         self._connecting.setdefault(session.identity, asyncio.Event())
