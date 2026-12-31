@@ -508,7 +508,24 @@ A joined room adds a **Focused rooms** tab beside Tasks and Chats with its own *
 
 Each child creation and invitation keeps one `client_request_id` per acting session, room, and request content until the Server answers, so a retry after an unconfirmed result repeats the same request. An unconfirmed lease extension freezes its `seconds` and `expected_expires_at` for the retry. A definitive answer, including a refusal, discards the saved request.
 
-For an invitation the page keeps that key as long as nobody knows whether it arrived: an unknown outcome, also when the answer carries no disposition, a temporary one, and an unsent request that still holds its place in the queue. Every final answer discards it: a refusal, a confirmed invitation whose result can't be shown, and a request that was withdrawn or stopped before any send. A confirmed receipt settles the request also when the answer still names an older error. The page says "A retry repeats the same request." only while it kept the key, and it says that the invitation was not sent only where the answer proves it. After a final answer it says what happened: the invitation was refused, or it was not sent, or it was sent and its result can't be shown, and then not to send it again. A final answer sends nothing by itself and locks nothing: a person who presses again sends a new request with a new key.
+**An invitation.** The queue's word about the request decides whether the page keeps the key, and what it says:
+
+| What the queue says | Key | What the page says |
+| --- | --- | --- |
+| `refused` | goes | "The invitation was refused." and the reason: the Server's documented reason, otherwise the known text for that code |
+| `confirmed`, but no result to show | goes | "The invitation was sent, but its result can't be shown. Do not send it again." |
+| `never_sent` or `temporary`, `can_retry: false` | goes | "The invitation was not sent." |
+| `never_sent` or `temporary`, `can_retry: true` | stays | "The invitation was not sent. A retry repeats the same request." |
+| `unknown`, `can_retry: true` | stays | "TeamUp could not confirm the request. A retry repeats the same request." |
+| `unknown`, `can_retry: false` | goes | "TeamUp can't find out whether the invitation arrived. Check the pending invitations before you send a new one." The page reads the pending invitations again. |
+
+Without a word from the queue the page never says "refused":
+
+- A code that only comes back before anything is sent, or that ends the request (`not_found`, `forbidden` and the other codes of `changed`, `invalid_request`, `unsupported`): the key goes, and the page shows only the known text for that code.
+- `command_result_unavailable` is read as `confirmed`; `command_blocked` and `private_transport_unavailable` as `never_sent` with `can_retry: false`; `command_pending` and `command_not_sent` as `never_sent` with `can_retry: true`.
+- Every other code: the key stays, and the page says "TeamUp could not confirm the request. A retry repeats the same request."
+
+A final answer sends nothing by itself and locks nothing: a person who presses again sends a new request with a new key.
 
 **Leave this room** on the row of a session that currently leads the room opens a successor dialog instead of leaving directly. The dialog names the session and room and lists the ranked successors with the ranking reason and last activity. **Stay in room** and Escape close it without a write. **Hand off and leave** appoints the selected successor, **TeamUp will decide** appoints the top candidate, and **Let Leader Decide** records the departure for a two-minute decision. All three send `leave: true`. A stale selection reloads the candidates. A completed departure updates the workspace like an ordinary Leave. A pending decision keeps the session in the room, reports that it is still a member, and each workspace refresh checks whether the departure has completed. **Mark goal reached** on a room with live children reports **Close the active child rooms**.
 
