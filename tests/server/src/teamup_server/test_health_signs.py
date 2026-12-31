@@ -9,6 +9,7 @@ pause. Every Server and database is temporary.
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import json
 import logging
@@ -16,6 +17,7 @@ import sqlite3
 import sys
 import threading
 import time
+import tracemalloc
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -404,6 +406,107 @@ def test_a_server_that_keeps_failing_stays_stuck_however_long_reading_the_clock_
 
     asyncio.run(scenario())
     assert answers == {second: SLOW if second < 40 else STUCK for second in answers}
+
+
+async def cancel_a_running_probe(storage, *, after):
+    """A probe starts now and is cancelled so many seconds later, while it still runs."""
+    running, go_on = threading.Event(), threading.Event()
+
+    def probe():
+        running.set()
+        go_on.wait(allow(15))
+
+    storage.probe = probe
+    before = asyncio.all_tasks()
+    asking = asyncio.create_task(storage.answer())
+    try:
+        await asyncio.to_thread(wait_until, running.is_set, "the probe runs")
+        await asking  # waited its second, so only the probe is left
+        (probing,) = asyncio.all_tasks() - before
+        storage.now += after
+        probing.cancel()
+        go_on.set()
+        await asyncio.wait({probing}, timeout=allow(15))
+        assert probing.cancelled(), "the cancellation did not go on to the outside"
+    finally:
+        go_on.set()
+
+
+@pytest.mark.parametrize("failed_before, stuck_at", [(False, 50), (True, 30)], ids=["nothing before", "failed before"])
+def test_a_cancelled_probe_is_no_result(monkeypatch, failed_before, stuck_at):
+    """F12: it neither begins a row of failures nor ends one, and nobody gets it as an answer.
+    The probe runs from second 10 to 20. Every other probe fails."""
+    storage = Storage(monkeypatch)
+    start, answers, probes = storage.now, {}, []
+
+    def failing():
+        probes.append(storage.now - start)
+        broken()
+
+    async def scenario():
+        if failed_before:
+            storage.probe = failing
+            assert await storage.answer() == SLOW
+        storage.now = start + 10
+        await cancel_a_running_probe(storage, after=10)
+        probes.clear()
+        storage.probe = failing
+        for second in range(20, 56, 5):
+            storage.now = start + second
+            answers[second] = await storage.answer()
+
+    asyncio.run(scenario())
+    assert probes[0] == 20, "the request after the cancellation got a result that does not exist"
+    assert answers == {second: SLOW if second < stuck_at else STUCK for second in answers}
+
+
+def test_a_cancelled_probe_does_not_make_a_working_server_slow(monkeypatch):
+    """F12: the next request asks again and gets that answer."""
+    storage = Storage(monkeypatch)
+
+    async def scenario():
+        await cancel_a_running_probe(storage, after=10)
+        storage.probe = lambda: None
+        assert await storage.answer() == OK
+
+    asyncio.run(scenario())
+
+
+def test_a_long_row_of_failures_stays_stuck_and_small_until_a_commit(monkeypatch):
+    """Nothing has been committed for hours and every probe fails. The Server stays ``stuck``,
+    keeps no entry for each probe, and starts counting again after a commit."""
+    storage = Storage(monkeypatch)
+    storage.probe = broken
+    storage.commit_at = storage.now
+    kept = []
+
+    async def ask(times):
+        answers = []
+        for _ in range(times):
+            storage.now += 5
+            answers.append(await storage.answer())
+        return answers
+
+    def kept_by_the_health_check():
+        gc.collect()
+        mine = tracemalloc.take_snapshot().filter_traces([tracemalloc.Filter(True, health_module.__file__)])
+        return sum(trace.size for trace in mine.traces)
+
+    async def scenario():
+        assert await ask(7) == [SLOW] * 6 + [STUCK]
+        for probes in (1000, 3000):
+            assert all(answer == STUCK for answer in await ask(probes))
+            kept.append(kept_by_the_health_check())
+        storage.commit_at = storage.now + 1
+        assert await ask(7) == [SLOW] * 6 + [STUCK]
+
+    tracemalloc.start()
+    try:
+        asyncio.run(scenario())
+    finally:
+        tracemalloc.stop()
+    # One number for each probe would already be 24,000 bytes.
+    assert kept[1] - kept[0] < 12_000, f"3000 more failed probes added {kept[1] - kept[0]} bytes"
 
 
 def test_a_warning_that_keeps_coming_back_is_logged_once_a_minute_with_its_count(monkeypatch, caplog):
