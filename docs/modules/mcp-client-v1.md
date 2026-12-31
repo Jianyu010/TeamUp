@@ -403,7 +403,7 @@ Room control notices use the same permission and have no sender. When the permis
 | `not_allowed` | No wake permission matches. The notification is available through `teamup_notifications`. Not final: see [Replaying `not_allowed` mentions](#replaying-not_allowed-mentions). |
 | `waiting` | A permission matches, and delivery will resume in order when the session attaches. |
 | `submitting` | Submission is in progress. On restart, reconcile unfinished Codex submissions and hold the slot until their outcome is known or the binding switches. |
-| `in_flight` | Codex may have queued or started this event. TeamUp holds the next wake pending event-specific evidence. |
+| `in_flight` | The harness may have queued or started this event. TeamUp holds the next wake pending event-specific evidence; an ended turn ends that hold, see [An ended turn never blocks later mentions](#an-ended-turn-never-blocks-later-mentions-1026). |
 | `submitted` | The Client wrote to the session socket, the Codex CLI queued the message, or Kimi Daimon accepted the control RPC. The submission reached the harness boundary, but that alone does not establish that a turn started. |
 | `failed` | The eligibility recheck failed, the socket was unavailable, no Driver exists for this `kind`, a harness CLI failed, or Kimi Daimon returned a definitive RPC error. |
 | `unknown` | Submission was interrupted, the Codex CLI timed out, or the Kimi connection failed or timed out after the request was sent. The outcome is unknown. |
@@ -445,18 +445,19 @@ A mention is handled once the Server records an explicit completion (`teamup_not
 
 ### Wake delivery progress (#402)
 
-Only `binding_status` adds `wake_delivery`. The shared Client projects the [Codex dispatch slot](harness-delivery.md#codex-submission-and-turn-correlation) for MCP after verifying the caller. A missing field (older Client or unsupported provider) or null (no bound member or current Codex lease) means unknown. Connection operations still report readiness alone. A ready session can have unconfirmed delivery.
+Only `binding_status` adds `wake_delivery`. The shared Client projects the tracked dispatch slot of the current thread for MCP after verifying the caller: the [Codex dispatch slot](harness-delivery.md#codex-submission-and-turn-correlation) or the DSH slot of [DSH Wake batching](dsh-wake-queue.md). A missing field (older Client or unsupported provider) or null (no bound member, or no current lease with a tracked slot) means unknown. Connection operations still report readiness alone. A ready session can have unconfirmed delivery.
 
-The required fields are `state`, `unconfirmed` and `poll`. States are `idle` (no outstanding current dispatch), `queued` or `in_flight` (last tracked phase), and `ambiguous` (submission or progress uncertain). The gate belongs to the physical thread, so a dispatch left by an earlier binding of that thread is reported the same way until it settles. `idle` therefore means nothing blocks the next dispatch. The earlier member and binding are not identified. The fallback window still runs from the first unresolved observation, so a later binding can see `unconfirmed` with a null `poll`. None proves that a turn completed. No submission identifiers, recipients or content are included. A binding change during verification invalidates the read.
+The required fields are `state`, `unconfirmed` and `poll`. States are `idle` (no outstanding current dispatch), `queued` or `in_flight` (last tracked phase), `ambiguous` (submission or progress uncertain) and `reconciling` (the slot is released and at least one mention of its wake-up is open on the Server, see [An ended turn never blocks later mentions](#an-ended-turn-never-blocks-later-mentions-1026)). The gate belongs to the physical thread, so a dispatch left by an earlier binding of that thread is reported the same way until it settles. `idle` therefore means nothing blocks the next dispatch. The earlier member and binding are not identified. The fallback window still runs from the first unresolved observation, so a later binding can see `unconfirmed` with a null `poll`. None proves that a turn completed. No submission identifiers, recipients or content are included. A binding change during verification invalidates the read.
 
-After 60 seconds of unresolved progress the Client sets `unconfirmed`. It may offer a fallback until 600 seconds after the first unresolved observation. Only unrestricted room wake (`wake_readiness.state=ready`, `rooms=null`, no readiness poll) qualifies. Otherwise `poll` is null. The object contains `interval_seconds` (60), `until` (fixed UTC RFC 3339 deadline), and `instruction`. Use one polling loop. Recheck status before each poll and stop at the original deadline, on a changed binding, state or permission, a failed check, or missing guidance. A readiness poll takes precedence. Check notifications with normal cursors and deduplication. Respect DM sender consent and inbox-only arrivals. Do not reconnect, retry or reset a dispatch on this evidence. Polling never confirms delivery.
+After 60 seconds of unresolved progress the Client sets `unconfirmed`. It may offer a fallback until 600 seconds after the first unresolved observation. Only unrestricted room wake (`wake_readiness.state` is `ready` or `held`, `rooms=null`, no readiness poll) qualifies. Otherwise `poll` is null. The object contains `interval_seconds` (60), `until` (fixed UTC RFC 3339 deadline), and `instruction`. Use one polling loop. Recheck status before each poll and stop at the original deadline, on a changed binding, state or permission, a failed check, or missing guidance. A readiness poll takes precedence. Check notifications with normal cursors and deduplication. Respect DM sender consent and inbox-only arrivals. Do not reconnect, retry or reset a dispatch on this evidence. Polling never confirms delivery.
 
 **Proposed Codex interruption diagnostics (#951).** For a blocked interrupted
 batch, including a single tracked mention, `binding_status` adds optional
 `reason` and `action` strings to `wake_delivery`. Preserve the recorded phase
 for confirmed queued work. Unresolved progress remains `ambiguous`.
 The Agent and Workspace can read the diagnosis even after polling expires
-or while owner release is off. Use the first applicable row.
+or while owner release is off. The same reasons apply to a blocked DSH slot.
+Use the first applicable row.
 
 | Reason | When it applies | Guidance |
 | --- | --- | --- |
@@ -466,6 +467,7 @@ or while owner release is off. Use the first applicable row.
 | `revision_uncertain` | The set of possible mentions cannot be bounded. | TeamUp cannot bound the affected mentions. Keep the chat blocked and contact support. |
 | `handling_pending` | Completion failed, its result is unknown, or access to complete is missing. | Mention completion is unconfirmed. Ask the owner to check room access and review outstanding work. |
 | `turn_uncertain` | All other cases, including outstanding mentions with no failed completion. | TeamUp cannot tell whether the turn ended. Ask the owner to check all copies of the chat. |
+| `open_after_end` | The turn ended and the Server has no completion for at least one mention of that wake-up. | The turn ended without a recorded answer for some of its mentions. Check the room and any effect outside it before repeating anything. |
 
 For an earlier binding show only the generic first row, even if the same
 member returned. For every other row, when release is off, keep the row's
@@ -482,6 +484,61 @@ a slot. Omit both fields when no diagnosis applies. Expose no counts, event
 keys, content or identities. Older callers can ignore the additions. Absence
 gives no diagnosis. Notification responses, polling, readiness and existing
 state meanings are unchanged.
+
+### An ended turn never blocks later mentions (#1026)
+
+A wake-up starts real work, so the Client never sends the same wake-up twice. Until now a wake-up whose turn it could not settle kept the slot of its thread, and every later mention of that chat waited behind it without an end. The shared delivery code now decides by one table for every app; an adapter only reports what it sees.
+
+| What the Client knows | What it does |
+| --- | --- |
+| The turn is running, or the wake-up is still in the app's queue | Wait, as today. |
+| The turn ended, in whatever way, and every mention of that wake-up is handled on the Server | Close the slot, as today. |
+| The turn ended and at least one mention of that wake-up is not handled on the Server | Release the slot at once and queue one reconciliation notice for each open mention. |
+| Nothing can be found out | Keep the slot and the visible hold, as today. The owner's release stays the way out. |
+| A reconciliation notice cannot be delivered | Do not repeat it. Show the mention as undelivered and go on with the others. |
+
+One unclear mention never holds up another one for good. A limited wait for an unknown end is left to a later candidate and is not part of this contract.
+
+**What counts as an ended turn.** Only the adapter's positive observation for the exact input of that wake-up counts: the DSH bridge's `completed` or `failed_turn` ([DSH Wake batching](dsh-wake-queue.md)), or a persisted Codex turn with the matching fingerprint that completed or recorded a failure ending ([Codex submission and turn correlation](harness-delivery.md#codex-submission-and-turn-correlation)). A failed turn needs the same second observation as an earlier manifest: a later observation at least 5 seconds after the first finds the same match, and any other result in between starts the wait again, as do displacement, a Client restart and more than 30 seconds between observations. The reason is the one given there: an item that has left the queue may not have its turn visible yet. A timeout, a restart, an empty queue or an interruption alone proves no end, and such a wake-up stays in the fourth row. When the turn took an earlier manifest of a batch, only the mentions of that manifest can be open; the later ones were never in that turn.
+
+**What the Client checks before it releases.** For every mention of the wake-up it asks the Server for that event's completion. An open mention proves no recorded completion, and reading a mention is not handling it. Permission, the pause state and the binding are checked again before a notice is delivered. If one completion lookup fails, the notice for that mention waits and the other mentions go on.
+
+**The reconciliation notice.** There is at most one per open mention. It is a wake of its own, marked separately from new instructions, and it is queued even if no new mention arrives. The notices of one released slot go out together in one wake-up and are coalesced only within the same authorized scope: one room with its current Board version, or one DM. A room notice needs the room on the wake permission; a permission with a nonempty `senders` list does not admit it, and the mention then stays available through `teamup_notifications`. A DM notice follows the DM consent rules and is not sent when the sender may not wake the session.
+
+The notice names each open mention by event ID and message reference, says how the turn ended, and says that the turn may already have done part of the work. It never repeats the original message as an instruction and never replays the original work. It carries this rule for the Agent:
+
+> Check the receipt and any in-progress work first. Proceed within your existing permissions if the effect is confirmed absent with no pending attempt, or repeating is demonstrably safe for all effects. If it is already done, reconcile only. If you are uncertain and repeating could duplicate an effect, leave that action pending and ask your owner before repeating it. Other work continues.
+
+The reply key of an open mention stays `wake-<event_id>`, so a room reply cannot appear twice. That key protects the room reply only, not work outside the room.
+
+The budget of one notice per open mention is stored with the event in the Client's notice store. It survives a restart, an upgrade and a change of binding or session on that Client. The reason for one notice is that a second one could make the Agent repeat work outside the room, while the Server's completion record and the reply key already prevent a duplicate reply. A notice whose delivery ends `failed` or `unknown` is not repeated, and the mention is shown as undelivered. A different device has its own store, so a member that moved there may get one notice from that device; the Server's completion check still suppresses a notice for a mention that is already handled.
+
+**After a takeover.** The notice goes to the chat that holds the member at that moment, never to a displaced one, and it tells that chat that the earlier one may have done part of the work.
+
+**What the status shows.** `wake_delivery` shows `reconciling` while notices of a released slot are pending or were given up, with `reason: "open_after_end"`; nothing blocks later mentions. For a held slot it shows `ambiguous`, `unconfirmed` after 60 seconds, and the applicable row of the diagnostics table, whose `action` names the owner's release. [Wake readiness](#wake-readiness) reports `held` with blocker `deliveries_held` while a slot of the thread is held back, so that a chat whose deliveries are stuck is not shown as `ready`.
+
+**The owner's way out.** For an ended turn it is no longer needed: the Client goes on by itself. For an unknown end it stays, and it applies to a DSH slot as to a Codex slot, with the procedure of [Codex submission and turn correlation](harness-delivery.md#codex-submission-and-turn-correlation) and the evidence named in [DSH Wake batching](dsh-wake-queue.md). The setting **Allow owner release of interrupted Codex mentions** becomes **Allow owner release of interrupted mentions** and keeps its default of off.
+
+**The numbers.** The second observation waits at least 5 seconds and at most 30 seconds between two observations, for the reason given above. A released slot waits for nothing else: its notices go out with the next wake-up of that thread or start one of their own. The budget is one notice per open mention. The 60 seconds before `unconfirmed` and the 600 seconds of fallback for an unresolved slot are the numbers of #402 and stay as they are; this contract adds no reason for them and no other pause.
+
+**An update.** A Client update frees the slots that are stuck today with the proof of an ended turn. It sends notices only for what is still open on the Server, all of it in one wake-up, so no wave of old mentions arrives. A slot whose end is unknown stays held.
+
+**Simple use cases.**
+
+| Situation | What must be seen |
+| --- | --- |
+| The turn with a mention ends with an error, then a second mention arrives | The chat wakes for the second one and is told about the first. |
+| The same, but no second mention | The chat is told once, not again and again. |
+| The turn fails after the Agent has already answered | Nothing is repeated. |
+| DSH is restarted in between | The same results. |
+| The end of the turn can't be found | Nothing is repeated, and the status says that deliveries are held back. |
+| The turn ended after an effect outside the room, before the reply | The notice says to check first, and the effect is not repeated silently. |
+| A batch with handled and open mentions | Only the open mentions are named. |
+| A mention is completed after the turn ended, before its notice goes out | No notice for it. |
+| The Client restarts after the notice was queued | The notice is not sent twice. |
+| The chat was displaced after the turn ended | The notice goes to the chat that holds the member and says the earlier one may have done part of the work. |
+
+**Compatibility.** The provider of the reachability report is the Server's presence; the affected callers are the deaf-leader check and the Console and Team display of [Member liveness](member-liveness.md#client-report). A `held` member is online and counts as deaf in its rooms, because a check-in cannot reach it. A Server that does not know `held` answers 422; the Client then reports `ready` to that Server from then on, so presence is kept, and the Agent still sees `ambiguous` and `unconfirmed` in `wake_delivery`. This differs from an unknown `polling` state, where the Client stops sending reports to that Server. Older Clients keep today's behavior: no notice, and a slot that stays held.
 
 ### Wake readiness
 
@@ -502,9 +559,12 @@ state meanings are unchanged.
 | `driver_unavailable` | Refines `no_driver` for a session whose harness kind is `dsh`: no DSH Driver is attached because the profile has no usable state path | Reconnect the binding, then restart the Client |
 | `driver_disabled` | Refines `no_driver` for a session whose harness kind is `dsh`: the profile sets an empty `dsh_state`, which disables the DSH Driver | Set a state path in `dsh_state`, then restart the Client |
 | `restricted` | The permission admits only selected senders, so TeamUp room notices cannot start a turn | The owner removes the sender restriction for rooms the member leads |
+| `deliveries_held` | A tracked slot of this thread holds later deliveries back because the end of its turn is unknown | The owner releases the chat in Workspace, as for Codex |
 | `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` | Check the harness; the next successful wake clears it |
 
 The two DSH rows refine `no_driver` for DSH sessions only and appear exactly when `no_driver` would otherwise be reported; `state`, `rooms` and `poll` are unchanged, so a poll instruction is still produced. A session of another harness never reports either code.
+
+A `held` report with blocker `deliveries_held` means that a tracked slot of the thread holds later deliveries back, see [An ended turn never blocks later mentions](#an-ended-turn-never-blocks-later-mentions-1026). It produces no `poll`; the Agent's fallback is the one of [Wake delivery progress](#wake-delivery-progress-402).
 
 `wake_readiness` also has `poll`. It is null unless the blocker is `no_driver` or `failing`, the two cases where the harness itself cannot receive a wake. Then it is `{"interval_seconds": 60, "rooms": null, "instruction": "…"}`, where `rooms` is the report's `rooms`: null for every room, or the owner's room allowlist; see [Polling when wake cannot reach the harness](#polling-when-wake-cannot-reach-the-harness). While the Agent follows it, `state` is `polling` and `blocker` still names the underlying cause. Owner choices (`no_wake_grant`, `no_permitted_rooms`, `restricted`) and an explicit `teamup_release_wake` (`wake_disconnected`) never produce a poll instruction: there the owner or the Agent decided not to be woken. A member wake permission with a nonempty `senders` list never produces one either, even when the blocker is `no_driver` or `failing`: polling would read past the owner's sender restriction.
 
