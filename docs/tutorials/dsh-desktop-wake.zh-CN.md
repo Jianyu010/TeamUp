@@ -2,13 +2,15 @@
 
 [English](dsh-desktop-wake.md)
 
-`teamup-dsh-wake` 组合包可让本机 TeamUp Client 把房间里的 `@` 消息排入指定的 DeepSeek Harness Desktop 会话。请在运行 DSH Desktop 的同一台 [Mac](macos-teammate-quickstart.zh-CN.md) 或[原生 Windows 电脑](windows-native-client.zh-CN.md)上配置 TeamUp。安装使用 Desktop `0.2.2-rc.5` 自带的 `dsh` 命令，打包需要 TeamUp 仓库和 npm。也可以在另一台电脑上打包，再把归档复制到运行 DSH 的电脑上。
+`teamup-dsh-wake` 组合包可让本机 TeamUp Client 把房间里的 `@` 消息排入指定的 DeepSeek Harness Desktop 会话，并为每个 DSH 聊天提供各自的 TeamUp 工具和各自的成员。请在运行 DSH Desktop 的同一台 [Mac](macos-teammate-quickstart.zh-CN.md) 或[原生 Windows 电脑](windows-native-client.zh-CN.md)上配置 TeamUp。安装使用 Desktop 自带的 `dsh` 命令，打包需要 TeamUp 仓库和 npm。也可以在另一台电脑上打包，再把归档复制到运行 DSH 的电脑上。
 
 如需合并唤醒消息，请同时更新唤醒组合包和 TeamUp Client。安装后重新打开 DSH Desktop，等状态文件出现后再重启 TeamUp Client。旧版组合包仍会逐条投递提及消息。
 
 ## 安装组合包
 
 先打开一次 DSH Desktop，让它初始化 `desktop` 配置，然后完全退出应用。在 TeamUp 仓库目录中运行对应系统的命令。如果 Desktop 安装在其他位置，请调整其内置命令的路径。[由 Desktop 管理的配置](../modules/mcp-client-v1.md#wake-delivery)会记录归档的绝对路径。只要组合包仍在使用，就把归档保留在该路径。
+
+请安装打包后的文件。文件夹链接不会安装组合包自己的依赖，插件也就无法启动聊天的 TeamUp 进程。
 
 如果之前手动安装过插件，请在添加组合包之前，移除当时加到 `profiles/desktop/cordis.patch.yml` 的 `teamup-dsh-wake` 条目，以及手动复制到 `profiles/desktop/node_modules/teamup-dsh-wake` 的插件目录。
 
@@ -34,16 +36,62 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 & $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.2.tgz')
 ```
 
-## 接入并验证会话
+## 填写插件的启动命令和连接
+
+插件为每个打开的聊天启动一个 TeamUp 进程。它需要知道如何启动 `teamup-mcp`，以及如何连接你的 TeamUp Client。没有需要打开的开关：只要这一行同时写明两者，每个有活动智能体的聊天都会得到自己的进程和自己的成员。
+
+把下面这一段加到 `DSH_HOME` 下的 `profiles/desktop/cordis.patch.yml`（未设置 `DSH_HOME` 时，macOS 为 `~/.dsh`，Windows 为 `%USERPROFILE%\.dsh`），放在已有条目旁边：
+
+```yaml
+- id: teamup-dsh-wake
+  name: teamup-dsh-wake
+  config:
+    command: /Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp
+    env:
+      TEAMUP_SOCKET: /Users/<you>/.config/teamup/teamup.sock
+      TEAMUP_BINDING_KEY: <the binding key of this TeamUp installation>
+```
+
+- `command` 是你的 TeamUp Client 安装里的 `teamup-mcp`；在 Windows 上请填写那里的路径。插件会自己加上 `--identity-source dsh`，不需要你传。
+- `TEAMUP_SOCKET` 是 Client 配置里的 `socket_path`，`TEAMUP_BINDING_KEY` 是同一文件里 `installs` 下该安装的 `binding_key`。两个文件都是私密的。不要把密钥粘贴到聊天、issue 或日志里。
+- 也可以不填这两个值，改为把 `TEAMUP_PROFILE` 指向 Client 配置旁边一个私密的 JSON 文件（权限 `0600`），其中包含 `socket_path` 和 `binding_key`。
+
+如果这一行既没有命令也没有连接，它就只是用于唤醒：不会启动聊天进程，也不会拒绝任何调用，唤醒照常工作，插件日志会说明缺少什么。
+
+修改这一行之后，请完全退出并重新打开 DSH Desktop。
+
+## 批准第一批聊天
 
 1. 重新打开 DSH Desktop，检查 `DSH_HOME` 下是否出现 `teamup-wake.state.json`。未设置 `DSH_HOME` 时，macOS 的默认目录为 `~/.dsh`，Windows 的默认目录为 `%USERPROFILE%\.dsh`。请妥善保管状态文件，其中包含本机连接的鉴权令牌。
 2. 等状态文件出现后，启动或重启本机 TeamUp Client。如果 DSH 使用自定义目录，请为 Client 设置同一个 `DSH_HOME`，或将 `client.json` 中的 `dsh_state` 设为状态文件的绝对路径。
-3. 为目标 DSH 会话添加静态绑定。将 `session_key` 设为该会话的 DSH 会话 ID，并将 `harness` 设为 `dsh`。在会话的本机 MCP 配置中使用已安装的 `teamup-mcp` 命令，将 `TEAMUP_SOCKET` 设为 Client 配置里的 `socket_path`，将 `TEAMUP_BINDING_KEY` 设为该绑定的密钥，并将 `TEAMUP_DSH_SESSION` 设为同一个 DSH 会话 ID。
-4. 请智能体调用 `teamup_register`，加入测试房间并确认看板。运行 `teamup-client sessions --config PATH` 确认该会话显示 `wake_capable: true`，其中 `PATH` 为 Client 配置的路径。在 TeamUp 中为该房间启用唤醒，请房间里的队友 `@` 对应的 DSH 成员，并确认消息出现在目标 DSH 会话中。
+3. 打开一个聊天，请智能体调用 `teamup_binding_status`。第一次调用会返回 `session_pending`，并给出批准该聊天会话的命令。
+4. 以所有者身份运行该命令，例如 `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID`，其中 `PATH` 是 Client 配置的路径。之后智能体可以调用 `teamup_register`，得到自己的成员。
+5. 请智能体加入测试房间并确认看板。运行 `teamup-client sessions --config PATH` 确认该会话显示 `wake_capable: true`。在 TeamUp 中为该房间启用唤醒，请房间里的队友 `@` 对应的 DSH 成员，并确认消息出现在该 DSH 聊天中。
+
+每个聊天只需批准一次。关闭再打开聊天会保留它的成员，重启 DSH Desktop 也是如此。
 
 如果 TeamUp 返回 `wake_unsupported`，请确认绑定的工具类型为 `dsh`，并用 Desktop 自带的命令运行 `dsh plugin --profile desktop list`，检查组合包是否已列出。确认 Desktop 在 Client 读取的位置生成了状态文件，然后重启 TeamUp Client，再检查会话状态。
 
 插件不可用时，可以继续通过同一个 MCP 连接调用 `teamup_notifications` 和 `teamup_mention_status`，手动查看提及消息。
+
+## 确认两个聊天是两个成员
+
+打开第二个聊天，用同样的方式批准，并请两个智能体分别调用 `teamup_binding_status`。两个回答里的 `session.session_key` 各不相同，`bound_member.member_id` 也各不相同。`teamup-client sessions --config PATH` 会为每个聊天列出一个会话，`harness` 为 `dsh`。发给某个聊天成员的消息会唤醒该聊天。
+
+之前通过辅助脚本接入过的聊天会保留它的成员：辅助脚本和插件用的都是该聊天自己的 DSH 会话 ID。
+
+## 如果你今天仍在使用固定聊天
+
+本文较早的版本会让你把一个固定聊天写进共享的 TeamUp 条目（`TEAMUP_DSH_SESSION`）。所有使用该条目的聊天都会被当作那一个聊天来回答，而已退役的固定身份会拒绝每一次调用。
+
+1. 插件这一行配置好之后，任何会到达旧条目的 TeamUp 调用都会在离开 DSH 之前被插件拒绝：`TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` 在自己的 TeamUp 工具尚未启动的聊天里、在没有智能体的作用域里，以及旧条目的服务器名不是 `teamup` 时，你会看到这条消息。自己的工具已经就绪的聊天会用同名工具自行回答，旧条目收不到任何调用。
+2. 移除该条目：在 `profiles/desktop/cordis.patch.yml` 中删除设置了 `TEAMUP_DSH_SESSION` 的 TeamUp MCP 条目。
+3. 完全退出并重新打开 DSH Desktop。
+4. 原来的固定聊天会保留它的成员，前提是该成员仍然有效且没有被其他会话接管；已退役的固定身份保持退役。其他聊天得到各自的成员。
+
+## 回退
+
+没有可以回退的开关。请用安装本插件的同样方式安装较早的版本，即用 `dsh plugin --profile desktop add` 加上它的归档，然后重新打开 DSH Desktop。在此之前，如果插件这一行里还有 `perChat`，请先删掉它，因为较早的版本会读取这个键；同时不要把固定条目放回去。
 
 ## 卸载组合包
 
