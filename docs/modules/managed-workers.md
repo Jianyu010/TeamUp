@@ -574,8 +574,10 @@ member. A real refusal ends the launch immediately except for the existing
 authorized invitation path after a confirmed `forbidden` on room join.
 Silence cannot trigger an invitation.
 
-At the limit a worker is admitted only if it has a member identity, belongs
-to the room, has acknowledged the current Board and participates in the task.
+At the limit a worker is admitted only if every one of these calls has been
+answered: it has a member identity, belongs to the room, has acknowledged
+the current Board and participates in the task. An effect that is visible
+without its answer doesn't count.
 The task stays open. Record the outcome before reporting it.
 
 - **Admitted.** The launch becomes `active`. Subject to the usual checks,
