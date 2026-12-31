@@ -154,13 +154,15 @@ def test_a_fault_that_comes_while_a_commit_finishes_is_not_lost(core):
 
 
 def test_a_fault_that_comes_while_a_commit_finishes_has_its_own_age(core, monkeypatch):
-    """The commit ended the old fault, so a new one of the same kind counts from 0 seconds."""
-    ahead, aged, step = 0.0, {}, 0
-    monkeypatch.setattr(core_module, "monotonic", lambda: time.monotonic() + ahead)
+    """The commit ended the old fault, so a new one of the same kind counts from 0 seconds.
+
+    The clock stands still from the commit until the question, so the age is exactly 0."""
+    now, aged, step = 1000.0, {}, 0
+    monkeypatch.setattr(core_module, "monotonic", lambda: now)
     while True:
         step += 1
         fail(core, sqlite3.SQLITE_IOERR)
-        ahead += STUCK_AFTER + 10
+        now += STUCK_AFTER + 10
         interruption = Interruption(step, lambda: fail(core, sqlite3.SQLITE_IOERR))
 
         def count_from_the_commit(statement, interruption=interruption):
@@ -173,12 +175,12 @@ def test_a_fault_that_comes_while_a_commit_finishes_has_its_own_age(core, monkey
         after = core.storage_error()
         if not interruption.fired:
             break
-        if after is not None and after[1] >= STUCK_AFTER:  # a lost one is the case above
-            aged[step] = round(after[1])
+        if after is not None and after != ("SQLITE_IOERR", 0):  # a lost one is the case above
+            aged[step] = after
         write(core)
         assert core.storage_error() is None
     assert step > 1, "no step was interrupted"
-    assert not aged, f"a new fault got the old one's age, by step after the commit: {aged}"
+    assert not aged, f"a new fault did not count from 0, by step after the commit: {aged}"
 
 
 # --- the probe and the log, with a clock that only the test moves ----------------------------
