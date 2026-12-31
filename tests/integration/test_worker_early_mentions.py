@@ -19,6 +19,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
+from uuid import uuid4
 
 import pytest
 import test_worker_notice_recovery as recovery
@@ -224,13 +225,20 @@ def assert_answered_once(lab, reads, task, message, before):
     assert turns(lab.root / "dsh") == before + 1
 
 
+def from_workers(lab):
+    """Everything in the room that the lead did not write."""
+    return [row for row in lab.call("read_messages", limit=100)["messages"]
+            if row["sender_member_id"] != lab.leader]
+
+
 def assert_a_restart_changes_nothing(lab, task, message, everything):
     """This mention is over: the next Client neither starts it nor writes about it again."""
     dsh = lab.root / "dsh"
     before = turns(dsh)
     with client(lab, "again"):
         settled(lab, "again")
-        assert sent(lab, task) == everything
+        time.sleep(2)  # A retry comes after a second here.
+        assert from_workers(lab) == everything
         assert stored(lab)[message] not in (*OPEN, "submitted")
     assert turns(dsh) == before
 
@@ -338,49 +346,104 @@ def test_a_mention_an_older_version_closed_stays_closed(lab, reads, state):
 # --- how long a mention waits --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("obstacle", ["errors", "first call", "retry"])
-def test_a_mention_that_waited_too_long_never_starts(lab, reads, limits, obstacle):
-    """The limit is reached while every restore call fails, while the first one has no outcome
-    after its own limit, or while a retry is still running that then succeeds."""
+def assert_over_for_good(lab, reads, task, message, before):
+    """The lead got the one message about it, and nothing starts for it, now or after a restart."""
+    dsh, key = lab.root / "dsh", key_of(lab, message)
+    wait_until(lambda: key in sent(lab, task), 30)
+    assert sent(lab, task)[key]["text"] == the_end(task)
+    assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+    later, = ask(lab, task, "later")
+    wait_until(lambda: key_of(lab, later) in sent(lab, task))
+    idle(lab, reads, task)
+    assert "SECOND" in sent(lab, task)[key_of(lab, later)]["text"]
+    assert turns(dsh) == before + 1, "something started for a mention that was over"
+    assert list(ended(lab, task)) == [key]
+    assert_redacted(lab, "after")
+
+
+def test_a_mention_whose_worker_never_comes_back_in_time_is_over(lab, reads, limits):
     dsh, task, message = waiting_mention(lab, reads)
-    limits(wait=4, first=2 if obstacle == "first call" else 1)
-    before, calls, go_on = turns(dsh), [], threading.Event()
-
-    def check():
-        calls.append(time.monotonic())
-        if obstacle == "first call" or (obstacle == "retry" and calls[-1] > calls[0] + 0.5):
-            go_on.wait(9)  # The Client itself waits ten seconds for an answer.
-            return False
-        return True
-
-    with unrestored(lab, reads, "after", task, check=check):
-        time.sleep(7.5)  # The time is the condition here: both limits have passed.
-        go_on.set()
+    limits(wait=4, first=2)
+    before = turns(dsh)
+    with unrestored(lab, reads, "after", task):  # Every restore call fails at once.
+        wait_until(lambda: stored(lab)[message] not in OPEN)
         restore(lab, reads, "after")
-        key = key_of(lab, message)
-        wait_until(lambda: key in sent(lab, task), 30)
-        assert sent(lab, task)[key]["text"] == the_end(task)
-        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
-        later, = ask(lab, task, "later")
-        wait_until(lambda: key_of(lab, later) in sent(lab, task))
-        idle(lab, reads, task)
-        assert "SECOND" in sent(lab, task)[key_of(lab, later)]["text"]
-        assert turns(dsh) == before + 1, "something started for a mention that was over"
-        assert_redacted(lab, "after")
-        assert list(ended(lab, task)) == [key]
-        everything = sent(lab, task)
+        assert_over_for_good(lab, reads, task, message, before)
+        everything = from_workers(lab)
     assert_a_restart_changes_nothing(lab, task, message, everything)
 
 
+@contextmanager
+def first_call(lab, reads, task):
+    """A Client whose first restore call gets no answer until the test lets it. Yields how long
+    that call has been running, and the switch."""
+    started, go_on = [], threading.Event()
+
+    def check():
+        started.append(time.monotonic())
+        assert go_on.wait(9.5), "the call was held too long"  # The Client waits ten seconds.
+        return False
+
+    with unrestored(lab, reads, "after", task, check=check):
+        wait_until(lambda: started)
+        yield lambda: time.monotonic() - started[0], go_on
+
+
 def test_a_first_call_that_succeeds_late_still_starts_the_mention(lab, reads, limits):
+    """It takes longer than a mention may wait, and less than its own limit."""
     dsh, task, message = waiting_mention(lab, reads)
-    limits(wait=2, first=60)
-    before, go_on = turns(dsh), threading.Event()
-    with unrestored(lab, reads, "after", task, check=lambda: not go_on.wait(9)):
-        time.sleep(5)  # More than the mention may wait, less than the call may take.
+    limits(wait=2, first=30)
+    before = turns(dsh)
+    with first_call(lab, reads, task) as (running, go_on):
+        wait_until(lambda: running() > 5)
+        assert stored(lab)[message] == "waiting", "the first call was not protected"
         go_on.set()
         restore(lab, reads, "after")
         assert_answered_once(lab, reads, task, message, before)
+
+
+def test_a_first_call_past_its_own_limit_ends_the_mention(lab, reads, limits):
+    """The same short waiting time: it's over once the call's own limit has passed, not before."""
+    dsh, task, message = waiting_mention(lab, reads)
+    limits(wait=2, first=6)
+    before = turns(dsh)
+    with first_call(lab, reads, task) as (running, go_on):
+        wait_until(lambda: running() > 4.5)
+        assert stored(lab)[message] == "waiting", "the first call was not protected"
+        wait_until(lambda: stored(lab)[message] not in OPEN, 4.5)  # While that call has no answer.
+        go_on.set()
+        restore(lab, reads, "after")
+        assert_over_for_good(lab, reads, task, message, before)
+        everything = from_workers(lab)
+    assert_a_restart_changes_nothing(lab, task, message, everything)
+
+
+def test_a_retry_that_comes_back_after_the_time_does_not_start_the_mention(lab, reads, limits):
+    dsh, task, message = waiting_mention(lab, reads)
+    wait = 6
+    limits(wait=wait, first=2)
+    before, first, retry, back, go_on = turns(dsh), [], [], [], threading.Event()
+
+    def check():
+        now = time.monotonic()
+        first.append(now)
+        if now < first[0] + 1:  # The first call fails at once, and so does its repeated read.
+            return True
+        retry.append(now)
+        assert go_on.wait(9.5), "the retry was held too long"
+        back.append(time.monotonic())
+        return False
+
+    with unrestored(lab, reads, "after", task, check=check):
+        wait_until(lambda: retry)
+        assert stored(lab)[message] == "waiting"
+        wait_until(lambda: time.monotonic() > first[0] + wait + 2)
+        go_on.set()
+        restore(lab, reads, "after")
+        assert retry[0] < first[0] + wait < back[0], "the retry did not span the limit"
+        assert_over_for_good(lab, reads, task, message, before)
+        everything = from_workers(lab)
+    assert_a_restart_changes_nothing(lab, task, message, everything)
 
 
 def test_time_without_the_server_does_not_count(lab, reads, relay, limits):
@@ -426,21 +489,50 @@ def test_a_mention_of_an_ended_task_ends_in_silence(lab, reads):
     assert turns(dsh) == before
 
 
-def test_nothing_goes_out_for_a_worker_that_was_removed_from_the_room(lab, reads):
-    dsh, task, _ = waiting_mention(lab, reads)
-    worker = launched(lab, task)["member"]
-    with closing(sqlite3.connect(lab.db)) as db:  # The Server's own record of the membership.
-        (membership,), = db.execute(
-            "SELECT membership_id FROM room_members WHERE room_id=? AND member_id=?", (task["room_id"], worker))
-    with lab.dev.daemon():
-        lab.call("remove_room_member", member_id=worker, membership_id=membership)
+def assert_ends_in_silence(lab, task, message, before):
+    wait_until(lambda: stored(lab).get(message) not in OPEN, 30)
+    assert stored(lab)[message] != "submitted"
+    wait_until(lambda: any(row[0] != "ready" for row in said(lab, "after")))
+    time.sleep(2)  # A retry comes after a second here.
+    everything = from_workers(lab)
+    assert [row["client_message_id"] for row in everything] == [f"worker-{task['task_id']}"], (
+        "the lead was told something")
+    assert_redacted(lab, "after")
+    assert turns(lab.root / "dsh") == before
+    return everything
+
+
+def test_a_mention_ends_in_silence_when_the_policy_is_withdrawn(lab, reads):
+    dsh, task, message = waiting_mention(lab, reads)
+    before, policy = turns(dsh), lab.policy.read_bytes()
+    with unrestored(lab, reads, "after", task):
+        assert stored(lab)[message] == "waiting"
+        lab.policy.unlink()
+        wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
+        reads.lost = lambda: False
+        everything = assert_ends_in_silence(lab, task, message, before)
+    give_back(lab, policy)
+    assert_a_restart_changes_nothing(lab, task, message, everything)
+
+
+def give_back(lab, policy):
+    lab.policy.touch(mode=0o600)
+    lab.policy.write_bytes(policy)
+
+
+@pytest.mark.parametrize("proof", ["member", "binding"])
+def test_a_mention_ends_in_silence_when_the_worker_cannot_be_proved(lab, reads, proof):
+    """The journal names another member, or an older binding, than the worker's session has."""
+    dsh, task, message = waiting_mention(lab, reads)
+    with journal(lab) as db:
+        if proof == "member":
+            db.execute("UPDATE launches SET member=? WHERE task=?", (str(uuid4()), task["task_id"]))
+        else:
+            db.execute("UPDATE launches SET epoch=epoch+1 WHERE task=?", (task["task_id"],))
     before = turns(dsh)
-    with client(lab, "after", impatient=True):
-        settled(lab, "after")
-        time.sleep(2)  # A retry comes after a second here.
-        assert list(sent(lab, task)) == [f"worker-{task['task_id']}"], "the lead was told something"
-        assert_redacted(lab, "after")
-    assert turns(dsh) == before
+    with client(lab, "after", impatient=True, ready=None):
+        everything = assert_ends_in_silence(lab, task, message, before)
+    assert_a_restart_changes_nothing(lab, task, message, everything)
 
 
 def test_a_worker_the_client_gave_up_tells_the_lead(lab, reads):
@@ -453,7 +545,7 @@ def test_a_worker_the_client_gave_up_tells_the_lead(lab, reads):
         wait_until(lambda: key_of(lab, message) in sent(lab, task), 30)
         assert ended(lab, task)[key_of(lab, message)]["text"] == the_end(task)
         assert_redacted(lab, "after")
-        everything = sent(lab, task)
+        everything = from_workers(lab)
     assert turns(dsh) == before
     assert_a_restart_changes_nothing(lab, task, message, everything)
 
@@ -524,7 +616,49 @@ def test_a_refused_message_about_the_end_is_not_sent_again(lab, reads, relay, li
         assert [row["client_message_id"] for row in answers(lab, task)] == [key_of(lab, later)]
         assert stored(lab)[message] not in (*OPEN, "submitted")
         assert turns(lab.root / "dsh") == before + 1
+        reasons = [row for row in said(lab, "after") if row[1] == task["task_number"] and row[2]]
+        assert len(reasons) == 1, "the reason belongs on stderr, once"
         assert_redacted(lab, "after")
+        everything = from_workers(lab)
+    assert_a_restart_changes_nothing(lab, task, message, everything)
+    assert relay.notices == 1
+
+
+@pytest.mark.parametrize("withdrawn", ["policy", "membership"])
+def test_permission_withdrawn_after_a_lost_message_ends_the_retries(
+        lab, reads, relay, limits, monkeypatch, withdrawn):
+    """The message got lost. Before each new try the Client asks again whether it may send it."""
+    monkeypatch.setattr(recovery, "NOTICE", b"will not answer this mention")
+    policy = lab.policy.read_bytes()
+    with expired(lab, reads, limits) as (task, message, before):
+        relay.lose = "request"
+        restore(lab, reads, "after")
+        wait_until(lambda: relay.notices > 1, 30)  # It's being retried.
+        lines = len(said(lab, "after"))
+        if withdrawn == "policy":
+            lab.policy.unlink()
+            wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
+        else:
+            worker = launched(lab, task)["member"]
+            with closing(sqlite3.connect(lab.db)) as db:  # The Server's own record of it.
+                (membership,), = db.execute("SELECT membership_id FROM room_members WHERE room_id=? AND member_id=?",
+                                            (task["room_id"], worker))
+            lab.call("remove_room_member", member_id=worker, membership_id=membership)
+        time.sleep(0.5)  # A try that had begun before that is lost as well.
+        tried, relay.lose = relay.notices, None
+        wait_until(lambda: len(said(lab, "after")) > lines, 30)
+        time.sleep(3)  # A retry comes after a second here.
+        assert relay.notices == tried, "the message was sent without permission"
+        about = [row for row in said(lab, "after")[lines:] if row[1] == task["task_number"]]
+        assert len(about) == 1 or (withdrawn == "policy" and not about), "one line says why"
+        everything = from_workers(lab)
+        assert [row["client_message_id"] for row in everything] == [f"worker-{task['task_id']}"]
+        assert stored(lab)[message] not in (*OPEN, "submitted")
+        assert_redacted(lab, "after")
+    if withdrawn == "policy":
+        give_back(lab, policy)
+    assert_a_restart_changes_nothing(lab, task, message, everything)
+    assert relay.notices == tried and turns(lab.root / "dsh") == before
 
 
 # --- a crash around the journal record -----------------------------------------------------------
