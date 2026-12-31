@@ -608,6 +608,8 @@ The task stays open. Record the outcome before reporting it.
   tell the lead's session.
 
 If the Client's queue reports that an unanswered call can no longer be repeated, the launch ends at once like a worker that was never admitted.
+If the Board changes while a task join is unanswered, the controller reports
+the failed launch immediately under the same rule.
 
 **When retries stop.** The Client commits the gate's process identity
 and the turn's start together, before it sends "go". For a mention this
