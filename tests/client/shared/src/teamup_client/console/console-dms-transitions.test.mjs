@@ -466,6 +466,57 @@ test("owner release is hidden when nobody knows whether the change was saved", a
   assert.equal(shown, false, "the box shows an unknown value");
 })(), "an unknown owner release setting"));
 
+// #1020 F8: what the owner reads when the review, or the release after a good review, is refused.
+async function refusedRelease({review, release}) {
+  installDom();
+  document.getElementById("stage").hidden = true;
+  const refusal = body => ({httpStatus: body.state === "blocked" ? 409 : 503, body});
+  const sent = [];
+  const {refresh, get} = await loadConsole((path, init) => {
+    if (path === "/api/workspace") {
+      return {...liveWorkspace(), sessions: [{...session, wake_delivery: {state: "ambiguous", reason: "turn_uncertain"}}]};
+    }
+    if (path === "/api/codex-owner-release") return {state: "ready", enabled: true};
+    if (path === "/api/sessions/release-review") {
+      return review ? refusal(review) : {state: "ready", eligible: true, queue: "empty", token: "e".repeat(64),
+        mentions: [{event_id: "41", room_id: DM, message_id: "32", handled: true}]};
+    }
+    if (path !== "/api/sessions/release-chat") return {};
+    sent.push(JSON.parse(init.body).token);
+    return refusal(release);
+  });
+  await refresh();
+  await flush();
+  await refresh();  // the setting is known now, so the list offers the review
+  const open = get("sessions").children.find(child => child.textContent === "Review blocked mentions");
+  assert.ok(open, "the page offers no review");
+  open.fire("click");
+  await flush();
+  if (!review) {
+    get("release-idle").checked = true;
+    get("release-checks").fire("change");
+    assert.equal(get("release-confirm").disabled, false, "the release can't be confirmed");
+    get("release-confirm").fire("click");
+    await flush();
+  }
+  assert.equal(sent.length, review ? 0 : 1);
+  assert.equal(get("release-refresh").hidden, false, "the owner can't review again");
+  return get("release-status").textContent;
+}
+
+test("a refused release names the queue as the reason, as a refused review does", async () => within((async () => {
+  const release = {state: "blocked", released: false};
+  const general = await refusedRelease({release});
+  assert.match(general, /Release could not be confirmed/);
+  assert.equal(await refusedRelease({release: {state: "unavailable"}}), general);
+  for (const [queue, advice] of [["pending", /queue/], ["unknown", /connection/]]) {
+    const text = await refusedRelease({release: {...release, queue}});
+    assert.match(text, advice);
+    assert.notEqual(text, general, queue);
+    assert.equal(text, await refusedRelease({review: {state: "blocked", eligible: false, queue}}), queue);
+  }
+})(), "a refused release"));
+
 // The Board editor on Native: each outcome of a publication, as the page shows it.
 async function openBoardEditor(publish) {
   installDom();
