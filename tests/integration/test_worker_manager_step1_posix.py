@@ -39,6 +39,7 @@ from test_worker_client_loss import (
     client,
     client_is_ready,
     held,
+    kill_client,
     messages,
     turns,
     wait_until,
@@ -160,3 +161,21 @@ def test_a_client_that_never_answers_gives_no_count(lab):
     error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
     assert error["code"] == "worker_manager_unavailable", error
     assert waited < 20, f"the command waited {waited:.1f} s"
+
+
+def test_a_turn_whose_process_has_ended_is_not_counted(lab):
+    """#1120, "Seeing the manager": the turn's process has ended while its row stays in the
+    journal, because the Client was killed and started again while the Server is away. The
+    count is 0."""
+    home = lab.root / "dsh"
+    (home / "hold").write_text("2")  # the first turn stays inside its harness
+    with client(lab, "before") as proc:
+        lab.create("dsh")
+        held(home)
+        assert running_processes(lab) == 1
+        kill_client(proc, [home])  # the Client dies; the turn's processes stop with it
+    lab.server.terminate()  # the Server is away
+    lab.server.wait(timeout=10)
+    with client(lab, "after", offline=True):
+        assert running_processes(lab) == 1, "the row of the ended turn is gone"
+        assert workers_status(lab)["running_turns"] == 0, "a turn whose process has ended was counted"
