@@ -81,7 +81,13 @@ const unregistered = (id) => fresh(id, "Chat " + id, {name: undefined, state: "n
 
 // The Client keeps what was seen and what was removed, as the contract says.
 async function openConsole(t, sessions, {hidden = false} = {}) {
-  const ids = new Map();
+  // What the page starts with hidden decides what it does, for example in a hidden window.
+  const tags = (await readFile(join(consoleDir, "index.html"), "utf8")).match(/<[a-z][^>]*>/g);
+  const ids = new Map(tags.flatMap((tag) => {
+    const id = / id="([^"]+)"/.exec(tag)?.[1];
+    return id && / hidden(?=[\s>=])/.test(tag) ? [[id, Object.assign(new Element(), {hidden: true})]] : [];
+  }));
+  assert.ok(ids.has("client-startup"), "index.html was not read");
   const get = (id) => ids.get(id) ?? ids.set(id, new Element()).get(id);
   const saved = Object.fromEntries(["setTimeout", "clearTimeout", "setInterval", "clearInterval", "fetch"].map((name) => [name, globalThis[name]]));
   const idle = {addEventListener() {}, removeEventListener() {}};
