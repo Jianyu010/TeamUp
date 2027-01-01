@@ -466,7 +466,44 @@ the `show` action of `worker_permissions` for each record.
 
 From step 2 on, "owner status" for a refused question, a fixed reply or a
 notice means an entry in the list `endings` of `teamup-client workers status`.
-This page only adds the kind `refused_question` in step 2.
+The list holds one entry for each worker message whose recovery ends without a
+normal confirmation, written once when that recovery has ended. A normal
+confirmation creates no entry.
+
+```json
+{
+  "endings": [{
+    "room_id": "…", "task_id": "…", "task_number": 12,
+    "turn": "…", "event": null, "kind": "answer",
+    "delivery": "unknown", "reason": "server_restored",
+    "notice": null, "ended_at": "2026-12-30T20:00:00Z"
+  }],
+  "endings_total": 1
+}
+```
+
+- Use `room_id` and `task_id` because task numbers repeat across rooms.
+  `turn` is the journal's turn identifier, never a harness session, or `null`
+  when no turn exists. `event` is the mention number or `null` for the first
+  turn.
+- `kind` is `answer`, `interruption_notice`, `failure_notice` or, for a
+  refused question or a fixed reply, `refused_question`.
+- `delivery` is `never_sent`, `refused`, `unknown` or `confirmed`. A late
+  matching receipt changes only `delivery` to `confirmed` in the same entry
+  and keeps its time, reason and count.
+- Keep the first `reason`: the queue's reason or the Server code for another
+  refusal.
+- For an answer that required a failure notice, `notice` reports `sent`,
+  `not_sent` or `unknown`. Otherwise it is `null`.
+
+An entry holds no message text. Exclude answer, question and notice text,
+harness session identifiers, caller keys and queue operation references. Only
+the owner interface exposes the list, with or without `--worker-policy`; never
+a room, a session tool or the Server.
+
+Entries stay in the worker journal across restarts. The status shows the newest
+100 in descending order of `ended_at`, and `endings_total` counts all of them,
+including those outside the list.
 
 ### Next to nothing
 
@@ -733,7 +770,7 @@ Nothing runs twice, and no used place comes back.
 - **A policy file from today, from step 2 on.** `serve --worker-policy POLICY`
   requests a one-time import through the same owner-only permission writer.
   After migration, the stored grant replaces the option as evidence of
-  current permission for [#1003](https://github.com/Jianyu010/TeamUp/pull/1005).
+  current permission for [#1003](#a-finished-answer-is-delivered).
   Omitting the option alone does not revoke an imported grant. Without
   a valid grant, the supervisor still handles saved answers locally.
   The import carries the permission's limits, its used places, which are the
