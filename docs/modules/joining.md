@@ -97,15 +97,21 @@ For a new or pending session that the app identifies as a helper, its call is re
 
 If a chat joined by itself with no known folder, a later registration hook can fill in the folder once. A known folder stays unchanged. Rejected or removed chats and helpers get no folder from a later hook. This local update leaves the session state, admission time, decisions and proofs unchanged and makes no additional Server request.
 
-For each row in `teamup-client sessions`, `joined_by_itself` is a Boolean, `joined_at` is the time of automatic admission in ISO 8601 with a time zone or null, and `folder` is the reported path or null. The existing `harness` identifies the app. The fields `member_name` and `member_description` are null until a member is registered. Workspace follows in step 2.
+For each row in `teamup-client sessions`, `joined_by_itself` is a Boolean, `joined_at` is the time of automatic admission in ISO 8601 with a time zone or null, and `folder` is the reported path or null. The existing `harness` identifies the app. The fields `member_name` and `member_description` are null until a member is registered. In `/api/workspace` each session has the same five fields and `new`, a Boolean that is false for every session that didn't join by itself. The page counts the number from `new`.
 
 **New ones stand out.** Workspace puts sessions that joined since the person last opened **My sessions** at the top, marks them **New**, and shows their number beside the entry in the menu. Opening the list clears the number. There is no desktop alert for each chat. Today's alert, which asks for an approval, stays for the waiting cases only.
+
+**My sessions** isn't a page of its own: it is always visible on the **Workspace** page. The list counts as opened when the Workspace page comes up in a visible window; a page that loads in a hidden window marks nothing until it becomes visible. A refresh of the open page isn't a new opening. The number stands beside **Workspace** in the menu, so it is seen from Team, Direct messages and a room. The **New** marks stay until the person leaves the page, so they can still be read after the number is gone.
+
+A chat that joins while the list is open counts as new until the next opening: it goes to the top with **New**, and the number shows it. A new chat is always shown in My sessions, also without a member; its row has **Remove** like the others.
+
+The page tells the Client with `POST /api/sessions/seen` and the body `{"sessions": [ID, ...]}`, the IDs of the new rows that the page really showed. Only those are marked. The route has the same checks as the other writes. It answers `{"state": "ready"}`, also if a session is gone by then. A body that isn't a list of strings gets the usual `400`, and nothing is marked. Unknown IDs are skipped.
 
 **Where it's kept.** In a table of the Client's own, `session_admissions`: the session, the time, the folder if known, and whether the person has seen it. It stays on this computer. Neither the Server nor another member learns any of it, and no agent tool shows it.
 
 **Removing a chat is one step.** In Workspace: **Remove** on its row, with one question that names the chat. On the command line: `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID`. Both make today's owner decision `rejected`, with everything in [Session attachment](mcp-client-v1.md#session-attachment) under *Rejection*: the chat's access ends at once, and its member is released and stays available to the account.
 
-- The Workspace route is `POST /api/sessions/remove?session=ID` with an empty body and the same checks as `/api/sessions/retire`. It answers with what `decide_session` returns.
+- The Workspace route is `POST /api/sessions/remove?session=ID` with an empty body and the same checks as `/api/sessions/retire`. It answers `200` with exactly what `decide_session` returns. A session that has already been removed gets the same `200` again, not `404`: if the first answer is lost or the person clicks twice, the chat is out, and the page must not show a failure. A repeat changes nothing and makes no second release on the Server. Only a session that this Client doesn't know gets `404 not_found`. If the chat is removed but its member's release on the Server is still open (`server_release`), the page says that the chat is out. It doesn't show an error.
 - **A removed chat doesn't come back by itself.** Registering again, a restart, an update or a sign-in don't change that. Only the person brings it back, with `sessions approve`.
 - It is the chat that stays out, not the app. A new chat of the same app is a new session and joins. To keep a whole app out, remove its entry from `installs`.
 
