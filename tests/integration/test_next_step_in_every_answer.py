@@ -223,14 +223,10 @@ def unsigned_profile(home_name=None):
 
 
 def nobody_is_signed_in():
-    with unsigned_profile() as desk:
-        desk._client = desk.dev.daemon()  # nobody is signed in, so the owner cannot call
-        desk._client.__enter__()
-        try:
-            code, message = refused(desk, str(uuid4()), "register", **PROFILE)
-            return code, message, Run(desk, command=("login",))
-        finally:
-            desk.stop()
+    # Nobody is signed in, so the owner cannot call: the Client starts without that call.
+    with unsigned_profile() as desk, desk.dev.daemon():
+        code, message = refused(desk, str(uuid4()), "register", **PROFILE)
+        return code, message, Run(desk, command=("login",))
 
 
 def sign_in_expired_with_the_app():
@@ -640,23 +636,19 @@ def at_terminal(command, answers, home):
 def test_the_sign_in_command_without_a_terminal_ends_at_once_and_names_the_username():
     """N2: where no terminal answers, the command doesn't wait for input: it ends with code 2
     and names --username."""
-    with unsigned_profile("it's alice") as desk:
-        desk._client = desk.dev.daemon()
-        desk._client.__enter__()
-        try:
-            code, message = refused(desk, str(uuid4()), "register", **PROFILE)
-            assert code == "unauthorized", message
-            odd_profile(Run(desk, command=("login",)))
-            command = the_command(message, "sign_in")
-        finally:
-            desk.stop()
-        env = minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=desk.dev.config_path.parent)
-        shell = ["powershell", "-NoProfile", "-Command", command] if os.name == "nt" else ["sh", "-c", command]
-        done = subprocess.run(shell, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=120, check=False)
-        assert done.returncode == 2, (done.returncode, done.stdout, done.stderr)
-        assert "--username" in done.stderr, done.stderr
-        assert "account_token" not in json.loads(desk.dev.config_path.read_text())
+    with unsigned_profile("it's alice") as desk, desk.dev.daemon():
+        code, message = refused(desk, str(uuid4()), "register", **PROFILE)
+        assert code == "unauthorized", message
+        odd_profile(Run(desk, command=("login",)))
+        command = the_command(message, "sign_in")
+    # The Client has stopped with that block: the person runs the command.
+    env = minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=desk.dev.config_path.parent)
+    shell = ["powershell", "-NoProfile", "-Command", command] if os.name == "nt" else ["sh", "-c", command]
+    done = subprocess.run(shell, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=120, check=False)
+    assert done.returncode == 2, (done.returncode, done.stdout, done.stderr)
+    assert "--username" in done.stderr, done.stderr
+    assert "account_token" not in json.loads(desk.dev.config_path.read_text())
 
 
 posix_terminal = pytest.mark.skipif(
@@ -668,21 +660,19 @@ posix_terminal = pytest.mark.skipif(
 def test_the_sign_in_command_at_a_terminal_signs_in_and_the_chat_works_after_a_restart():
     """N2: stop the Client, run the command of the line at a terminal with a throwaway account,
     start the Client again: the chat's call then works."""
-    with unsigned_profile("it's alice") as desk:
-        desk._client = desk.dev.daemon()
-        desk._client.__enter__()
+    with unsigned_profile("it's alice") as desk, desk.dev.daemon():
         chat = str(uuid4())
         code, message = refused(desk, chat, "register", **PROFILE)
         assert code == "unauthorized", message
         odd_profile(Run(desk, command=("login",)))
         command = the_command(message, "sign_in")
-        desk.stop()  # the person stops the Client
-        done, text = at_terminal(command, [("username", "alice"), ("password", PASSWORD)],
-                                 desk.dev.config_path.parent)
-        assert done == 0, text
-        assert "TeamUp login saved." in text, text
-        with desk.client():  # and starts it again the way it was started before
-            assert desk.tool(chat, "register", **PROFILE)["member_id"]
+    # The person stops the Client: it has ended with that block.
+    done, text = at_terminal(command, [("username", "alice"), ("password", PASSWORD)],
+                             desk.dev.config_path.parent)
+    assert done == 0, text
+    assert "TeamUp login saved." in text, text
+    with desk.client():  # and starts it again the way it was started before
+        assert desk.tool(chat, "register", **PROFILE)["member_id"]
 
 
 def test_the_release_command_runs_unchanged_and_ends_the_old_connection():
