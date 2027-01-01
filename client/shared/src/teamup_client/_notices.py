@@ -1775,10 +1775,10 @@ class NoticeStore:
                     self._set_batch_states(slot, slot.candidate[0], "waiting")
                 if slot.confirmed is not None:
                     self._set_batch_states(slot, slot.confirmed[0], mention_state)
-            elif slot.kind == "control" and mention_state in ("submitted", "failed"):
+            elif slot.kind == "control" and mention_state in ("submitted", "failed", "retry_control"):
                 self._db.execute(
-                    "UPDATE room_control_notices SET harness_attempted = 1 WHERE binding_scope = ? AND event_id = ?",
-                    (slot.scope, slot.event_id),
+                    "UPDATE room_control_notices SET harness_attempted = ? WHERE binding_scope = ? AND event_id = ?",
+                    (mention_state != "retry_control", slot.scope, slot.event_id),
                 )
             return True
 

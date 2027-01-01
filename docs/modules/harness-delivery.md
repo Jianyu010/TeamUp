@@ -240,15 +240,16 @@ at its current revision. A slot from an earlier binding settles locally without 
 Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
 the omitted events. A queued, running or interrupted observation of an earlier manifest, an
 unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
-A failed turn needs the same second observation. It releases the slot if the binding has
-changed, which returns every event to pending, or if every event in the earlier manifest it took is
-handled. In the second case it settles like a completed turn: that manifest is recorded as
-submitted, and the later confirmed and candidate events return to pending. The turn never contained
-those later events, so waiting for them to be handled would keep the thread blocked. With the
-shared rule of [MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026) the
-slot is also released when the turn ended and at least one event of the manifest it took is still
-open on the Server; the Client then queues one reconciliation notice for each open event, and the
-owner's release is not needed for that case.
+A failed turn needs the same second observation. Once confirmed, it frees the slot.
+After a binding change the first Server lookup by the new holder determines how each
+open mention is delivered. A taken mention or one with no proof gets a check-first
+notice. Only a mention proven untaken is delivered normally. See **After a takeover**
+in [MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026).
+
+For the current binding, the Client records the manifest the turn took as submitted.
+Later confirmed and candidate events outside it return to pending. They never reached
+that turn. The Client queues a reconciliation notice for each open mention the turn
+took, without waiting for an owner release.
 
 Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
 there. The next binding of that thread settles it under these rules.
@@ -278,6 +279,15 @@ item. This also applies if the receipt was lost. A nonempty queue or an unhandle
 the gate occupied. The Client only retracts a queue item with an exact TeamUp receipt or marker.
 
 Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation, subject to the control rule and proposed batch exception below. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
+
+When the driver reports a failed turn for a room control from an earlier
+binding scope or epoch, the Client frees the slot and returns the control to
+waiting, even if the old chat read it. In that same transaction it clears the
+attempt mark for the original member only. Retraction leaves the mark alone.
+The read receipt stays intact. Reading
+does not count as a delivery attempt across bindings. For the current binding
+a read control settles as submitted after a failed turn and an unread one
+keeps the slot. Mentions and direct messages follow their own ended-turn rules.
 
 For a tracked room control only, the Codex driver can report
 `interrupted_control` when the exact client ID and single plain-text digest match
