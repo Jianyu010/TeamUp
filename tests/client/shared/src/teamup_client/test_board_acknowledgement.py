@@ -145,6 +145,25 @@ def test_an_open_acknowledgement_is_shared(tmp_path, closed_before):
         assert len(set(server.operations()[before:])) == 1, "an open acknowledgement got a second request"
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same Client", "Client restarted"])
+def test_a_confirmed_acknowledgement_is_not_sent_again_while_its_result_waits(tmp_path, restart):
+    """The Server confirmed it, but the caller's session was gone by then. The next call gets that result.
+
+    Once the result has been returned, the same call may send a new request, and that does no harm.
+    """
+    server = GatedServer()
+    server.revoke_after_commit = True
+    with open_room_store(tmp_path / "client.sock") as store:
+        assert refused(acknowledge, server, store).code == "command_result_unavailable"
+        server.valid_binding, server.revoke_after_commit = True, False
+        if not restart:
+            assert acknowledge(server, store) == {"version": server.version}
+    if restart:
+        with open_room_store(tmp_path / "client.sock") as store:
+            assert acknowledge(server, store) == {"version": server.version}
+    assert len(server.operations()) == 1, "a confirmed acknowledgement was sent again"
+
+
 @pytest.mark.parametrize("lost_access", ["refused", "no longer in the room"])
 def test_without_access_a_new_attempt_gets_the_answer_of_the_server(tmp_path, lost_access):
     server = GatedServer()
