@@ -945,3 +945,45 @@ def test_an_older_server_still_deletes_with_the_new_tables_in_place(
             assert ("old-dm" in rows) is (gone != "dm")
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("channel", ["room", "dm"])
+def test_a_message_from_a_binding_with_an_unknown_pin_gets_no_mark(world, channel):
+    """docs/modules/member-origin.md, "An older Server pinned a `normal` member": "If the Server
+    cannot tell whether the binding is pinned, it also accepts the message without a mark."
+
+    The pin is unknown (NULL) from the second message on, so nothing of this binding counts any
+    more; the message before the change keeps its mark, and a repeat adds none. This holds
+    today's behavior.
+    """
+    reader, reader_token, sender, token, _other, _other_token, room = marked_world(world)
+
+    def send(key):
+        response = (
+            world.send(token, room, key, key, mark=True, mention=reader)
+            if channel == "room"
+            else world.send_dm(token, reader, key, key, mark=True)
+        )
+        assert response.status_code in (200, 201), response.text
+        return response.json()["message_id"]
+
+    def counts():
+        rows = (
+            world.history(reader_token, room)
+            if channel == "room"
+            else world.dm_history(reader_token, sender)
+        )
+        return {key: row["same_account"] for key, row in rows.items()}
+
+    send("before")
+    assert counts() == {"before": True}
+    assert marks_in(world.db) == 1
+    with sqlite3.connect(world.db) as unknown:
+        unknown.execute(
+            "UPDATE member_bindings SET binding_pinned = NULL WHERE member_id = ?", (sender,)
+        )
+    during = send("during")
+    assert marks_in(world.db) == 1, "a message of a binding with an unknown pin was stored with a mark"
+    assert send("during") == during
+    assert counts() == {"before": True, "during": False}
+    assert marks_in(world.db) == 1, "a repeat stored a mark"
