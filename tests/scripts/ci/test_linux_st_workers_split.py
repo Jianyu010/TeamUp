@@ -31,11 +31,14 @@ ROOTS = ("tests/integration", "tests/plugin/mcp")
 NEW = {
     "tests/integration/test_worker_new.py",
     "tests/integration/test_worker_early_mentions.py",
+    "tests/integration/test_worker_finished_answer.py",
     "tests/integration/test_worker_background.py",
     # Names like the ones a fixed part takes.
     "tests/integration/test_worker_approval_new.py",
     "tests/integration/test_worker_notice_recovery_new.py",
     "tests/integration/test_worker_sharing_new.py",
+    "tests/integration/test_worker_launch_outage_new.py",
+    "tests/integration/test_worker_finished_answer_new.py",
     # Files of the two system jobs: a new name, names like the ones the identity job takes,
     # the same name in another folder, and the second root.
     "tests/integration/test_new.py",
@@ -144,16 +147,35 @@ def worker_files_of(label: str) -> set[str]:
     return {file for file in set(test_files()) | NEW if is_worker(file) and covers(command, file, ignored)}
 
 
-def test_the_slow_mention_cases_have_a_job_of_their_own():
-    """Its 27 cases take most of ten minutes (#1055). Every split that runs each file once passes
-    the check above, also one that puts them back into the job for all other files."""
-    slow = "tests/integration/test_worker_early_mentions.py"
-    assert (ROOT / slow).is_file()
-    assert worker_files_of("3 · Linux ST · Workers · Mentions") == {slow}
+def test_the_mentions_job_runs_exactly_its_two_files():
+    """The 27 early mention cases take most of ten minutes (#1055), and the cases of a worker's
+    finished answer (#1003) go to the job with the most room. Every split that runs each file once
+    passes the check above, also one that puts them back into the job for all other files."""
+    named = {f"tests/integration/test_worker_{name}.py" for name in ("early_mentions", "finished_answer")}
+    for file in sorted(named):
+        assert (ROOT / file).is_file(), file
+    assert worker_files_of("3 · Linux ST · Workers · Mentions") == named
     rest = worker_files_of("3 · Linux ST · Workers")
-    assert slow not in rest
-    # The first comes with #1060; the second stands for any new file.
-    assert {"tests/integration/test_worker_background.py", "tests/integration/test_worker_new.py"} <= rest
+    assert not named & rest
+    # Background came with #1060; the others stand for any new file.
+    assert {
+        "tests/integration/test_worker_background.py", "tests/integration/test_worker_new.py",
+        "tests/integration/test_worker_finished_answer_new.py",
+    } <= rest
+
+
+def test_the_two_long_outage_files_do_not_share_a_job():
+    """Together they took three quarters of a job that came within two minutes of its limit
+    (#1055). Every split that runs each file once passes the first check, also one that puts
+    them together again."""
+    launch, turn = (f"tests/integration/test_worker_{name}_outage.py" for name in ("launch", "turn"))
+    assert (ROOT / launch).is_file() and (ROOT / turn).is_file()
+    lifecycle = worker_files_of("3 · Linux ST · Workers · Lifecycle")
+    rest = worker_files_of("3 · Linux ST · Workers")
+    assert launch in lifecycle and launch not in rest
+    assert turn in rest and turn not in lifecycle
+    # The exclusion takes that one file only.
+    assert "tests/integration/test_worker_launch_outage_new.py" in rest
 
 
 def test_every_path_and_exclusion_of_these_jobs_names_an_existing_file():
@@ -282,22 +304,45 @@ def test_the_identity_split_checks_fail_when_the_workflow_is_broken(breakage, mo
             test_every_path_and_exclusion_of_these_jobs_names_an_existing_file()
 
 
-@pytest.mark.parametrize("breakage", ["swapped", "a_later_file"])
-def test_the_check_of_the_slow_cases_fails_when_their_job_changes(breakage, monkeypatch):
+@pytest.mark.parametrize("file", ["early_mentions", "finished_answer"])
+@pytest.mark.parametrize("breakage", ["swapped", "a_later_file", "back_in_the_remainder"])
+def test_the_check_of_the_mentions_job_fails_when_its_files_change(breakage, file, monkeypatch):
     """Each of these still runs every file exactly once, so only that check can notice."""
     real = jobs()
-    slow = "tests/integration/test_worker_early_mentions.py"
-    (own,) = [name for name in worker_jobs(real) if slow in pytest_command(real[name]).split()]
+    file = f"tests/integration/test_worker_{file}.py"
+    (own,) = [name for name in worker_jobs(real) if file in pytest_command(real[name]).split()]
     (rest,) = [name for name in worker_jobs(real) if shell_ignored(real[name])]
     other = "tests/integration/test_worker_" + ("background.py" if breakage == "a_later_file" else "memory.py")
     broken = dict(real)
     for name in (own, rest):
-        assert broken[name].count(slow) == 1, name
+        assert broken[name].count(file) == 1, name
         if breakage == "swapped":
-            broken[name] = broken[name].replace(slow, other)
+            broken[name] = broken[name].replace(file, other)
+        elif breakage == "a_later_file":
+            broken[name] = broken[name].replace(file, f"{file}{':' if name == rest else ' '}{other}")
         else:
-            broken[name] = broken[name].replace(slow, f"{slow}{':' if name == rest else ' '}{other}")
+            broken[name] = re.sub(rf":?{re.escape(file)}", "", broken[name])
     monkeypatch.setitem(globals(), "jobs", lambda: broken)
     test_every_system_test_file_runs_in_exactly_one_job()
     with pytest.raises(AssertionError):
-        test_the_slow_mention_cases_have_a_job_of_their_own()
+        test_the_mentions_job_runs_exactly_its_two_files()
+
+
+@pytest.mark.parametrize("breakage", ["back_in_the_remainder", "both_moved"])
+def test_the_check_of_the_outage_files_fails_when_they_share_a_job(breakage, monkeypatch):
+    """Both of these still run every file exactly once, so only that check can notice."""
+    real = jobs()
+    launch, turn = (f"tests/integration/test_worker_{name}_outage.py" for name in ("launch", "turn"))
+    (own,) = [name for name in worker_jobs(real) if launch in pytest_command(real[name]).split()]
+    (rest,) = [name for name in worker_jobs(real) if shell_ignored(real[name])]
+    broken = dict(real)
+    for name, separator in ((own, " "), (rest, ":")):
+        assert broken[name].count(launch) == 1, name
+        if breakage == "both_moved":
+            broken[name] = broken[name].replace(launch, f"{launch}{separator}{turn}")
+        else:
+            broken[name] = broken[name].replace(f"{launch}{separator if name == rest else ''}", "")
+    monkeypatch.setitem(globals(), "jobs", lambda: broken)
+    test_every_system_test_file_runs_in_exactly_one_job()
+    with pytest.raises(AssertionError):
+        test_the_two_long_outage_files_do_not_share_a_job()
