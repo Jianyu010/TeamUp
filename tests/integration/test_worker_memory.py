@@ -451,18 +451,21 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
 ], ids=["readable", "no_memory", "no_journal", "reserved", "reserved_no_journal"])
 def test_the_owners_rejection_needs_no_worker_history(desk, history, reserved):  # noqa: F811
     """The history only decides about approvals. ``owner_decision`` changes nothing about a rejection (#1102)."""
+    # Two chats of each sort: one rejected with the field, and one without it to compare with.
+    with desk.signed_out():  # They wait since before the sign-in, until their own next call (joining.md).
+        waiting = [desk.knock(waits=True) for _ in range(2)]
+        undecided = desk.knock(waits=True)
     with desk.client():
-        # Two chats of each sort: one rejected with the field, and one without it to compare with.
-        waiting = [desk.knock() for _ in range(2)]
+        joined = [desk.knock() for _ in range(2)]
         members = [member_without_a_kind(desk)[0] for _ in range(2)]
         vouched = [session_with_a_proof(desk) for _ in range(2)]
-        undecided = desk.knock()
     if reserved:
         desk.sql("INSERT INTO worker_installations VALUES ('ordinary')")
     if history != "readable":
         make_unreadable(desk, history)
     with desk.client():
-        for chat, twin in (waiting, members, vouched):
+        assert [desk.state(session) for session in (*waiting, undecided, *joined)] == ["pending"] * 3 + ["approved"] * 2
+        for chat, twin in (waiting, joined, members, vouched):
             answers, proofs = [], [desk.proofs()]
             for session, fields in ((twin, {}), (chat, {"owner_decision": True})):
                 answers.append(desk.decide(session, state="rejected", **fields))
