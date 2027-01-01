@@ -19,6 +19,7 @@ against a fake Server whose capability reads are scripted.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 
 from teamup_client import _coordinator
@@ -73,12 +74,31 @@ class ScriptedCapabilities(PresenceServer):
         return await super().request(method, path, token, query=query, body=body, **kwargs)
 
 
-async def confirmed_report(server, *, limit=20):
+class OpenStream(ScriptedCapabilities):
+    """The same Server with a change stream that stays open, as a bound session has it."""
+
+    async def request(self, method, path, token, *, query=None, body=None, **kwargs):
+        # The stream's drain reads the ordinary inbox first; the rig only serves the
+        # unprocessed page, and an open stream needs no events.
+        if path == "/inbox" and (query or {}).get("unprocessed") != "true":
+            return {"events": []}
+        return await super().request(method, path, token, query=query, body=body, **kwargs)
+
+    @asynccontextmanager
+    async def events(self, token):
+        async def lines():
+            await asyncio.Future()  # the stream sends nothing and stays open
+            yield ""  # never reached; keeps this an async iterator
+
+        yield lines()
+
+
+async def confirmed_report(server, *, limit=20, timeout=2.0):
     """The first heartbeat that carries ``held``; its time is returned with it."""
     count = len(server.heartbeats)
     while count < limit:
         count += 1
-        if await server.next(count) == HELD:
+        if await server.next(count, timeout=timeout) == HELD:
             return count, server.heartbeat_times[count - 1]
     raise AssertionError(f"no heartbeat carried held: {server.heartbeats[:5]}")
 
@@ -88,28 +108,31 @@ def test_a_read_that_fails_for_a_moment_is_asked_again_and_reports_held_at_once(
     and "When a retry confirms held reporting, the Client promptly sends the current report
     without waiting for the next periodic heartbeat."
 
-    The retry comes at most one heartbeat interval after the failed read. The confirmed report
-    goes out with it, so it is recorded within one interval of the confirming read.
+    The case runs the path of a real chat: the stream is open, the negotiation asks again in the
+    background, and its answer has to wake the heartbeat loop. In the product the retry interval
+    is the heartbeat interval; the case shortens only the retry interval, so a `held` report
+    inside twenty seconds can only be the prompt one. The case of the rate holds that both are
+    the same number.
     """
-    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", INTERVAL)
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 60)
 
     async def run():
-        server = ScriptedCapabilities(failures=1)
+        server = OpenStream(failures=1)
         driver = FakeQueue()
         async with console(tmp_path / "notices", server, driver) as (built, session):
             await held_slot(built, session, driver)
             session.presence_ready.set()
-            worker = asyncio.create_task(built._publish_presence(BINDING, session))
+            built.delivery.capability_retry_interval = INTERVAL
+            watcher = asyncio.create_task(built._watch(BINDING, session))
+            presence = asyncio.create_task(built._publish_presence(BINDING, session))
             try:
                 assert await server.next(1) == NO_DRIVER, "an unconfirmed read already turned the report on"
-                _, reported_at = await confirmed_report(server)
-                assert reported_at - server.answered_at <= 2 * INTERVAL, (
-                    f"the confirmed report went out {reported_at - server.answered_at:.3f} s after the read"
-                )
+                await confirmed_report(server, timeout=20)
                 assert server.capability_reads >= 2, "the failed read was never asked again"
             finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                presence.cancel()
+                watcher.cancel()
+                await asyncio.gather(presence, watcher, return_exceptions=True)
 
     asyncio.run(run())
 
@@ -117,26 +140,27 @@ def test_a_read_that_fails_for_a_moment_is_asked_again_and_reports_held_at_once(
 def test_an_unreadable_first_answer_is_asked_again_and_reports_held_at_once(tmp_path, monkeypatch):
     """The same case with an answer that is not an error and not a capabilities object: "Only a
     clear answer settles support for that connection", so the Client asks again on the same
-    connection and then sends the confirmed report at once."""
-    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", INTERVAL)
+    connection and then sends the confirmed report at once. The stream is open, as in the case
+    before."""
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 60)
 
     async def run():
-        server = ScriptedCapabilities(answers=[["reachability_held"]])
+        server = OpenStream(answers=[["reachability_held"]])
         driver = FakeQueue()
         async with console(tmp_path / "notices", server, driver) as (built, session):
             await held_slot(built, session, driver)
             session.presence_ready.set()
-            worker = asyncio.create_task(built._publish_presence(BINDING, session))
+            built.delivery.capability_retry_interval = INTERVAL
+            watcher = asyncio.create_task(built._watch(BINDING, session))
+            presence = asyncio.create_task(built._publish_presence(BINDING, session))
             try:
                 assert await server.next(1) == NO_DRIVER, "an unreadable answer already turned the report on"
-                _, reported_at = await confirmed_report(server)
-                assert reported_at - server.answered_at <= 2 * INTERVAL, (
-                    f"the confirmed report went out {reported_at - server.answered_at:.3f} s after the read"
-                )
+                await confirmed_report(server, timeout=20)
                 assert server.capability_reads >= 2, "the unreadable answer was never asked again"
             finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                presence.cancel()
+                watcher.cancel()
+                await asyncio.gather(presence, watcher, return_exceptions=True)
 
     asyncio.run(run())
 
@@ -234,16 +258,23 @@ def test_an_answer_that_arrives_after_the_binding_changed_has_no_effect(tmp_path
     asyncio.run(run())
 
 
-def test_a_failed_read_is_not_kept_as_no_by_the_delivery_worker(tmp_path, monkeypatch):
+def test_a_failed_read_is_not_kept_as_no_by_the_delivery_worker(tmp_path):
     """"A delivery worker without a stream may retry a failed read on subsequent work, also at
     most once per heartbeat interval." Until a clear answer it adds no `wake_settlement` to the
-    inbox read; two calls inside one interval share the question."""
-    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 0.05)
+    inbox read; two calls inside one interval share the question.
+
+    The interval is the product's own; the clock of the delivery manager is moved forward
+    instead of sleeping.
+    """
 
     async def run():
         server = ScriptedCapabilities(failures=1)
         driver = FakeQueue()
         async with console(tmp_path / "notices", server, driver) as (built, session):
+            now = [1000.0]
+            built.delivery._monotonic = lambda: now[0]
+            interval = built.delivery.capability_retry_interval
+            assert interval >= 1, "the case needs the interval of the product"
             target = built.delivery._target(session)
             profile = {"wake_settlement": True, "binding_epoch": target.binding_epoch}
             await built.delivery._ensure_settlement(session, target, profile)
@@ -251,7 +282,7 @@ def test_a_failed_read_is_not_kept_as_no_by_the_delivery_worker(tmp_path, monkey
             await built.delivery._ensure_settlement(session, target, profile)
             assert built.delivery.inbox_options(session) == {}, "two calls inside one interval asked twice"
             assert server.capability_reads == 1
-            await asyncio.sleep(0.1)
+            now[0] += interval
             await built.delivery._ensure_settlement(session, target, profile)
             assert built.delivery.inbox_options(session) == {"wake_settlement": "true"}
             assert server.capability_reads == 2
