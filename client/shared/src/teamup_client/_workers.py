@@ -187,13 +187,17 @@ class Supervisor:
     def owns(self, identity):
         return identity[0] == self.install_id and identity[1] in self.owned
 
+    def ownership_pending(self, identity):
+        return identity[0] == self.install_id and not self.opened.is_set()
+
     def _schedule(self, coroutine):
         task = asyncio.create_task(coroutine)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
     @asynccontextmanager
-    async def running(self, wake_allowed, worker_actor, commands, *, deferred=False):
+    async def running(self, wake_allowed, worker_actor, commands, *, claim_leases, deferred=False):
+        self.claim_leases = claim_leases
         self.worker_actor = worker_actor
         self.commands = commands
         self.wake_allowed = wake_allowed
@@ -282,16 +286,17 @@ class Supervisor:
             pending = answers.pending(db)
             claims = {worker.session for worker, _ in self._restorable(report=False)}
             db.execute("PRAGMA busy_timeout = 5000")
+            # No await between claiming sessions, replacing stale leases and
+            # releasing delivery, including after a deferred journal open.
+            self.owned.update(claims, self.ending)
+            self.claim_leases(self.install_id)
         except (sqlite3.Error, LocalError, OSError, ValueError) as exc:
+            self.owned.clear()
             stack.close()
             if _locked(exc):
                 return False
             raise
 
-        # A managed worker has no standalone driver. Publish all local claims
-        # before wake_allowed can be asked, even after a deferred journal open.
-        self.owned.update(claims)
-        self.owned.update(self.ending)
         self.opened.set()
         self.enabled = True
         self._schedule(self._monitor_policy())
