@@ -7,19 +7,18 @@ permissions:
   contents: read
 jobs:
   repeat:
-    name: ${{ matrix.side }} · ${{ matrix.load }}
+    name: after · ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        side: [before, after]
-        load: [quiet, busy, busy-2]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: ${{ matrix.side == 'before' && '6f95406d6b0ac2739688d3baa9053732a18e6e8c' || '2d6494e545ae86350a444d5107dd4dace6e2f7a7' }}
+          ref: 2d6494e545ae86350a444d5107dd4dace6e2f7a7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -27,7 +26,7 @@ jobs:
       - run: uv sync --frozen --all-packages
       - name: Repeat the case
         env:
-          LOAD: ${{ matrix.load }}
+          LOAD: quiet
         run: |
           mkdir -p "$RUNNER_TEMP/plug"
           cat > "$RUNNER_TEMP/plug/dump_lab.py" <<'PY'
@@ -37,6 +36,11 @@ jobs:
           def clean(text):
               return re.sub(r"[A-Za-z0-9_-]{24,}", lambda m: m[0][:6] + "~", str(text))
 
+          @pytest.fixture(autouse=True, scope="session")
+          def _tell_where_it_stalls():
+              import dump_stall  # noqa: F401
+              yield
+
           @pytest.hookimpl(hookwrapper=True)
           def pytest_runtest_makereport(item, call):
               yield
@@ -45,8 +49,8 @@ jobs:
                   return
               for log in sorted(lab.root.glob("*.log")):
                   print("DUMP LOG", log.name)
-                  for line in log.read_text(errors="replace").splitlines()[-60:]:
-                      print("DUMP  ", clean(line)[:400])
+                  for line in log.read_text(errors="replace").splitlines()[-90:]:
+                      print("DUMP  ", clean(line)[:700])
               for path in sorted(lab.root.rglob("*.sqlite3")):
                   db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
                   for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
@@ -57,15 +61,33 @@ jobs:
                       for row in db.execute(f"SELECT {','.join(keep)} FROM {table} ORDER BY rowid DESC LIMIT 12"):
                           print("DUMP", path.name, table, clean(dict(zip(keep, row)))[:500])
           PY
+          cat > "$RUNNER_TEMP/plug/dump_stall.py" <<'PY'
+          import test_worker_notice_recovery as recovery
+          recovery._IMPATIENT += """
+          import gc, threading, time, traceback
+          def _stall():
+              time.sleep(16)
+              for loop in [o for o in gc.get_objects() if isinstance(o, asyncio.BaseEventLoop) and o.is_running()]:
+                  for task in asyncio.all_tasks(loop):
+                      chain, coro = [], task.get_coro()
+                      while coro is not None:
+                          frame = getattr(coro, "cr_frame", None) or getattr(coro, "ag_frame", None)
+                          if frame is not None:
+                              chain.append(frame.f_code.co_filename.rsplit("/", 1)[-1] + ":" + str(frame.f_lineno) + ":" + frame.f_code.co_name)
+                          coro = getattr(coro, "cr_await", None)
+                      print("STALL " + " > ".join(chain), file=sys.stderr, flush=True)
+          threading.Thread(target=_stall, daemon=True).start()
+          """
+          PY
           if [ "$LOAD" != quiet ]; then
             for _ in 1 2 3 4 5 6; do (timeout 840 python -c "while True: pass" &) ; done
           fi
-          ok=0 bad=0 end=$((SECONDS + 780))
+          ok=0 bad=0 end=$((SECONDS + 660))
           while [ $SECONDS -lt $end ]; do
             if PYTHONPATH="$RUNNER_TEMP/plug" uv run --no-sync python -m pytest -q -p dump_lab --durations=1 \
               "tests/integration/test_worker_board_acknowledgement.py" -k "restarted" > "$RUNNER_TEMP/out" 2>&1
             then ok=$((ok + 1)); grep -E "s call" "$RUNNER_TEMP/out" || true
-            else bad=$((bad + 1)); echo "FAILED number $bad"; grep -E "DUMP|^E  |^FAILED|passed|failed" "$RUNNER_TEMP/out" || tail -40 "$RUNNER_TEMP/out"; fi
+            else bad=$((bad + 1)); echo "FAILED number $bad"; grep -E "DUMP|^E  |^FAILED|passed|failed" "$RUNNER_TEMP/out" || tail -40 "$RUNNER_TEMP/out"; break; fi
           done
           echo "RESULT ok=$ok bad=$bad"
           [ "$bad" = 0 ]
