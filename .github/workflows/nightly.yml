@@ -81,7 +81,7 @@ jobs:
         run: |
           for attempt in 1 2; do
             echo "Preparing Chromium (attempt $attempt of 2)"
-            timeout -k 10s 270s bash -ec '
+            timeout --kill-after=10s 270s bash -ec '
               uv pip install --python .venv/bin/python playwright==1.65.2
               .venv/bin/python -m playwright install --with-deps --only-shell chromium
             ' && exit 0
@@ -439,7 +439,7 @@ jobs:
         run: |
           for attempt in 1 2; do
             echo "Preparing Chromium (attempt $attempt of 2)"
-            timeout -k 10s 270s bash -ec '
+            timeout --kill-after=10s 270s bash -ec '
               uv pip install --python .venv/bin/python playwright==1.65.2
               .venv/bin/python -m playwright install --with-deps --only-shell chromium
             ' && exit 0
