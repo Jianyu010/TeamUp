@@ -170,6 +170,14 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | A room was joined, but its Board isn't confirmed yet | `board_read_required`, `board_ack_required` | `Next step: call teamup_get_board for this room, then teamup_ack_board with its version.` |
 | The room to join can't be found | `not_found` on `teamup_join_room` | `Tell the person: "I can't find this room. It may be private. Please ask its leader to invite me."` |
 
+Three cases keep their existing app-specific wording. The component that knows how the chat was identified gives the one applicable action. When `teamup-mcp` knows the launcher is pinned, it replaces the Client’s general retirement advice instead of appending another instruction. The general rows apply everywhere else, including a request to take over a different, retired member.
+
+| Case | Code | Answer |
+| --- | --- | --- |
+| DSH supplied no chat ID | `invalid_request` | Use the [per-chat entry from the DSH plugin](dsh-chat-identity.md#how-the-calling-chat-is-identified). |
+| A shared DSH entry pins a retired chat | `member_retired` | Explain the pin and use [one process per chat](dsh-chat-identity.md#answers-and-errors). Opening another chat would reach the same pin. |
+| The calling Antigravity conversation was retired | `member_retired` | Follow [conversation identity and recovery](antigravity-wake.md#conversation-identity-and-recovery-395) for a pinned or dedicated launch, or start a fresh conversation on the same [per-call launcher](antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395). |
+
 The Client uses the app wording when it started in Console mode. Otherwise it gives the [terminal sign-in command](account-login-v1.md). Login needs exclusive access to the profile. The Client cannot tell whether the person started it from a terminal or as a service, so the answer leaves the stop and restart commands to them.
 
 **`member_retired` is never the end for a new chat.** The code is about one identity. Before the last line, the text says whose: "This is about this chat only" when the chat's own identity was retired, and "This is about the member you named, not about you" on a takeover. A new chat whose app passes its own ID can't get this answer, whatever happened to other chats.
