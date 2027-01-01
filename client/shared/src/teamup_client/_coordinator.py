@@ -13,6 +13,7 @@ from . import _hidden_rooms
 from ._antigravity_tickets import Tickets
 from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession, expected_actor, require_expected_actor
+from ._delivery import DEFAULT_PRESENCE_INTERVAL
 from ._ipc_operations import (
     IDENTITY,
     MINT_TICKET,
@@ -26,7 +27,7 @@ from ._protocol import is_integer
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
 
-PRESENCE_INTERVAL = 15
+PRESENCE_INTERVAL = DEFAULT_PRESENCE_INTERVAL
 # Spacing between early heartbeats sent because the reachability report changed.
 REACHABILITY_RENEWAL_SPACING = 1
 MEMBER_REJECTION_RETRY_SECONDS = 5
@@ -45,6 +46,7 @@ class Coordinator:
         self._tickets = Tickets()
         self.secure_private = bindings.secure_private
         self.delivery = delivery
+        self.delivery.capability_retry_interval = PRESENCE_INTERVAL
         self.inbox = inbox
         self.lifecycle = lifecycle
         self._sessions = bindings.sessions
