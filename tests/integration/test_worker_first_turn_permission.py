@@ -5,14 +5,12 @@ worker whose first turn has not started gets the permission again on every resum
 epoch is already saved. A worker whose first turn has started keeps a permission that the owner
 changed.
 
-The relay in front of the Server ends the Client at three points of a worker's start: after the
-Server registered the member, after the member and its epoch are in the journal, and after the
-permission is in the Client's own store. The owner's set_wake has no request of its own, so the
-last two points are the first request that follows that state of the Client's files. Where the
-permission is set before the save, the second and the third point are the same state. Where the
-save comes first, the second point ends the Client between the save and the permission only when
-a request of another task arrives in between; a saved member without the permission is staged
-without that gap in the case of the set_wake that fails once.
+The three stops end the Client's own process at a chosen step of a worker's start: right after
+the Server answered the registration, right after the journal saved the member and its epoch, and
+right after the owner's set_wake returned. Where the permission is set before the save, the second
+stop ends the Client after both steps and the third between them. Where the save comes first, the
+second ends it between the save and the permission. The case of the set_wake that fails once
+stages a saved member without the permission while the Client keeps running.
 """
 
 import asyncio
@@ -20,14 +18,17 @@ import json
 import os
 import signal
 import sqlite3
+import subprocess
+import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from teamup_client._config import owner_key
 from teamup_client.ipc import call
+from test_loop import client_is_ready, wait_for_start
 from test_member_origin_approval import _Relay, posix_workers, worker_desk  # noqa: F401 - the fixture
 from test_worker_client_loss import (
     client,
@@ -39,11 +40,121 @@ from test_worker_client_loss import (
 )
 from test_worker_client_loss import lab as _lab_fixture
 
+from tests._env import minimal_env
+from tests._source import CLIENT_PYTHONPATH
+
 lab = _lab_fixture
 
 ENROLL = ("POST", "/v1/account/members")
-HOOK = {"pid": None, "after": None, "lab": None, "enrolled": None, "failed_once": None}
+HOOK = {"lab": None, "enrolled": None, "failed_once": None}
 _forward = _Relay._forward
+
+_STOPS = '''
+import importlib.abc
+import importlib.util
+import os
+import signal
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+STOP = (Path(__file__).parent / "stop").read_text().strip()
+
+
+class Journal:
+    """The supervisor's journal; it ends the process right after the member was saved."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def execute(self, sql, *args):
+        cursor = self._db.execute(sql, *args)
+        if STOP == "after saving" and sql.startswith("UPDATE launches SET member="):
+            os.kill(os.getpid(), signal.SIGKILL)
+        return cursor
+
+
+def patch(module):
+    supervisor = module.Supervisor
+    child, owner, running = supervisor._child, supervisor._owner, supervisor.running
+
+    @asynccontextmanager
+    async def _running(self, wake_allowed):
+        async with running(self, wake_allowed):
+            self.db = Journal(self.db)
+            yield
+
+    async def _child(self, worker, method, **params):
+        result = await child(self, worker, method, **params)
+        if STOP == "after register" and method == "register":
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+    async def _owner(self, method, **params):
+        result = await owner(self, method, **params)
+        if STOP == "after set_wake" and method == "set_wake":
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+    supervisor.running, supervisor._child, supervisor._owner = _running, _child, _owner
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    """Patch the supervisor right after its module was imported."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "teamup_client._workers":
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(fullname)
+        loader = spec.loader
+
+        class Loader(importlib.abc.Loader):
+            def create_module(self, spec):
+                return loader.create_module(spec)
+
+            def exec_module(self, module):
+                loader.exec_module(module)
+                patch(module)
+
+        spec.loader = Loader()
+        return spec
+
+
+sys.meta_path.insert(0, Finder())
+'''
+
+
+@contextmanager
+def client_that_ends_at(lab, name, stop):
+    """A Client whose process ends by itself at a chosen step of the worker's start."""
+    hook = lab.root / "stops"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(_STOPS)
+    (hook / "stop").write_text(stop)
+    log = lab.root / (name + ".log")
+    source = str(hook) + os.pathsep + CLIENT_PYTHONPATH
+    with log.open("wb") as output:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "teamup_client.main", "serve", "--config", lab.dev.config_path,
+             "--worker-policy", lab.policy],
+            env=minimal_env({"PYTHONPATH": source}, home=lab.dev.config_path.parent),
+            start_new_session=True, stdout=output, stderr=output,
+        )
+        try:
+            wait_for_start(lambda: client_is_ready(lab.dev.socket_path) and '"ready"' in log.read_text(), child)
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
 
 
 def _rows(path, statement, parameters=()):
@@ -64,14 +175,6 @@ def launch(lab):
     found = _rows(journal_path(lab), "SELECT session, member, epoch, room_id, state FROM launches")
     assert len(found) == 1, found
     return found[0]
-
-
-def saved(lab):
-    """Whether the journal holds the member and its epoch."""
-    try:
-        return bool(_rows(journal_path(lab), "SELECT 1 FROM launches WHERE member IS NOT NULL AND epoch IS NOT NULL"))
-    except sqlite3.Error:
-        return False
 
 
 def members_of(lab, session):
@@ -127,11 +230,6 @@ def allow_the_permission(lab):
 
 
 def _hooked(self):
-    if HOOK["after"] is not None and HOOK["after"]():
-        HOOK["after"] = None
-        os.kill(HOOK["pid"], signal.SIGKILL)
-        self.close_connection = True
-        return
     if HOOK["lab"] is not None and (self.command, self.path.partition("?")[0]) == ENROLL:
         # The Server registers the worker now: from here on its permission fails.
         lab, HOOK["lab"], HOOK["enrolled"] = HOOK["lab"], None, time.monotonic()
@@ -157,22 +255,21 @@ def assert_one_member_with_the_permission_and_a_first_turn(lab):
 
 @posix_workers
 @pytest.mark.parametrize("point", ["after register", "after saving", "after set_wake"])
-def test_a_client_that_ends_during_the_start_leaves_one_member_and_runs_the_first_turn(worker_desk, point):  # noqa: F811
-    lab = worker_desk.lab
+def test_a_client_that_ends_during_the_start_leaves_one_member_and_runs_the_first_turn(lab, point):
     home = lab.root / "dsh"
     (home / "hold").write_text("0")
-    with client(lab, "before") as proc:
-        HOOK["pid"] = proc.pid
-        if point == "after register":
-            # The Server has registered the member; the Client ends before it sees the answer.
-            worker_desk.relay.edits[ENROLL] = lambda body: (os.kill(proc.pid, signal.SIGKILL), body)[1]
-        else:
-            HOOK["after"] = (lambda: saved(lab)) if point == "after saving" else (lambda: permitted(lab))
+    with client_that_ends_at(lab, "before", point) as proc:
         lab.create("dsh")
-        proc.wait(timeout=30)
-        assert proc.poll() is not None, "the Client was not ended at its point"
-    worker_desk.relay.edits.clear()
-    HOOK["after"] = None
+        assert proc.wait(timeout=30) == -signal.SIGKILL, "the Client was not ended at its point"
+        # Where the Client ended: the Server has the member in every case.
+        session, member, epoch, room, state = launch(lab)
+        assert len(members_of(lab, session)) == 1, "the Server did not register the member"
+        if point == "after register":
+            assert member is None and not permitted(lab), "the Client ended after more than the register"
+        elif point == "after saving":
+            assert member is not None and epoch is not None, "the Client ended before the save"
+        else:
+            assert permitted(lab), "the Client ended before set_wake"
     with client(lab, "after"):
         assert_one_member_with_the_permission_and_a_first_turn(lab)
 
