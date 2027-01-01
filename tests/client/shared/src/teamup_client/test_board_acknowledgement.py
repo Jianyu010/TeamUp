@@ -164,6 +164,31 @@ def test_a_confirmed_acknowledgement_is_not_sent_again_while_its_result_waits(tm
     assert len(server.operations()) == 1, "a confirmed acknowledgement was sent again"
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same Client", "Client restarted"])
+@pytest.mark.parametrize("ending", ["restored", "joined again"])
+def test_a_confirmed_acknowledgement_that_no_longer_counts_gives_way(tmp_path, ending, restart):
+    """Nobody received its result, and the Server asks for the acknowledgement again (#1071)."""
+    server = GatedServer()
+    server.revoke_after_commit = True
+    with open_room_store(tmp_path / "client.sock") as store:
+        assert refused(acknowledge, server, store).code == "command_result_unavailable"
+        server.valid_binding, server.revoke_after_commit, server.acknowledged = True, False, False
+        if ending == "restored":
+            server.generation = "generation-2"
+        else:
+            server.membership = "2" * 32
+        try:
+            acknowledge(server, store)
+        except ClientError as error:  # It may still report the old result, but not advise against a new try.
+            advice = told(error, "teamup_ack_board").lower()
+            assert "do not resend" not in advice, advice
+        if not restart:
+            assert_free(server, store)
+    if restart:
+        with open_room_store(tmp_path / "client.sock") as store:
+            assert_free(server, store)
+
+
 @pytest.mark.parametrize("lost_access", ["refused", "no longer in the room"])
 def test_without_access_a_new_attempt_gets_the_answer_of_the_server(tmp_path, lost_access):
     server = GatedServer()
