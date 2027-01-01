@@ -13,9 +13,12 @@ timer" cannot be seen from outside a Client process, and nothing here asserts th
 Rows 1 and 3 need only a normally started Client and are in test_worker_manager_step1.py; row 4
 is native Windows and is in test_worker_manager_step1_windows.py.
 
-Two cases of #1120 are here as well. "Seeing the manager": a Client with --worker-policy and one
-running turn answers running_turns 1, and 0 again after the turn. "Bounded waits": a Client that
-takes the connection and never answers gives no count of zero.
+Four cases of #1120 are here as well. "Seeing the manager": a Client with --worker-policy and one
+running turn answers running_turns 1, and 0 again after the turn; a turn whose process has ended
+while its row stays in the journal is not counted; a Client that runs but can't read the number,
+because another connection holds its worker journal, says so and shows no count until the lock is
+released. "Bounded waits": a Client that takes the connection and never answers gives no count of
+zero.
 
 The harness is the isolated Client and Server of test_worker_client_loss. Its fixture runs a
 Client only around ``workers authorize`` and stops it when that block ends; the test here then
@@ -179,3 +182,27 @@ def test_a_turn_whose_process_has_ended_is_not_counted(lab):
     with client(lab, "after", offline=True):
         assert running_processes(lab) == 1, "the row of the ended turn is gone"
         assert workers_status(lab)["running_turns"] == 0, "a turn whose process has ended was counted"
+
+
+def test_a_client_that_cannot_read_the_number_gives_no_count_until_it_can(lab):
+    """#1120, "Seeing the manager": a Client that runs but can't read the number, because
+    another connection holds its worker journal. The command says worker_manager_unavailable
+    and shows no count; after the lock is released the number is there again."""
+    home = lab.root / "dsh"
+    (home / "hold").write_text("2")  # the first turn stays inside its harness
+    with client(lab, "policy"):
+        lab.create("dsh")
+        held(home)
+        assert workers_status(lab)["running_turns"] == 1
+        journal = str(lab.dev.socket_path) + ".workers.sqlite3"
+        with closing(sqlite3.connect(journal, autocommit=True, timeout=10)) as other:
+            other.execute("BEGIN EXCLUSIVE")
+            try:
+                result = run_workers_status(lab)
+            finally:
+                other.execute("ROLLBACK")
+        assert result.returncode != 0, f"the command answered: {result.stdout}"
+        assert "running_turns" not in result.stdout, result.stdout
+        error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+        assert error["code"] == "worker_manager_unavailable", error
+        assert workers_status(lab)["running_turns"] == 1, "the number did not come back"
