@@ -169,7 +169,11 @@ npm start
 1. 在同一个工具里新开一个聊天，TeamUp 的 MCP 配置沿用第一个聊天的那一条。用通常的做法（[3.1](#31-通常的做法每种工具一个安装密钥)）时，工具会带上这个新聊天自己的会话 ID。
 2. 让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
 
-即使设置了 `auto_approve: false`，新聊天也会自动加入。启用注册钩子后，指定文件夹中的聊天会在启动时注册。用 `teamup-client sessions --config PATH` 查看会话。如需移除某个聊天，请用实际配置路径和列表中的两个标识替换占位符，运行 `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID`。
+即使设置了 `auto_approve: false`，新聊天也会自动加入。启用注册钩子后，指定文件夹中的聊天会在启动时注册。
+
+**Workspace** 的 **My sessions** 列出所有已加入的聊天。对于自己加入的聊天，会显示它是自己加入的以及加入时间、所属应用、注册后的成员名称和职责，以及所在文件夹；文件夹未知时会显示文件夹未知。上次打开列表之后加入的聊天排在最前面并标记 **New**，数量显示在菜单的 **Workspace** 旁边。打开列表后数字清零。
+
+如需移除某个聊天，请在该行选择 **Remove** 并回答确认问题，或用实际配置路径和 `teamup-client sessions --config PATH` 列表中的两个标识替换占位符，运行 `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID`。该聊天的访问立即结束，它的成员会被释放，仍归本账号所有。被移除的聊天不会自行回来，只有运行 `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID` 才能恢复。同一个应用新开的聊天照常加入。
 
 每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
 
