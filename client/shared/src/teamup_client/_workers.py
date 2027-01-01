@@ -52,6 +52,8 @@ def _log(state, number=None, error=None):
         entry["task_number"] = number
     if type(error) is ValueError and error.args == ("Worker turn was not started",):
         entry["reason"] = "Worker turn was not started"
+    elif isinstance(error, _HandoffRefused):
+        entry["reason"] = "ValueError"
     elif error is not None:
         entry["reason"] = error.code if isinstance(error, ClientError) else type(error).__name__
     print(json.dumps(entry), file=sys.stderr, flush=True)
@@ -100,9 +102,13 @@ async def clean_answers(socket, commands, *, defer_locked=False, retrying=False)
     return False
 
 
+class _HandoffRefused(ValueError):
+    """A check returned a negative answer, as distinct from an unreadable response."""
+
+
 def _require(condition):
     if not condition:
-        raise ValueError("Worker handoff refused")
+        raise _HandoffRefused("Worker handoff refused")
 
 
 class _AdmissionBoardChanged(Exception):
@@ -174,6 +180,7 @@ class Supervisor:
         self.restored_once = False
         self.enabled = False
         self.revoked = False
+        self.policy_withdrawn = False
         self.approvals = None
         self.sharing = None
 
@@ -689,6 +696,7 @@ class Supervisor:
                 # clears its record once its group is stopped, so that no
                 # interruption is reported at the next start.
                 self.revoked = True
+                self.policy_withdrawn = isinstance(exc, (FileNotFoundError, ValueError))
                 for task in self.tasks - {asyncio.current_task()}:
                     task.cancel()
                 # Revocation also ends turns still waiting to acquire their lock.
@@ -1272,7 +1280,7 @@ class Supervisor:
         pending = self.pending_message(identity, local["member_id"], self.room)
         if not pending:
             return
-        task = pending.get("client_message_id", "").removeprefix("worker-")
+        task = pending.fields.get("client_message_id", "").removeprefix("worker-")
         if not is_uuid(task):
             return
         row = self.db.execute("""
@@ -1294,10 +1302,10 @@ class Supervisor:
         # whether the notice is open, and a real answer can have the same key.
         if not pending:
             return
-        event = pending.get("wake_event_id")
+        original = pending.fields
+        event = original.get("wake_event_id")
         if event is not None and (controller or not is_integer(event, 1)):
             return
-        original = {k: v for k, v in pending.items() if k not in ("membership_id", "expected_board_version")}
         if original != self._notice_fields(worker, event, controller):
             return
         self.recovering[worker.task] = asyncio.Event()
@@ -1316,9 +1324,23 @@ class Supervisor:
             **({"wake_event_id": event} if event else {}),
         }
 
+    async def _close_notice(self, worker, fields, controller):
+        if controller:
+            local = self.policy.controller
+            identity = local["harness_instance_id"], local["session_key"]
+            sender = local["member_id"]
+        else:
+            identity = self.install_id, worker.session
+            sender = worker.member
+        pending = self.pending_message(identity, sender, self.room)
+        if pending and pending.fields == fields:
+            await pending.close()
+
     async def _unanswered(self, worker, event, *, controller=False):
         """Report an expired turn once under its original answer key."""
         lead = self._lead(worker)
+        fields = self._notice_fields(worker, event, controller)
+        denied = False
 
         async def call_as_sender(method, **params):
             if controller:
@@ -1339,11 +1361,14 @@ class Supervisor:
                         await self._check_authority(worker.consent)
                         sender = self.policy.controller["member_id"]
                     else:
-                        _require(self._permitted(worker))
                         await self._check_worker(worker)
+                        _require(self._permitted(worker))
                         sender = worker.member
                     roster = await self._controller("list_room_members", room_id=self.room)
-                    _require(membership(roster, sender) and membership(roster, lead))
+                    members = {row["member_id"] for row in roster["members"]}
+                    _require(sender in members and lead in members)
+                    membership(roster, sender)
+                    membership(roster, lead)
                     current = await call_as_sender("get_task", room_id=self.room, task_id=worker.task)
                     _require(current["task_id"] == worker.task and current["room_id"] == self.room
                              and current["title"].startswith(self._prefix(worker.kind))
@@ -1352,7 +1377,7 @@ class Supervisor:
                              and (controller or worker.member in current["participant_member_ids"]))
                     sending = True
                     await call_as_sender(
-                        "send_message", room_id=self.room, **self._notice_fields(worker, event, controller),
+                        "send_message", room_id=self.room, **fields,
                     )
                 except ClientError as exc:
                     if _closed_unknown(exc):
@@ -1360,20 +1385,36 @@ class Supervisor:
                     elif sending and exc.code == "command_result_unavailable":
                         # The queue has the receipt even though it cannot return the message.
                         _log("unanswered_told", worker.number, exc)
-                    elif _retry_notice(exc, sending):
-                        # Revalidate and retry only this notice with its original key, so
-                        # later replies cannot overtake an unresolved send.
+                    elif exc.code in {
+                        "forbidden", "not_found", "membership_changed", "room_archived",
+                        "member_retired", "member_identity_changed",
+                    } or (not sending and self.sharing and exc.code == "conflict"):
+                        denied = True
+                        _log("unanswered_refused", worker.number, exc)
+                    elif not sending or exc.code in {
+                        "unavailable", "not_sent", "outcome_unknown", "command_not_sent",
+                        "command_outcome_unknown", "command_pending",
+                    }:
                         await asyncio.sleep(30)
                         continue
                     else:
-                        # A final refusal ends the attempts.
                         _log("unanswered_not_sent", worker.number, exc)
-                except _FAILURES as exc:
-                    _log("unanswered_not_sent", worker.number, exc)
+                except _HandoffRefused as exc:
+                    denied = True
+                    _log("unanswered_refused", worker.number, exc)
+                except _FAILURES:
+                    # A failed read does not establish loss of authority.
+                    await asyncio.sleep(30)
+                    continue
                 else:
                     _log("unanswered_told", worker.number)
                 break
         finally:
+            if denied or self.policy_withdrawn:
+                try:
+                    await self._close_notice(worker, fields, controller)
+                except _FAILURES as exc:
+                    _log("unanswered_close_failed", worker.number, exc)
             # Later answers for that task waited for this notice; nothing else holds them.
             if self.recovering.get(worker.task) is recovery:
                 del self.recovering[worker.task]
