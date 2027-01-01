@@ -556,14 +556,14 @@ def release(lab, kind="dsh"):
     (lab.root / kind / "gate").unlink()
 
 
-def later(lab, task, name, kind="dsh"):
+def later(lab, task, name, kind="dsh", timeout=30):
     """The same for the answer to a new mention. Returns its event."""
     home = lab.root / kind
     (home / "waiting").unlink(missing_ok=True)
     (home / "gate").write_text(str(turns(home) + 1))
     before = set(marks(lab, task))
     mention(lab, launched(lab, task)["member"], name)
-    wait_until(lambda: (home / "waiting").exists(), 30)
+    wait_until(lambda: (home / "waiting").exists(), timeout)
     (event,) = set(marks(lab, task)) - before
     return event
 
@@ -580,6 +580,26 @@ def pending_answer(lab, turn):
     return task, f"wake-{event}", "SECOND"
 
 
+def after_board_ack(relay):
+    """A match for the worker's read of the room's metadata after it acknowledged the Board.
+
+    The acknowledgement reads the same metadata first, so the match follows the requests from the
+    moment it is installed: the first read belongs to the acknowledgement, the one after that
+    request is the answer's own.
+    """
+    state = {"acknowledged": False}
+
+    def match(seen):
+        if not relay.by_worker(seen):
+            return False
+        if seen.method == "POST" and (seen.kind == "acknowledge_board"
+                                      or seen.path.partition("?")[0].endswith("/board/ack")):
+            state["acknowledged"] = True
+            return False
+        return state["acknowledged"] and seen.reads(r"/rooms\?include_membership=\w+")
+    return match
+
+
 def unsent(lab, relay):
     """A finished answer that is saved and provably never left: nobody listened any more."""
     task = finished(lab)
@@ -589,11 +609,14 @@ def unsent(lab, relay):
         relay.down(keep=handler)
         handler.give(seen, seen.status, body)
 
-    # The queue reads the rooms last, right before it sends.
-    relay.on(lambda seen: relay.by_worker(seen) and seen.reads(r"/rooms\?include_membership=\w+"), leave)
+    # The acknowledgement of the Board reads the room's metadata first; the answer's own read
+    # of it comes after that request (docs/modules/managed-workers.md, "Send").
+    relay.on(after_board_ack(relay), leave)
     release(lab)
-    wait_until(lambda: relay.http is None and drafts(lab), 30)
-    wait_until(lambda: [attempts for _, attempts in drafts(lab)] == [0])
+    wait_for(lambda: relay.http is None and drafts(lab),
+             "the Server was not taken away at the answer's own read of the room", 30)
+    wait_for(lambda: [attempts for _, attempts in drafts(lab)] == [0],
+             "the queue's draft of the answer was dispatched", 15)
     assert relay.answers() == []
     return task
 
@@ -657,10 +680,23 @@ def mark_log(lab, name):
     return len((lab.root / f"{name}.log").read_text(errors="replace").splitlines())
 
 
-def new_lines_for(lab, task, name, mark):
-    """The lines a Client has written since ``mark`` that name this task by number."""
-    return [line for line in (lab.root / f"{name}.log").read_text(errors="replace").splitlines()[mark:]
-            if re.search(rf"(?<!\d){task['task_number']}(?!\d)", line)]
+def answer_lines(lab, task, name, mark):
+    """The lines a Client has written since ``mark`` that are about this task's answer.
+
+    The contract does not name the line, so a line counts when its state is about the answer
+    (``answer_discarded`` and the like). A line about anything else is none of a case's business.
+    """
+    found = []
+    for line in (lab.root / f"{name}.log").read_text(errors="replace").splitlines()[mark:]:
+        if '"worker_supervisor"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("task_number") == task["task_number"] and "answer" in str(row.get("worker_supervisor")):
+            found.append(line)
+    return found
 
 
 def assert_one_operation(posts):

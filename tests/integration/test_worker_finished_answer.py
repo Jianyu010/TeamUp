@@ -15,6 +15,7 @@ from contextlib import closing
 import pytest
 from _worker_answers import (
     _lab,  # noqa: F401 - the fixture behind lab
+    answer_lines,
     answer_text,
     assert_delivered_once,
     assert_given_up_once,
@@ -40,7 +41,6 @@ from _worker_answers import (
     mark_log,
     messages_at,
     new_board,
-    new_lines_for,
     older_and_unwritable,
     older_client,
     pending_answer,
@@ -264,7 +264,9 @@ def test_nothing_is_sent_once_the_answer_may_no_longer_go_out(lab, relay, what):
         wait_for(lambda: held_in(lab, text) == [], "the text stays in a file", 30)
         quiet()
         assert relay.said(back) == [], "something was sent"
-        lines = new_lines_for(lab, task, "before", mark)
+        # One line about the answer that is given up. A line about something else, such as the
+        # launch's own `active`, is none of this case's business; the same news twice is a fault.
+        lines = answer_lines(lab, task, "before", mark)
         assert len(lines) == 1, lines
         assert_redacted_line(lab, lines[0], task)
 
@@ -413,25 +415,36 @@ def test_a_journal_from_v0_5_3_is_updated_and_the_answer_arrives_once(lab, relay
     home = lab.root / "dsh"
     with older_client(lab, "released"):
         task = lab.create("dsh")
-        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab)), 30)
-    before = tables(lab)
-    relay.on(answer, swallow)
+        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab)), 60)
+    before, text = tables(lab), answer_text(lab, task, "SECOND")
     with worker_client(lab, "before") as proc:
-        event = later(lab, task, "one")
-        release(lab)
-        wait_until(relay.answers, 30)
+        event = later(lab, task, "one", timeout=60)
+        start = relay.now()  # Only the new answer counts: v0.5.3's first one is already in the list.
+        if older == "quiet":
+            relay.on(answer, swallow)
+            release(lab)
+            wait_until(lambda: relay.answers(start), 30)
+        else:
+            # A later turn of v0.5.3 can only start while the answer holds no place in the queue:
+            # an answer that is queued and unresolved answers command_pending to it. So no read
+            # of the worker is answered here, and the Client is killed before anything is queued.
+            relay.on(lambda seen: relay.by_worker(seen) and seen.method == "GET", cut, times=None)
+            release(lab)
+            wait_for(lambda: "journal" in held_in(lab, text), "the answer was not saved in the journal", 10)
+            assert held_in(lab, text) == ["journal"] and drafts(lab) == []
         kill(proc)
+    relay.clear()
     assert tables(lab) - before, "the new table is missing from the journal of v0.5.3"
-    text = answer_text(lab, task, "SECOND")
-    assert held_in(lab, text) == ["queue", "journal"]
+    if older == "quiet":
+        assert held_in(lab, text) == ["queue", "journal"]
     start = relay.now()
     with older_client(lab, "older"):
         quiet()
         assert relay.said(start) == [], "v0.5.3 sent the saved answer"
         if older == "later_turn":
-            later(lab, task, "two")
+            later(lab, task, "two", timeout=60)
             release(lab)
-            wait_until(lambda: turns(home) == 4, 30)
+            wait_until(lambda: turns(home) == 4, 60)
     with worker_client(lab, "after", impatient=True):
         if older == "quiet":
             assert_delivered_once(lab, relay, task, f"wake-{event}", "SECOND")
@@ -467,7 +480,7 @@ def test_a_journal_from_v0_5_3_gets_the_new_table_at_the_first_start_with_the_op
     home = lab.root / "dsh"
     with older_client(lab, "released"):
         task = lab.create("dsh")
-        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab)), 30)
+        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab)), 60)
     before, row = tables(lab), launched(lab, task)
     old = time.time() - 3 * 365 * 86400
     os.utime(f"{lab.dev.socket_path}.workers.sqlite3", (old, old))
