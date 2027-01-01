@@ -198,28 +198,65 @@ def test_nothing_the_step_started_runs_on(tmp_path, pid_file, session, then):
     assert step.may_measure
 
 
+# Starts a process through a launcher that ends at once, as the desktop launcher starts a Client.
+ORPHAN = """
+import os, signal, subprocess, sys, time
+def orphan(seconds):
+    code = (
+        "import subprocess, sys; print(subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(%s)'], "
+        "stdout=subprocess.DEVNULL, start_new_session=True).pid)" % seconds
+    )
+    return int(subprocess.check_output([sys.executable, "-c", code]))
+def there(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+"""
+
+
 @linux_only
 def test_an_orphan_that_ends_during_the_step_is_gone_at_once(tmp_path):
-    """The step adopts Clients whose launcher has ended. A case stops such a Client and checks that its
-    ID is gone; until the step collects it, it still looks like a running one."""
-    code = (
-        "import os, subprocess, sys, time\n"
-        "launcher = 'import subprocess, sys; "
-        "print(subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(0.5)\"], "
-        "stdout=subprocess.DEVNULL, start_new_session=True).pid)'\n"
-        "pid = int(subprocess.check_output([sys.executable, '-c', launcher]))\n"
-        f"deadline = time.monotonic() + {PROCESS_START_TIMEOUT}\n"
-        "while time.monotonic() < deadline:\n"
-        "    try:\n"
-        "        os.kill(pid, 0)\n"
-        "    except ProcessLookupError:\n"
-        "        sys.exit(7)\n"
-        "    time.sleep(0.05)\n"
-        "sys.exit('the orphan ended, but its ID still exists')\n"
-    )
-    step = Step(tmp_path, [sys.executable, "-c", code], limit=3 * PROCESS_START_TIMEOUT)
-    assert step.returncode == 7, step.log  # Also: collecting an orphan never replaces the command's own code.
+    """The step adopts Clients whose launcher has ended. Cases stop such a Client and check that its ID is
+    gone. Until the step collects it, it still looks like a running one. Three end at once here, and none
+    of them may replace the command's own exit code."""
+    command = ORPHAN + f"""
+pids = [orphan({SLEEP}) for _ in range(3)]
+for pid in pids:
+    os.kill(pid, signal.SIGTERM)
+deadline = time.monotonic() + 5  # a second or two, and some room for a busy machine
+while any(map(there, pids)):
+    if time.monotonic() > deadline:
+        sys.exit("the orphans ended, but their IDs still exist")
+    time.sleep(0.05)
+sys.exit(7)
+"""
+    step = Step(tmp_path, [sys.executable, "-c", command], limit=3 * PROCESS_START_TIMEOUT)
+    assert step.returncode == 7, step.log
     assert step.rows == []
+    assert step.may_measure
+
+
+@linux_only
+def test_a_command_ended_by_a_signal_is_not_a_success(tmp_path):
+    """Also when an orphan ended well just before it."""
+    command = ORPHAN + "orphan(0)\ntime.sleep(0.5)\nos.kill(os.getpid(), signal.SIGKILL)\n"
+    step = Step(tmp_path, [sys.executable, "-c", command], limit=3 * PROCESS_START_TIMEOUT)
+    assert step.returncode not in (0, 124), step.log
+    assert step.rows == []
+    assert step.may_measure
+
+
+@linux_only
+def test_orphans_that_keep_ending_do_not_move_the_limit(tmp_path):
+    command = ORPHAN + "while True:\n    orphan(0)\n"
+    start = time.monotonic()
+    step = Step(tmp_path, [sys.executable, "-c", command], limit=3)
+    assert step.returncode == 124, step.log
+    assert time.monotonic() - start < 3 + PROCESS_START_TIMEOUT
+    assert [row["id"] for row in step.rows] == ["scenarios-step"]
     assert step.may_measure
 
 
