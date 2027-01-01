@@ -107,7 +107,8 @@ def _listen(port, patience=5):
     deadline = time.monotonic() + patience
     while True:
         try:
-            return socket.create_server(("127.0.0.1", port))
+            # A Client start opens many connections at once; a backlog of 5 loses the excess.
+            return socket.create_server(("127.0.0.1", port), backlog=128)
         except OSError as error:
             if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
                 raise
