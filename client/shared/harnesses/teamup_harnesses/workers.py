@@ -10,7 +10,7 @@ import sys
 from contextlib import closing, suppress
 from pathlib import Path
 
-from .keeper import ended, proves
+from .keeper import ended, proves, runs
 
 _OUTPUT_LIMIT = 8 * 1024 * 1024
 _DRAIN_SECONDS = 0.5
@@ -253,3 +253,4 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
 # The Supervisor's second check uses the keeper's proof. It reaches it through
 # this function, because the Client package may not import the harness package.
 run_turn.proves = proves  # type: ignore[attr-defined]
+run_turn.runs = runs  # type: ignore[attr-defined]

@@ -510,6 +510,16 @@ worker is supported by the platform. It does not grant launch authority or overr
 the same until the Client ends, whatever happens in rooms. The status never shows
 a room or a permission as something the manager holds.
 
+`running_turns` is the number of worker turns running in this Client, including
+those a `--worker-policy` start runs in step 1. A turn counts while the recorded
+process is still provably its own: the number leads the recorded group with the
+recorded start time. A record can outlive its process, for example while an
+answer is not saved yet or an interruption is not settled, and a recorded number
+can belong to a foreign process after a crash; neither is counted. A status that
+cannot read the number, or that the system does not let the Client check, is
+unavailable, never a count of zero. The command asks the Client's owner
+interface with the operation `worker_status`.
+
 From step 2 on, the same command also answers `permissions`, with the fields of
 the `show` action of `worker_permissions` for each record.
 
