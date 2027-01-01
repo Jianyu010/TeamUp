@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from random import uniform
 
 from . import _hidden_rooms
@@ -24,7 +25,7 @@ from ._ipc_operations import (
     valid_params,
 )
 from ._local import LocalError
-from ._protocol import is_integer
+from ._protocol import is_integer, is_string
 from ._worker_manager import WorkerManager
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
@@ -317,6 +318,22 @@ class Coordinator:
     # Calls ------------------------------------------------------------------
 
     async def execute(self, key, method, params, session_ref=None):
+        try:
+            return await self._execute(key, method, params, session_ref)
+        except ClientError as exc:
+            if exc.code == "not_registered":
+                raise ClientError(
+                    exc.code, "This chat has no member.\nNext step: call teamup_register.",
+                    reason=exc.reason, disposition=exc.disposition,
+                ) from None
+            if method == "register" and exc.code == "unavailable" and getattr(exc, "server_retryable", False):
+                raise ClientError(
+                    exc.code, f"{exc.message}\nNext step: wait one minute, then call teamup_register again. "
+                    "Repeating it is safe.",
+                ) from None
+            raise
+
+    async def _execute(self, key, method, params, session_ref):
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
@@ -366,6 +383,13 @@ class Coordinator:
             if self._review_worker is None or session_ref is None:
                 raise ClientError("unauthorized", "Interactive worker approval is unavailable")
             return await self._review_worker(identity, session_ref, method, params)
+        folder = None
+        if method == "register_session" and "folder" in params:
+            # A hook reports a local folder. Never put it in the enrollment request.
+            params = dict(params)
+            folder = params.pop("folder")
+            if not is_string(folder, 4096) or not Path(folder).is_absolute():
+                raise ClientError("invalid_request", "Invalid registration folder")
         operation = OPERATIONS.get(method)
         if (
             operation is not None and "visible_to" in operation.optional
@@ -397,7 +421,7 @@ class Coordinator:
                 return await self.lifecycle.retire(session)
             await self.lifecycle.sync_retirement(session)
             raise self.bindings.retired_error()
-        session = await self.bindings.resolve(identity, install, session_ref)
+        session = await self.bindings.resolve(identity, install, session_ref, folder=folder)
         if method == "retire_identity":
             return await self.lifecycle.retire(session)
 

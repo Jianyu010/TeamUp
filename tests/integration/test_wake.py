@@ -19,6 +19,7 @@ from test_loop import (
     dump_if_slow,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     tool,
     wait_for_start,
@@ -99,9 +100,13 @@ def wake_receiver(developer, *sessions):
 
 
 class InstallDeveloper(Developer):
-    """A developer whose sessions each receive their own member."""
+    """A developer whose sessions each receive their own member.
 
-    def __init__(self, root, name, port, *, auto_approve=False):
+    It starts with the old shared key alone, so its sessions wait for the owner.
+    After ``seed_accounts`` they join by themselves (docs/modules/joining.md).
+    """
+
+    def __init__(self, root, name, port):
         super().__init__(root, name, port)
         self.install_key = secrets.token_urlsafe(32)
         config = json.loads(self.config_path.read_text())
@@ -110,7 +115,6 @@ class InstallDeveloper(Developer):
             {
                 "binding_key": self.install_key,
                 "harness_instance_id": "claude-code@mac",
-                "auto_approve": auto_approve,
             }
         ]
         self.config_path.write_text(json.dumps(config))
@@ -600,14 +604,16 @@ def test_static_binding_is_reserved_for_its_claude_session():
         asyncio.run(run(Path(directory), available_port()))
 
 
-@pytest.mark.parametrize("auto_approve", [False, True])
-def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve):
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_claude_install_routes_by_session_id_without_a_wake_socket(signed_in):
     async def run(root, port):
         alice = Developer(root, "alice", port)
-        claude = InstallDeveloper(root, "claude", port, auto_approve=auto_approve)
-        keys = json.dumps(
-            {"alice": alice.enrollment_key, "claude": claude.enrollment_key}
-        )
+        claude = InstallDeveloper(root, "claude", port)
+        keys = {"alice": alice.enrollment_key}
+        if signed_in:
+            seed_accounts(private_data_dir(root) / "server.db", claude)
+        else:
+            keys["claude"] = claude.enrollment_key
         envs = [
             {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": session_id}
             for session_id in ("claude-one", "claude-two")
@@ -617,7 +623,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
             "server/src",
             ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
-            {"TEAMUP_ENROLLMENT_KEYS": keys},
+            {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},
         ) as server:
             wait_for_start(lambda: tcp_is_ready(port), server)
             with alice.daemon(), claude.daemon() as daemon:
@@ -632,7 +638,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
                         name="Coordinator",
                         description="Coordinates the room and assigns follow-up work.",
                     )
-                    if not auto_approve:
+                    if not signed_in:
                         for agent, env in zip((first, second), envs, strict=True):
                             await tool(
                                 agent,

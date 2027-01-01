@@ -4,6 +4,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 from ._catch_up import KIND as CATCH_UP
@@ -327,6 +328,27 @@ class NoticeStore:
                     harness TEXT,
                     server_release TEXT,
                     PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_admissions (
+                    harness_instance_id TEXT NOT NULL, session_key TEXT NOT NULL,
+                    joined_at TEXT NOT NULL, folder TEXT, seen INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            for event, suffix in (("UPDATE OF state", "state"), ("DELETE", "gone")):
+                db.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS session_admissions_{suffix} AFTER {event} ON sessions
+                    BEGIN
+                        DELETE FROM session_admissions
+                        WHERE harness_instance_id = OLD.harness_instance_id AND session_key = OLD.session_key;
+                    END
+                """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_member_labels (
+                    scope TEXT NOT NULL, member_id TEXT NOT NULL, name TEXT, description TEXT,
+                    PRIMARY KEY (scope, member_id)
                 ) WITHOUT ROWID
             """)
             db.execute("""
@@ -2130,6 +2152,78 @@ class NoticeStore:
             if server_url is not None and added.rowcount:
                 self._assign_credential(member_token, server_url)
         return self.session(harness_instance_id, session_key)
+
+    def admit_session(self, identity, token, kind, server_url, folder):
+        """Only undecided ordinary sessions can join. Never write an owner proof."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self.session(*identity)
+            try:
+                if self.worker_installation(identity[0]):
+                    return row
+            except sqlite3.Error:
+                # A reservation read can fail between the initial check and this lock.
+                # Leave admission undecided. Errors writing the session still propagate.
+                return row
+            if row is None:
+                self._db.execute(
+                    "INSERT INTO sessions (harness_instance_id, session_key, member_token, state, harness) "
+                    "VALUES (?, ?, ?, 'approved', ?)", (*identity, token, kind),
+                )
+            elif row["state"] == "pending" and row["harness"] in (None, kind):
+                token = row["member_token"]
+                self._db.execute(
+                    "UPDATE sessions SET state='approved', harness=? WHERE harness_instance_id=? "
+                    "AND session_key=? AND state='pending'", (kind, *identity),
+                )
+                self._db.execute("DELETE FROM credential_servers WHERE credential=?", (_credential_id(token),))
+            else:
+                return row
+            self._assign_credential(token, server_url)
+            self._db.execute(
+                "INSERT INTO session_admissions (harness_instance_id, session_key, joined_at, folder) "
+                "VALUES (?, ?, ?, ?)", (*identity, datetime.now(UTC).isoformat(), folder),
+            )
+            return self.session(*identity)
+
+    def fill_admission_folder(self, identity, folder):
+        """Only automatic admissions have a row. A state change removes it."""
+        with self._db:
+            self._db.execute(
+                "UPDATE session_admissions SET folder=? "
+                "WHERE harness_instance_id=? AND session_key=? AND folder IS NULL",
+                (folder, *identity),
+            )
+
+    def remember_label(self, scope, member_id, profile):
+        if isinstance(profile.get("name"), str) and isinstance(profile.get("description"), str):
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO session_member_labels VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(scope, member_id) DO UPDATE SET name=excluded.name, "
+                    "description=excluded.description WHERE name IS NOT excluded.name "
+                    "OR description IS NOT excluded.description",
+                    (scope, member_id, profile["name"], profile["description"]),
+                )
+
+    def admission_report(self, identity, session):
+        admission = self._db.execute(
+            "SELECT joined_at, folder FROM session_admissions WHERE harness_instance_id=? AND session_key=?",
+            identity,
+        ).fetchone()
+        label = None
+        if session and session.member_id:
+            label = self._db.execute(
+                "SELECT name, description FROM session_member_labels WHERE scope=? AND member_id=?",
+                (session.scope, session.member_id),
+            ).fetchone()
+        return {
+            "joined_by_itself": admission is not None,
+            "joined_at": admission[0] if admission else None,
+            "folder": admission[1] if admission else None,
+            "member_name": label[0] if label else None,
+            "member_description": label[1] if label else None,
+        }
 
     def set_session_harness(self, harness_instance_id, session_key, harness):
         with self._db:

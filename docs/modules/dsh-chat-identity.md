@@ -60,7 +60,7 @@ No call reaches a shared entry: not while a chat's process is starting, not afte
 
 ## What each operation does for that chat
 
-`teamup_register`, `teamup_binding_status`, `teamup_release_binding`, `teamup_retire_identity`, `teamup_connect_binding`, `teamup_release_wake`, `teamup_connect_wake` and every room, task and message tool act on the chat that owns the process. Registration is per chat and safe to retry; a chat that has never been approved gets `session_pending`; releasing or retiring affects that chat's member only. A reopened chat keeps its DSH session ID and therefore its member, as long as no other session has taken that member over.
+`teamup_register`, `teamup_binding_status`, `teamup_release_binding`, `teamup_retire_identity`, `teamup_connect_binding`, `teamup_release_wake`, `teamup_connect_wake` and every room, task and message tool act on the chat that owns the process. Registration is per chat and safe to retry; a new chat follows the [joining rule](joining.md#the-rule); releasing or retiring affects that chat's member only. A reopened chat keeps its DSH session ID and therefore its member, as long as no other session has taken that member over.
 
 The pending answer in the chat and the approval request the owner sees show the same session ID. A chat title is not part of this change.
 

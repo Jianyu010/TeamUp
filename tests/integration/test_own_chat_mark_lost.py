@@ -421,6 +421,7 @@ def test_what_the_released_client_sent_goes_on_without_the_mark(desk, line, rele
     line.answers.clear()
     line.posts.clear()
     with desk.client():
+        chat.can_mark()
         if asked == "by the chat":
             chat.meet_the_server()
         chat.say("room", "first", CALL)

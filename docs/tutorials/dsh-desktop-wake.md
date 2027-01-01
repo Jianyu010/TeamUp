@@ -65,15 +65,15 @@ A row with half a connection and no `TEAMUP_PROFILE`, `TEAMUP_SOCKET` without `T
 
 Fully quit and reopen DSH Desktop after you change the row.
 
-## Approve the first chats
+## Register the first chats
 
 1. Reopen DSH Desktop. Check for `teamup-wake.state.json` under `DSH_HOME`, or under `~/.dsh` on macOS and `%USERPROFILE%\.dsh` on Windows when `DSH_HOME` is unset. Keep the state file private. It contains the loopback authentication token.
 2. Start or restart the local TeamUp Client after the state file appears. If DSH uses a custom home, give the Client the same `DSH_HOME` or set `dsh_state` in `client.json` to the absolute state file path.
-3. Open a chat and ask the agent to call `teamup_binding_status`. The first call answers `session_pending` and names the command that approves this chat's session.
-4. Run that command as the owner, for example `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID`, with `PATH` the path to your Client configuration. The agent can then call `teamup_register` and gets its own member.
+3. Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member.
+4. Check the binding with `teamup_binding_status`.
 5. Ask the agent to join a test room and acknowledge its board. Confirm the session reports `wake_capable: true` in `teamup-client sessions --config PATH`. Enable wake for that room in TeamUp, then ask a teammate in the room to mention the DSH member. Confirm the mention appears in that DSH chat.
 
-Every chat is approved once. Closing and reopening a chat keeps its member, and so does a restart of DSH Desktop.
+Closing and reopening a chat keeps its member, and so does a restart of DSH Desktop.
 
 If TeamUp returns `wake_unsupported`, check that the binding identifies `dsh` and the bundle is listed by `dsh plugin --profile desktop list` using the bundled command. Confirm the Desktop app creates the state file at the path the Client is configured to read. Then restart TeamUp Client and check the session status again.
 
@@ -81,7 +81,7 @@ While the plugin is unavailable, use `teamup_notifications` and `teamup_mention_
 
 ## Check that two chats are two members
 
-Open a second chat, approve it the same way, and ask both agents for `teamup_binding_status`. Each answer shows its own `session.session_key` and a different `bound_member.member_id`. `teamup-client sessions --config PATH` lists one session per chat with `harness: dsh`. A mention for a chat's member wakes that chat.
+Open a second chat, register it the same way, and ask both agents for `teamup_binding_status`. Each answer shows its own `session.session_key` and a different `bound_member.member_id`. `teamup-client sessions --config PATH` lists one session per chat with `harness: dsh`. A mention for a chat's member wakes that chat.
 
 A chat that was connected through a helper before keeps its member: the helper and the plugin both use the chat's own DSH session ID.
 

@@ -149,7 +149,12 @@ def test_chats_go_on_after_the_update_and_after_a_way_back(released, moved):
             profile.sources = sources
             with profile.server(), profile.client():
                 assert profile.decisions() == decisions
-                assert profile.refusals(waiting, declined) == ["session_pending", "unauthorized"]
+                # The update does nothing to the waiting chat. It joins with its own next call and stays in
+                # after the way back. The declined one stays out (joining.md, "Updating and going back").
+                assert decisions[waiting[1]] == ("approved" if start else "pending")
+                assert profile.refusals(waiting, declined) == ["not_registered", "unauthorized"]
+                decisions = decisions | {waiting[1]: "approved"}
+                assert profile.decisions() == decisions
                 status = profile.ask(chat, "binding_status")
                 assert (status["state"], status["bound_member"]["member_id"]) == ("bound", member)
                 # The request is still known: its key takes no other text, and again it is the same message.

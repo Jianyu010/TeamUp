@@ -1,7 +1,6 @@
 # Joining without a question, and one next step in every answer (#983, #957)
 
-**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983) and [#957](https://github.com/Jianyu010/TeamUp/issues/957). **Not built yet. This page says how it will work, not how TeamUp works today.**
-Until it is built, [Session attachment](mcp-client-v1.md#session-attachment) describes today's behavior: a new session waits for the owner's approval. Each step at the end of this page changes the older text and the guides together with its code. Where the two disagree after that, this page wins.
+**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983) and [#957](https://github.com/Jianyu010/TeamUp/issues/957). Step 1 covers Client admission and the local session list. Later steps describe planned behavior.
 
 The requirements come from the repository owner: [joining without a command](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284540254) and [answers that lead a weaker model on](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8284565445). What the approval protects today is listed case by case [on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284720479).
 
@@ -16,13 +15,14 @@ The Client lets a session in by itself when all of these hold:
 3. The installation isn't set up for background workers and never was.
 4. Nobody has decided on this session yet: the Client has no record of it, or it is still waiting.
 
-**When.** With the session's first call other than `attach`. The Client records it as `approved` in one local transaction and then handles the call. This is what `auto_approve: true` does today.
+**When.** With the session's first call other than `attach`. The Client records it as `approved` in one local transaction and then handles the call. The Client records the admission time in the same transaction.
 
 **Joining and membership are two things.** A session that was let in isn't a member yet. It becomes one when the agent calls `teamup_register`, takes over an existing member with `teamup_connect_binding`, or when the [registration hook](mcp-client-v1.md#workspace-opt-in-for-lifecycle-registration) that the person set up does it. Any other call that needs a member is answered with that next step.
 
 **Worker installations.** Condition 3 reads the Client's own memory of installations that had workers, and the current policy. A worker journal that can't be read doesn't stop ordinary chats: the key of a worker installation never leaves the Client, and joining writes no [proof](member-origin.md#the-rules).
 
 - If the Client's own memory or the current policy names the installation as a worker installation, the caller waits with `session_pending`, whether or not the worker journal can be read.
+- If the Client cannot read its own memory of worker installations and the policy does not identify the installation as reserved, it records a new chat as pending and returns `session_pending` with the local approval command. The owner can approve it without a proof. Approved chats keep working. Once the memory is readable, an eligible waiting chat joins on its next call. A rejected chat stays out.
 - If only the unreadable journal could show that, the caller joins like an ordinary chat, without a proof. As long as the history can't be read, a yes for the app gives it no proof either, and the Client sends [no kind](member-origin.md#the-rules).
 
 The reason: an unreadable journal must not lock the person's ordinary chats out, and a session that joins this way gets no right to give orders.
@@ -79,13 +79,13 @@ Some apps let a chat start helper agents. A helper isn't a chat the person opene
 | --- | --- | --- |
 | DSH | Child agents and forks get no TeamUp tools, unless the person switched on [`childAgentTools`](dsh-chat-identity.md#settings) | The same for a helper. A fork the person opened, and a chat that another chat started as a chat of its own, should join like any chat. **Not known yet:** whether DSH tells these apart from a helper. Until the trial has shown it, nothing changes here |
 | Claude Code | A helper inside a chat uses the chat's own TeamUp connection and its session ID, so it acts as that chat | The same. A separate session has its own ID and joins |
-| Codex | **Not known yet:** whether a helper has a thread ID of its own, and whether the call says that it is a helper | Decided after the trial |
+| Codex | A native helper has its own thread ID. The [source check](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8287874323) found a helper marker. | The adapter checks for `subagent_kind` in `_meta["x-codex-turn-metadata"]` regardless of its value. The Client refuses a new or pending helper before recording a session. Existing approvals and rejections stand. A missing field allows ordinary joining, including a fork the person opened. Unreadable metadata keeps its existing handling. The marker grants no rights. |
 | Antigravity | A helper has a conversation ID of its own. **Not known yet:** whether a call says that it is a helper | Decided after the trial |
 | ZCode, Kimi | **Not known yet** | Decided after the trial |
 
 A trial uses the real app and is recorded on #983. If it shows that helpers of an app would join unnoticed, the case goes back to the Lab lead before that app gets the change.
 
-Once an app tells TeamUp, a helper's call is refused with `invalid_request` before a session is recorded. The next step it gets is: `Next step: let the chat that started you make this TeamUp call.`
+For a new or pending session that the app identifies as a helper, its call is refused with `invalid_request` before a session is recorded. The next step it gets is: `Next step: let the chat that started you make this TeamUp call.`
 
 ## Seeing who joined, and removing a chat
 
@@ -94,6 +94,10 @@ Once an app tells TeamUp, a helper's call is refused with `invalid_request` befo
 - that it joined by itself, and when;
 - its app, and its member's name and responsibility once it has registered;
 - its folder, if the registration hook reported one. Otherwise the list says that the folder isn't known. TeamUp doesn't receive chat titles today, so the list shows none.
+
+If a chat joined by itself with no known folder, a later registration hook can fill in the folder once. A known folder stays unchanged. Rejected or removed chats and helpers get no folder from a later hook. This local update leaves the session state, admission time, decisions and proofs unchanged and makes no additional Server request.
+
+For each row in `teamup-client sessions`, `joined_by_itself` is a Boolean, `joined_at` is the time of automatic admission in ISO 8601 with a time zone or null, and `folder` is the reported path or null. The existing `harness` identifies the app. The fields `member_name` and `member_description` are null until a member is registered. Workspace follows in step 2.
 
 **New ones stand out.** Workspace puts sessions that joined since the person last opened **My sessions** at the top, marks them **New**, and shows their number beside the entry in the menu. Opening the list clears the number. There is no desktop alert for each chat. Today's alert, which asks for an approval, stays for the waiting cases only.
 
@@ -117,7 +121,7 @@ Once an app tells TeamUp, a helper's call is refused with `invalid_request` befo
 | `auto_approve: false`, or no value | It no longer counts. New chats join |
 | `auto_approve` on a worker installation | As today: `true` is refused by the [worker policy](managed-workers.md), and sessions there never join by themselves |
 
-- **Somebody who wanted to be asked has to notice.** When an ordinary installation has `auto_approve: false`, the Client writes one warning at each start: the setting no longer counts, new chats join by themselves, and how to remove one. The release notes say the same and name the command.
+- **Release note for this update.** When an ordinary installation has `auto_approve: false`, the Client writes one warning at each start: the setting no longer counts, new chats join by themselves, and how to remove one. The warning uses the literal placeholders in `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` and never includes a real path. The release notes say the same and name the command.
 - **The key may stay in the file.** The Client doesn't remove it, because an older Client still reads it.
 - **Going back to an older Client:** sessions that joined stay approved. New ones wait again, unless the file says `auto_approve: true`. Updating again lets the waiting ones in with their next call.
 - **Older `teamup-mcp`, older Server:** the rule is in the Client alone. An older adapter passes on the Client's texts, and the Server isn't asked for anything new.
@@ -249,6 +253,8 @@ The command does this, in this order:
 | J16 | The Server can't be reached at the first `teamup_register` | `unavailable` with its next step. The repeat gives one member | fails |
 | J17 | A session that joined by itself, then an older Client with the same data | The session works. A new one waits. After the update it joins | fails |
 | J18 | The registration hook runs in the chosen folder | The chat is a member without a question. Outside the folder nothing happens | fails |
+| J20 | A Codex call carries `subagent_kind`, then the same call omits it | Refuse a new or waiting helper with `invalid_request` and the helper next step, without recording a session. The unmarked chat joins. Approved helpers keep working, rejected ones stay out and unreadable metadata keeps its existing handling | fails |
+| J21 | The Client cannot read its own memory of worker installations | Record a new chat as pending and return the approval command. Approval gives no proof. Existing chats work. After recovery an ordinary waiting chat joins on its next call and a rejected one stays out | fails |
 
 ### Rights, list and removal
 
@@ -260,7 +266,8 @@ The command does this, in this order:
 | R4 | The same chat in the list | App, name, the time, "joined by itself", and the folder or that it isn't known | fails |
 | R5 | Two chats joined since the list was last opened | Both are on top and marked **New**; the menu shows 2; after opening it shows none | fails |
 | R6 | **Remove** in Workspace | The chat's next call is refused, its member is free, and the chat stays out after a restart and an update | fails |
-| R7 | The person brings it back with the command from the answer | It works again | holds |
+| R7 | The person runs the approval command and the chat takes its member back with `teamup_connect_binding` | It works again | holds |
+| R7 (answer) | A removed chat calls again | The answer names the exact approval command | fails |
 | R8 | After the removal, a new chat of the same app registers | It joins with a member of its own | fails |
 | R9 | The Server and another account look at the member | Nothing about how it joined, the folder or the time | holds |
 | R10 | A child agent in DSH, `childAgentTools` off | No TeamUp tools, and no session is recorded | holds |
@@ -312,7 +319,7 @@ Each step is one pull request with its tests. It also updates the older contract
 
 | Step | What | Cases |
 | --- | --- | --- |
-| 1 | **Joining without a question** in the Client, with the time and the folder for the list, the warning about `auto_approve: false`, and the texts for `session_pending`, a removed chat, `not_registered` and not being signed in. The release notes say that `auto_approve: false` no longer holds back new chats, and how to remove one | J1–J19, R1–R4, R7–R9 |
+| 1 | **Joining without a question** in the Client, with the time and the folder for the list, the warning about `auto_approve: false`, and the texts for `session_pending`, a removed chat, `not_registered` and not being signed in. On `teamup_register` without a reachable Server, J16 ends with `Next step: wait one minute, then call teamup_register again. Repeating it is safe.` The release notes say that `auto_approve: false` no longer holds back new chats, and how to remove one | J1–J21, R1–R4, R7–R9 |
 | 2 | **Remove** and **New** in Workspace | R5, R6 |
 | 3 | The remaining answers of the Client and `teamup-mcp`, with real paths | N1–N7 |
 | 4 | The answers of the DSH plugin | D4, D5, R10 |

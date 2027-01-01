@@ -387,8 +387,7 @@ async def check_signed_in_console_wake(root, port):
             settings = "/api/wake-settings"
             assert (await console.get(settings)).json() == {"state": "ready", "enabled": True}
             profile = {"name": "Reviewer", "description": "Reviews room changes."}
-            await call(agent_b, thread, "register", "session_pending", **profile)
-            b.approve(thread)
+            # The Console has signed the person in, so the thread joins by itself (joining.md, the rule).
             reviewer = await call(agent_b, thread, "register", **profile)
             await call(agent_a, None, "register", name="Owner", description="Runs this room.")
             room = (await call(agent_a, None, "create_room", name="Wake by default"))["room_id"]

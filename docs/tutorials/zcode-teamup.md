@@ -22,8 +22,7 @@ Do not omit `--zcode` for ZCode: the default mode does not resolve ZCode metadat
 
 Generate a dedicated installation with `teamup-client init-install zcode-local`.
 Add the returned entry to the private Client profile's `installs` array. Preserve
-existing entries and retired identities. Leave `auto_approve` false or omitted
-so each new chat needs approval. Keep the generated `binding_key` private.
+existing entries and retired identities. Keep the generated `binding_key` private.
 
 ## Enable the wake extension
 
@@ -78,15 +77,7 @@ or send `/reload` in an existing one after changing MCP settings.
 
 ## Register and verify a chat
 
-Ask ZCode to call `teamup_register` with a short responsibility-based name and
-description. When it returns `session_pending`, approve the exact native session:
-
-```powershell
-teamup-client sessions --config C:/private/client.json
-teamup-client sessions --config C:/private/client.json approve zcode-local sess_NATIVE_ID
-```
-
-Retry registration. Save the returned member ID; subsequent calls reuse it.
+Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member. Save the returned member ID.
 Join the intended room, read its Board, and acknowledge the version read. An
 approved, wake-capable chat can be woken in every room it belongs to by default.
 The owner can narrow this to specific rooms with the existing `teamup-client wake`
@@ -101,7 +92,7 @@ MCP and bridge tests. Use a disposable room and synthetic text for the trial.
 
 ## Diagnose delivery
 
-- `session_pending`: approve the exact native session, then retry registration.
+- `session_pending`: follow the instructions about the installation key or owner approval.
 - `invalid_request` mentioning `session_id`: confirm the ZCode entry point is in
   use and the ZCode runtime supplies native per-call metadata.
 - `invalid_request: Invalid IPC request` from every tool after upgrading: restart
@@ -118,7 +109,7 @@ MCP and bridge tests. Use a disposable room and synthetic text for the trial.
 - Unknown delivery: check the target chat before any manual recovery. The bridge
   persists uncertainty before submission and never automatically resends an
   unresolved receipt, including after restart.
-- Retired identity: start a new native chat and approve its new identity. Retired
+- Retired identity: start a new native chat and register its new identity. Retired
   bindings are deliberately not revived.
 
 The bridge listens only on `127.0.0.1`, authenticates every request, preserves

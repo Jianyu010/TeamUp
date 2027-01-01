@@ -61,6 +61,7 @@ def unavailable(failure=None, *, refusal=None):
     error = ClientError("unavailable", refusal or "TeamUp Server is unavailable")
     # Why a direct origin could not be used (#572). Not part of the IPC envelope.
     error.failure = failure
+    error.server_retryable = refusal is None
     return error
 
 
