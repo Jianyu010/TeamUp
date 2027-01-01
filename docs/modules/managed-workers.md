@@ -570,8 +570,9 @@ because the member cannot send another message.
 
 There is no separate recovery wait timer. [Finished-answer recovery (#1003)](#a-finished-answer-is-delivered)
 ends on confirmation or on one of the endings in its "Give up" list, at most
-seven days after the turn ended, even offline. Fixed replies and notices use
-the record time below. Restart never resets either deadline. Permission,
+seven days after the turn ended, even offline. Fixed replies and the other
+notices use the record time below; the message about a lost answer has no
+time limit. Restart never resets either deadline. Permission,
 task or binding loss ends the wait earlier.
 When the slot becomes free, recheck authority and device capacity. Ending
 the wait never changes the earlier delivery state. An unknown outcome
@@ -642,8 +643,8 @@ exact association. It permits only lookup for cleanup and settlement of
 that one operation, even after permission ends. It never authorizes a send.
 
 Apply the same retry budget, deadline and settlement rules to interruption
-notices and #1003 failure notices, using each notice’s own durable record,
-stable notice key and task and turn identity. A first-turn notice may
+notices, using each notice’s own durable record, stable notice key and task
+and turn identity. A first-turn notice may
 have no mention event. Never invent one or use the event-only path for
 these notices. Owner status identifies them by task and turn. These rules
 supersede the earlier notice retry rules from step 2 onward. They do not
