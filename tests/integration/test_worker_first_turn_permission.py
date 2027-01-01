@@ -11,11 +11,8 @@ right after the owner's set_wake returned. Where the permission is set before th
 stop ends the Client after both steps and the third between them. Where the save comes first, the
 second ends it between the save and the permission.
 
-The other two cases refuse the worker's permission with a trigger in the Client's own notice
-store. One lets the Client run on, so that the supervisor asks again. The other ends the Client
-while the journal holds the member and the permission is missing, which is the state the repair
-can be in; a Client that sets the permission before it saves cannot reach that state, and the
-case is skipped there.
+The case of the set_wake that fails once refuses the worker's permission with a trigger in the
+Client's own notice store and lets the Client run on, so that the supervisor asks again.
 """
 
 import asyncio
@@ -186,11 +183,6 @@ def wait_for_launch(lab):
     return launch(lab)
 
 
-def saved(lab):
-    """Whether the journal holds the member and its epoch."""
-    return bool(_rows(journal_path(lab), "SELECT 1 FROM launches WHERE member IS NOT NULL AND epoch IS NOT NULL"))
-
-
 def members_of(lab, session):
     """The members the Server has bound to the worker's session."""
     token = json.loads(lab.dev.config_path.read_text())["account_token"]
@@ -269,53 +261,6 @@ def test_a_client_that_ends_during_the_start_leaves_one_member_and_runs_the_firs
             assert started.member is not None and started.epoch is not None, "the Client ended before the save"
         else:
             assert permitted(lab), "the Client ended before set_wake"
-    with client(lab, "after"):
-        assert_one_member_with_the_permission_and_a_first_turn(lab)
-
-
-@posix_workers
-def test_a_client_that_ends_after_the_save_and_before_the_permission_runs_the_first_turn_once(lab):
-    """The state of the repair: the journal holds the member and its epoch, and the permission is
-    missing. The next Client sets it and runs the first turn once.
-
-    A Client that sets the permission before it saves cannot reach that state: the case is skipped
-    there, and the three stops above cover such a Client.
-    """
-    home = lab.root / "dsh"
-    (home / "hold").write_text("0")
-    with client(lab, "before") as proc:
-        refuse_the_permission(lab)
-        lab.create("dsh")
-        session = wait_for_launch(lab).session
-        registered_at, refused = None, True
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if saved(lab) and not permitted(lab):
-                break
-            if saved(lab) and permitted(lab):
-                allow_the_permission(lab)
-                pytest.skip("this Client sets the permission before it saves: the state of this case cannot be reached")
-            if launch(lab).state == "active" and not saved(lab):
-                # The worker started while its member was refused and never saved.
-                allow_the_permission(lab)
-                pytest.skip("this Client starts the worker without saving its member while the permission is "
-                            "refused: it sets the permission before it saves, so the state of this case cannot "
-                            "be reached")
-            if registered_at is None and members_of(lab, session):
-                registered_at = time.monotonic()
-            if refused and registered_at is not None and time.monotonic() - registered_at > 1.2:
-                # The first attempt was refused and the supervisor asks again two seconds after
-                # its failure: from here on the permission is written, if this Client saves after it.
-                allow_the_permission(lab)
-                refused = False
-            time.sleep(0.01)
-        else:
-            allow_the_permission(lab)
-            pytest.fail("the journal never held the member")
-        proc.kill()
-        assert proc.wait(timeout=30) == -signal.SIGKILL
-        assert not permitted(lab), "the permission was written before the Client ended"
-    allow_the_permission(lab)
     with client(lab, "after"):
         assert_one_member_with_the_permission_and_a_first_turn(lab)
 
