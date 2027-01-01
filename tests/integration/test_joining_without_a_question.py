@@ -1,0 +1,202 @@
+"""Joining without a question, step 1 (#983, #957): docs/modules/joining.md at
+7cce4d52b10f74c17de4c5d7f13cd95d8e21ea15, "The rule" and the rows J1, J3, J4, J5, J6, J9 and J15
+of "Use cases / Joining".
+
+The cases run on the rig of test_member_origin_approval: a real Client behind a relay, a real
+Server, and the owner and its sessions on the ways they really take. The profile is signed in and
+has no `auto_approve`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from contextlib import asynccontextmanager
+from threading import Thread
+from uuid import uuid4
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from teamup_client.ipc import ClientError, call
+from test_member_origin_approval import desk  # noqa: F401 - the fixture of the rig
+
+from tests._env import minimal_env
+from tests._source import MCP_PYTHONPATH
+
+# Each app the way it really names its chat: the arguments of its teamup-mcp process, the
+# environment of its launch, and what its call carries.
+APPS = {
+    "codex": (["--identity-source", "codex"], {}, lambda session: {"threadId": session}),
+    "claude code": (["--identity-source", "claude-code"],
+                    lambda session: {"CLAUDE_CODE_SESSION_ID": session, "CLAUDECODE": "1"}, None),
+    "zcode": (["--zcode"], {}, lambda session: {"session_id": session}),
+    "dsh": (["--identity-source", "dsh"], lambda session: {"DSH_SESSION_ID": session}, None),
+}
+
+
+@asynccontextmanager
+async def adapter(desk, arguments, env):  # noqa: F811
+    """The app's own teamup-mcp process against the Client of the desk."""
+    config = json.loads(desk.dev.config_path.read_text())
+    key, = (item["binding_key"] for item in config["installs"] if item["harness_instance_id"] == "ordinary")
+    server = StdioServerParameters(
+        command=sys.executable, args=["-m", "teamup_mcp.main", *arguments],
+        env=minimal_env({"PYTHONPATH": MCP_PYTHONPATH, "TEAMUP_SOCKET": str(desk.dev.socket_path),
+                         "TEAMUP_BINDING_KEY": key, **env}, home=desk.dev.config_path.parent),
+    )
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+        yield session
+
+
+def alerts(desk):  # noqa: F811
+    """The desktop notices the Client asked for, each as [title, *rest]."""
+    path = desk.dev.desktop
+    return [json.loads(line)[1:] for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def together(*calls):
+    """Run the calls at the same time and return their answers and their errors by index."""
+    answers, errors = {}, {}
+
+    def run(index, call):
+        try:
+            answers[index] = call()
+        except ClientError as error:  # the call's own answer, kept for the assertion
+            errors[index] = error
+
+    threads = [Thread(target=run, args=(index, call)) for index, call in enumerate(calls)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+        assert not thread.is_alive(), "a call did not finish"
+    return answers, errors
+
+
+def test_a_new_chat_is_a_member_after_one_register_call(desk):  # noqa: F811
+    """J1: Signed in, no `auto_approve` in the profile. A new chat calls `teamup_register`: it
+    is a member after this one call. No command, no alert."""
+    session = str(uuid4())
+    with desk.client():
+        member = desk.ask(session, "register", name="New chat", description="Joins.")["member_id"]
+        assert member
+        assert desk.state(session) == "approved"
+        assert not [notice for notice in alerts(desk) if session in " ".join(notice)], (
+            f"the Client asked for an alert: {alerts(desk)}"
+        )
+
+
+def test_two_new_chats_of_one_installation_are_two_members(desk):  # noqa: F811
+    """J3: Two new chats of one installation register at the same time: two members."""
+    first, second = str(uuid4()), str(uuid4())
+    with desk.client():
+        answers, errors = together(
+            lambda: desk.ask(first, "register", name="First chat", description="Joins."),
+            lambda: desk.ask(second, "register", name="Second chat", description="Joins."),
+        )
+        assert not errors, {index: error.code for index, error in errors.items()}
+        assert answers[0]["member_id"] != answers[1]["member_id"]
+        assert {desk.state(first), desk.state(second)} == {"approved"}
+
+
+def test_two_first_calls_of_one_chat_are_one_session_and_one_member(desk):  # noqa: F811
+    """J4: The same new chat makes two first calls at the same time: one session and one
+    member."""
+    session = str(uuid4())
+    with desk.client():
+        answers, errors = together(
+            lambda: desk.ask(session, "register", name="New chat", description="Joins."),
+            lambda: desk.ask(session, "register", name="New chat", description="Joins."),
+        )
+        assert not errors, {index: error.code for index, error in errors.items()}
+        assert answers[0]["member_id"] == answers[1]["member_id"]
+        assert desk.sql("SELECT COUNT(*) FROM sessions WHERE session_key = ?", session) == [(1,)]
+
+
+def test_a_new_chat_takes_over_a_free_member_and_creates_none(desk):  # noqa: F811
+    """J5: A new chat first calls `teamup_binding_status`, then takes over a free member of the
+    account: it gets that member, and no second one is created."""
+    holder = str(uuid4())
+    with desk.client():
+        member = desk.register(holder, name="Earlier chat")
+        desk.ask(holder, "release_binding")
+    session = str(uuid4())
+    with desk.client():
+        status = desk.ask(session, "binding_status")
+        free = [row for row in status["account_members"] if row["member_id"] == member]
+        assert free and not free[0]["bound"], status["account_members"]
+        desk.ask(session, "connect_binding", member_id=member)
+        after = desk.ask(session, "binding_status")
+        assert after["bound_member"]["member_id"] == member
+        assert len(after["account_members"]) == len(status["account_members"])
+
+
+def test_a_first_call_that_needs_a_member_names_register(desk):  # noqa: F811
+    """J6: A new chat first calls `teamup_send_message`: `not_registered`, with the next step
+    `teamup_register`; no member is created."""
+    session = str(uuid4())
+    with desk.client():
+        with pytest.raises(ClientError) as refused:
+            desk.ask(session, "send_message", room_id=str(uuid4()), client_message_id="first", text="Hello")
+        assert refused.value.code == "not_registered", refused.value
+        assert "Next step: call teamup_register." in str(refused.value)
+        assert desk.enrollments(session) == [], "the Client sent an enrollment for a chat without a member"
+
+
+def test_a_session_the_owner_rejected_stays_rejected(desk):  # noqa: F811
+    """J9: A session was rejected before the update, and calls `teamup_register`: refused. Its
+    state is unchanged, also after a restart. Holds today.
+
+    The row is the one an owner decision left, in either version: a first call that today's
+    Client answers with `session_pending` and the new one lets in, then the rejection."""
+    session = str(uuid4())
+    with desk.client():
+        with pytest.raises(ClientError):
+            desk.ask(session, "list_rooms")  # today the session waits here; after step 1 it is let in
+        desk.decide(session, state="rejected")
+        with pytest.raises(ClientError) as refused:
+            desk.ask(session, "register", name="Rejected chat", description="Joins.")
+        assert refused.value.code == "unauthorized", refused.value
+        assert desk.state(session) == "rejected"
+    with desk.client():
+        with pytest.raises(ClientError) as refused:
+            desk.ask(session, "register", name="Rejected chat", description="Joins.")
+        assert refused.value.code == "unauthorized", refused.value
+        assert desk.state(session) == "rejected"
+
+
+def test_an_unknown_key_is_refused_and_nothing_is_recorded(desk):  # noqa: F811
+    """J15: An unknown key: refused, and nothing is recorded. Holds today."""
+    session = str(uuid4())
+    with desk.client():
+        with pytest.raises(ClientError) as refused:
+            asyncio.run(call(
+                desk.dev.socket_path, "an-unknown-key", "register",
+                {"name": "Stranger", "description": "Joins."}, {"kind": "dsh", "id": session},
+            ))
+        assert desk.sql("SELECT COUNT(*) FROM sessions WHERE session_key = ?", session) == [(0,)]
+        assert refused.value.code == "unauthorized", refused.value
+
+
+def test_each_app_joins_with_its_real_session_reference(desk):  # noqa: F811
+    """J2: The same for Codex, Claude Code, ZCode and DSH, each with its real session reference:
+    the same, and each chat has its own member."""
+    async def scenario():
+        members = {}
+        for app, (arguments, env, meta) in APPS.items():
+            session = str(uuid4())
+            async with adapter(desk, arguments, env(session) if callable(env) else env) as agent:
+                answer = await agent.call_tool(
+                    "teamup_register", {"name": f"{app} chat", "description": "Joins."},
+                    meta=meta(session) if meta else None,
+                )
+                assert not answer.isError, f"{app}: {answer.content[0].text}"
+                members[app] = answer.structuredContent["member_id"]
+        return members
+
+    with desk.client():
+        members = asyncio.run(scenario())
+    assert len(set(members.values())) == len(APPS), members
