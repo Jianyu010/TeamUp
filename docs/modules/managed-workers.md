@@ -1467,7 +1467,10 @@ After a restart the Client checks the original sender's open room command
 before letting later answers proceed. This also works for existing journals.
 It recognizes only the matching notice, with its original text, recipient and
 key. A mention can have a notice even if the worker never took the mention
-and there is no reply record. The same rule covers the worker's first-turn
+and there is no reply record. If the Client rejected the process record,
+it still checks for that notice. Settling it never makes the process record
+valid or restores the worker. Later notices for the same task wait their turn.
+The same rule covers the worker's first-turn
 notice and the controller's failed-launch notice. A pending ordinary answer
 remains an answer. Recovery checks authority again before each attempt and
 ends on refusal without holding the worker or starting another turn.
