@@ -17,7 +17,7 @@ permissions: {}
 jobs:
   suites:
     name: Proof · Nightly Linux, real steps
-    if: ${{ github.ref == 'refs/heads/proof/1078-linux' }}
+    if: ${{ github.ref == 'refs/heads/proof/1078-linux-2' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90 # leaves time to report and clean up after step timeouts
     permissions:
