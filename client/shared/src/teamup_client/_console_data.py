@@ -386,6 +386,10 @@ class SessionLifecycle(Protocol):
         self, session_id: str, room_id: str | None, membership_id: str | None
     ) -> dict: ...
 
+    async def console_remove_session(self, session_id: str) -> dict: ...
+
+    async def console_sessions_seen(self, session_ids: list[str]) -> dict: ...
+
     async def console_retired_history(
         self,
         session_id: str,
