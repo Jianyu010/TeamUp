@@ -466,11 +466,19 @@ def held_in(lab, text):
 
 
 def assert_no_text_kept(lab, *tasks):
-    """No copy of an answer in the queue or in the worker's journal."""
+    """No copy of an answer in the queue or in the worker's journal.
+
+    The Client empties its queue before it settles the journal, so the journal gets the same
+    limited wait as the queue. A text that stays is still an error.
+    """
     wait_for(lambda: drafts(lab) == [], "the queue still holds the text of an answer", 30)
     for task in tasks:
         for word in ("FIRST", "SECOND"):
-            kept = held_in(lab, answer_text(lab, task, word))
+            text = answer_text(lab, task, word)
+            deadline = time.monotonic() + 30
+            while held_in(lab, text) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            kept = held_in(lab, text)
             assert kept == [], f"{kept} still holds the {word} answer of task #{task['task_number']}"
 
 
