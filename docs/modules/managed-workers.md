@@ -553,7 +553,10 @@ journal, `<socket>.workers.sqlite3`, and while it is being sent also in the
 are private to the local account and overwrite deleted text (`secure_delete`).
 Another program with that account's rights can read them, including a worker
 ([#1008](https://github.com/Jianyu010/TeamUp/issues/1008)). The text never
-appears in a log, on stderr or in a status.
+appears in a log, on stderr or in a status. The lead's local notification store
+keeps a preview of the posted message, up to its first 140 characters, in
+`<socket>.notices.sqlite3` for as long as that notice exists; that file is
+private to the local account too and does not overwrite deleted text.
 
 - Every start of a Client with this rule deletes, in both files, the text of
   settled answers and of answers older than seven days, with or without
