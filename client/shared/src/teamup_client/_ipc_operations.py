@@ -375,6 +375,8 @@ OWNER_OPERATIONS = {
     "messages": Operation(optional={**IDENTITY, "member_id": is_uuid}),
     "sessions": Operation(),
     "server_address": Operation(),
+    # The owner-only status of the worker manager (managed-workers.md#seeing-the-manager).
+    "worker_status": Operation(),
     "decide_session": Operation(
         required={
             **IDENTITY,

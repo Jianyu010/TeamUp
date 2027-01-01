@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from random import uniform
 
 from . import _hidden_rooms
@@ -24,7 +25,8 @@ from ._ipc_operations import (
     valid_params,
 )
 from ._local import LocalError
-from ._protocol import is_integer
+from ._protocol import is_integer, is_string
+from ._worker_manager import WorkerManager
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
 
@@ -41,7 +43,7 @@ MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identit
 class Coordinator:
     def __init__(
         self, bindings, delivery, inbox, lifecycle, upstream, notices, *,
-        sender, watcher, inbox_reader, open_console=None, review_worker=None,
+        sender, watcher, inbox_reader, open_console=None, review_worker=None, worker_manager=None,
     ):
         self.bindings = bindings
         self._tickets = Tickets()
@@ -64,6 +66,7 @@ class Coordinator:
         self._room_revision = 0
         self._open_console = open_console
         self._review_worker = review_worker
+        self.worker_manager = WorkerManager() if worker_manager is None else worker_manager
         self._reachability_supported = True
         self._workers: set[asyncio.Task] = set()
         self._hidden_checks: dict[tuple[str, str], asyncio.Event] = {}  # one per open stream
@@ -315,6 +318,22 @@ class Coordinator:
     # Calls ------------------------------------------------------------------
 
     async def execute(self, key, method, params, session_ref=None):
+        try:
+            return await self._execute(key, method, params, session_ref)
+        except ClientError as exc:
+            if exc.code == "not_registered":
+                raise ClientError(
+                    exc.code, "This chat has no member.\nNext step: call teamup_register.",
+                    reason=exc.reason, disposition=exc.disposition,
+                ) from None
+            if method == "register" and exc.code == "unavailable" and getattr(exc, "server_retryable", False):
+                raise ClientError(
+                    exc.code, f"{exc.message}\nNext step: wait one minute, then call teamup_register again. "
+                    "Repeating it is safe.",
+                ) from None
+            raise
+
+    async def _execute(self, key, method, params, session_ref):
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
@@ -364,6 +383,13 @@ class Coordinator:
             if self._review_worker is None or session_ref is None:
                 raise ClientError("unauthorized", "Interactive worker approval is unavailable")
             return await self._review_worker(identity, session_ref, method, params)
+        folder = None
+        if method == "register_session" and "folder" in params:
+            # A hook reports a local folder. Never put it in the enrollment request.
+            params = dict(params)
+            folder = params.pop("folder")
+            if not is_string(folder, 4096) or not Path(folder).is_absolute():
+                raise ClientError("invalid_request", "Invalid registration folder")
         operation = OPERATIONS.get(method)
         if (
             operation is not None and "visible_to" in operation.optional
@@ -395,7 +421,7 @@ class Coordinator:
                 return await self.lifecycle.retire(session)
             await self.lifecycle.sync_retirement(session)
             raise self.bindings.retired_error()
-        session = await self.bindings.resolve(identity, install, session_ref)
+        session = await self.bindings.resolve(identity, install, session_ref, folder=folder)
         if method == "retire_identity":
             return await self.lifecycle.retire(session)
 
@@ -837,6 +863,8 @@ class Coordinator:
             return report
         if method == "server_address":
             return {"server": self.bindings.server_label}
+        if method == "worker_status":
+            return self.worker_manager.status()
         if method == "session_origins":
             return await self.bindings.session_origins()
         identity = (params["harness_instance_id"], params["session_key"])
@@ -871,7 +899,10 @@ class Coordinator:
                     requester_member_id=params.get("requester_member_id"),
                 )
             except ClientError as exc:
-                raise ClientError(exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}") from None
+                raise ClientError(
+                    exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}",
+                    reason=exc.reason, disposition=exc.disposition,
+                ) from None
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":
@@ -1164,8 +1195,10 @@ class Coordinator:
             return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return
-        self.delivery.connecting(session)
-        for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
+        # Install the first gate before any delivery worker can begin waiting.
+        ready = self.delivery.connecting(session)
+        self._start_worker(session, self._watch(session.binding, session, ready))
+        for worker in (self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
             self._start_worker(session, worker(session.binding, session))
 
     def stop_session(self, session):
@@ -1195,7 +1228,7 @@ class Coordinator:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
-    async def _watch(self, binding, session):
+    async def _watch(self, binding, session, ready=None):
         delay = 0.25
         rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
         while True:
@@ -1216,12 +1249,14 @@ class Coordinator:
                         watch_marks = getattr(self._room_commands, "watch_marks", None)
                         marks = watch_marks(self._binding(session)) if watch_marks else nullcontext()
                         async with marks as report_marks:
-                            ready = self.delivery.connecting(session)
+                            if ready is None:
+                                ready = self.delivery.connecting(session)
                             probe = asyncio.create_task(self._negotiate(session, ready, profile, report_marks))
                             try:
                                 await self._watch_stream(binding, session, signals)
                             finally:
                                 self.delivery.disconnected(session, ready)
+                                ready = None
                                 probe.cancel()
                                 await asyncio.gather(probe, return_exceptions=True)
                     delay = 0.25
@@ -1238,11 +1273,15 @@ class Coordinator:
                         await self.bindings.learn_end(session, self.lifecycle.sync_retirement)
             except (OSError, OverflowError, sqlite3.Error):
                 pass
+            finally:
+                # A first attempt can end before the stream opens.
+                if ready is not None:
+                    self.delivery.disconnected(session, ready)
+                    ready = None
             if session.identity in self.bindings.retired or (
                 (session.unbound or session.displaced_info is not None) and session.pending_bind is None
             ):
                 return
-            self.delivery.disconnected(session)
             wait = delay
             if rejected:
                 wait = rejected_delay

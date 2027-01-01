@@ -190,6 +190,31 @@ class Supervisor:
     def ownership_pending(self, identity):
         return identity[0] == self.install_id and not self.opened.is_set()
 
+    def running_turns(self) -> int:
+        """How many recorded worker turns are still provably their own, for the owner's status.
+
+        A record can outlive its process and a number can belong to a foreign
+        process, so only a turn the harness still proves counts. The read changes
+        nothing and never waits for a lock. A journal that is not open, a missing
+        check and anything the check cannot answer raise, and the status is
+        unavailable rather than a count.
+        """
+        path = self.socket.with_name(self.socket.name + ".workers.sqlite3")
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            rows = db.execute("SELECT pid, pgid, started FROM launches WHERE pid IS NOT NULL").fetchall()
+        runs = self.run_turn.runs
+        turns = 0
+        for pid, pgid, started in rows:
+            if not (is_integer(pid, 2, 2**31 - 1) and type(pgid) is int and pid == pgid
+                    and is_string(started) and started != "None"):
+                continue  # Not a record that can describe a running turn.
+            try:
+                counted = runs(pid, pgid, started)
+            except Exception as exc:  # Any failed check is "can't tell", never a zero.
+                raise OSError("A recorded turn cannot be checked") from exc
+            turns += counted is True
+        return turns
+
     def _schedule(self, coroutine):
         task = asyncio.create_task(coroutine)
         self.tasks.add(task)
@@ -1209,7 +1234,10 @@ class Supervisor:
                     reachable = await self._reachable(worker)
                     probe = time.monotonic() + 2
             try:
-                await asyncio.wait_for(wake.wait(), 0.5)
+                if unconfirmed and wake.is_set():
+                    await asyncio.sleep(0.5)  # A set event returns at once; pause instead of spinning.
+                else:
+                    await asyncio.wait_for(wake.wait(), 0.5)
             except TimeoutError:
                 pass
             if not protected and reachable:

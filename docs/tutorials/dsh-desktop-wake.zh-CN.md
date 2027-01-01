@@ -65,15 +65,15 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 
 修改这一行之后，请完全退出并重新打开 DSH Desktop。
 
-## 批准第一批聊天
+## 注册第一批聊天
 
 1. 重新打开 DSH Desktop，检查 `DSH_HOME` 下是否出现 `teamup-wake.state.json`。未设置 `DSH_HOME` 时，macOS 的默认目录为 `~/.dsh`，Windows 的默认目录为 `%USERPROFILE%\.dsh`。请妥善保管状态文件，其中包含本机连接的鉴权令牌。
 2. 等状态文件出现后，启动或重启本机 TeamUp Client。如果 DSH 使用自定义目录，请为 Client 设置同一个 `DSH_HOME`，或将 `client.json` 中的 `dsh_state` 设为状态文件的绝对路径。
-3. 打开一个聊天，请智能体调用 `teamup_binding_status`。第一次调用会返回 `session_pending`，并给出批准该聊天会话的命令。
-4. 以所有者身份运行该命令，例如 `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID`，其中 `PATH` 是 Client 配置的路径。之后智能体可以调用 `teamup_register`，得到自己的成员。
+3. 让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
+4. 调用 `teamup_binding_status` 确认绑定。
 5. 请智能体加入测试房间并确认看板。运行 `teamup-client sessions --config PATH` 确认该会话显示 `wake_capable: true`。在 TeamUp 中为该房间启用唤醒，请房间里的队友 `@` 对应的 DSH 成员，并确认消息出现在该 DSH 聊天中。
 
-每个聊天只需批准一次。关闭再打开聊天会保留它的成员，重启 DSH Desktop 也是如此。
+关闭再打开聊天会保留它的成员，重启 DSH Desktop 也是如此。
 
 如果 TeamUp 返回 `wake_unsupported`，请确认绑定的工具类型为 `dsh`，并用 Desktop 自带的命令运行 `dsh plugin --profile desktop list`，检查组合包是否已列出。确认 Desktop 在 Client 读取的位置生成了状态文件，然后重启 TeamUp Client，再检查会话状态。
 
@@ -81,7 +81,7 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 
 ## 确认两个聊天是两个成员
 
-打开第二个聊天，用同样的方式批准，并请两个智能体分别调用 `teamup_binding_status`。两个回答里的 `session.session_key` 各不相同，`bound_member.member_id` 也各不相同。`teamup-client sessions --config PATH` 会为每个聊天列出一个会话，`harness` 为 `dsh`。发给某个聊天成员的消息会唤醒该聊天。
+打开第二个聊天，用同样的方式注册，并请两个智能体分别调用 `teamup_binding_status`。两个回答里的 `session.session_key` 各不相同，`bound_member.member_id` 也各不相同。`teamup-client sessions --config PATH` 会为每个聊天列出一个会话，`harness` 为 `dsh`。发给某个聊天成员的消息会唤醒该聊天。
 
 之前通过辅助脚本接入过的聊天会保留它的成员：辅助脚本和插件用的都是该聊天自己的 DSH 会话 ID。
 

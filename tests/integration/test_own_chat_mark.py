@@ -79,7 +79,8 @@ class Chat:
         if decide:
             with pytest.raises(ClientError) as refused:
                 self.ask("list_rooms")
-            assert refused.value.code == "session_pending"
+            # A signed-in ordinary chat joins by itself, a stray one of a worker installation waits (joining.md).
+            assert refused.value.code == ("session_pending" if install == "workers" else "not_registered")
             desk.decide(self.session, install=install, **({} if install == "workers" else {"owner_decision": True}))
         self.member = self.ask("register", name="Careful Reader", description="Reads.")["member_id"]
         self.settle()
@@ -107,6 +108,33 @@ class Chat:
     def meet_the_server(self):
         """After a start: a command in another room reads what this Server says that it knows."""
         self.acknowledge(self.elsewhere)
+
+    def can_mark(self, within=15):
+        """After a start: until the Client has heard a clear yes there is no mark, and no message waits for it.
+
+        Before its connection is up, the Client may also say that the Server is unavailable.
+        """
+        deadline = time.monotonic() + within
+        while True:
+            key = f"can mark {uuid4()}"
+            try:
+                self.say("dm", key, CALL)
+                if marks(self.desk, key)[-1]:
+                    return
+            except ClientError as error:
+                if error.code not in ("not_sent", "unavailable"):
+                    raise
+            assert time.monotonic() < deadline, "the Client never marked a message after its start"
+            time.sleep(0.2)
+
+    def say_as_told(self, place, key, source=None):
+        """Right after a start a message may not get out. Then the Client says to send the same one again."""
+        try:
+            return self.say(place, key, source)
+        except ClientError as error:
+            if error.code != "not_sent":
+                raise
+            return self.say(place, key, source)
 
     def acknowledge(self, room):
         self.ask("ack_board", room_id=room, version=self.ask("get_board", room_id=room)["version"])
@@ -373,7 +401,7 @@ def test_after_a_release_a_session_of_its_own_gets_the_member_back(desk, release
         assert released.returncode == 0, released.stderr
         refused = desk.command("bind", "ordinary", chat.session, chat.member)
         assert refused.returncode != 0 and "normal_member_pinned" in refused.stderr
-        own = desk.knock("one for each chat")
+        own = desk.knock("one for each chat", waits=True)  # The older Client still asks.
         desk.decide(own, install="one for each chat")
         if by == "session":
             desk.ask(own, "connect_binding", "one for each chat", member_id=chat.member)
@@ -510,7 +538,7 @@ def test_the_client_neither_waits_nor_fails_when_it_cannot_ask(desk, trouble):  
         desk.relay.held["GET", CAPABILITIES] = silence
     try:
         with desk.client():
-            chat.say("dm", "warm-up")  # The Client has found its member again.
+            chat.say_as_told("dm", "warm-up")  # The Client has found its member again.
             start = time.monotonic()
             chat.say("dm", "first", CALL)
             assert time.monotonic() - start < 5
@@ -698,6 +726,7 @@ def test_a_repeat_keeps_the_first_mark(desk, place, restart, first, later):  # n
             chat.say(place, "first", later)
     if restart:
         with desk.client():
+            chat.can_mark()
             chat.meet_the_server()
             chat.say(place, "first", later)
     assert set(marks(desk, "first")) == {first is CALL}

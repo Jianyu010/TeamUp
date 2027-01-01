@@ -642,6 +642,9 @@ def codex_session(meta: Any) -> dict | None:
     extra = getattr(meta, "model_extra", None) or {}
     thread = extra.get("threadId")
     if isinstance(thread, str) and thread:
+        turn = extra.get("x-codex-turn-metadata")
+        if isinstance(turn, dict) and "subagent_kind" in turn:
+            return {"id": thread, "kind": "codex", "helper": True}
         return {"id": thread, "kind": "codex"}
     return None
 

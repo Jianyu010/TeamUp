@@ -609,6 +609,15 @@ def account_token(server, name):
         )["access_token"]
 
 
+async def let_in(client, agent):
+    """A chat of a Client that only has the old shared key waits for its owner."""
+    async with client.session(thread=agent) as call:
+        await call("list_rooms", error="session_pending")
+    await client.owner("sessions", "approve", client.name, agent)
+    async with client.session(thread=agent) as call:
+        await call("list_rooms", error="not_registered")
+
+
 @pytest.mark.parametrize("registered_with", ["enrollment_key", "account"])
 def test_another_account_cannot_cut_a_working_agent_off(ws, registered_with):
     key = new_secret()
@@ -626,6 +635,8 @@ def test_another_account_cannot_cut_a_working_agent_off(ws, registered_with):
         client.config_path.write_text(json.dumps(config))
 
     async def register():
+        if registered_with == "enrollment_key":
+            await let_in(client, agent)
         async with client.session(thread=agent) as call:
             seen["member"] = (await call("register", name="First", description="Works."))["member_id"]
             seen["room"] = (await call("create_room", name="Room 854"))["room_id"]
@@ -798,6 +809,7 @@ def test_a_member_of_the_enrollment_key_comes_back_with_its_moved_server(ws, rel
         client.config_path.write_text(json.dumps({**rest, "server_url": address, **credential}))
 
     async def register():
+        await let_in(client, agent)
         async with client.session(thread=agent) as call:
             seen["member"] = (await call("register", name="First", description="Works."))["member_id"]
 

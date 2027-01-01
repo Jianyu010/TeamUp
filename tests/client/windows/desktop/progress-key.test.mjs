@@ -41,6 +41,23 @@ test('after a final refusal the same note goes out with a new key',async()=>{
   }
 });
 
+// The other side of the rule (#1119, F26): an answer that can no longer be repeated gives the
+// next note a new key, so the same words can be sent again.
+test('after an answer that is final the same note goes out with a new key',async()=>{
+  for(const error of [
+    failure('conflict',outcome('confirmed','server_conflict',true)),
+    failure('conflict',outcome('confirmed','server_conflict',false)),
+    failure('unavailable',outcome('never_sent','unavailable',false)),
+    failure('unavailable',outcome('temporary','unavailable',false)),
+  ]) {
+    const {keys,results}=await report([error,{task_id:task}]);
+    assert.equal(keys.length,2);
+    assert.ok(keys[1]);
+    assert.notEqual(keys[1],keys[0],error.code+' '+JSON.stringify(error.disposition)+': the used key was sent again');
+    assert.equal(results[1].state,'ready');
+  }
+});
+
 // Guards what already works: a new key here could record the note twice.
 test('a note that may have arrived or only has to wait keeps its key',async()=>{
   for(const error of [

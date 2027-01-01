@@ -95,6 +95,44 @@ def proves(pid, pgid, started):
         return False
 
 
+class Unreadable(OSError):
+    """The system does not let the Client look at the recorded process."""
+
+
+def runs(pid, pgid, started):
+    """Whether the recorded process is still provably its own, in three answers.
+
+    True: the number leads the recorded group with the recorded start time.
+    False: it is gone, has ended, or the number belongs to a foreign process.
+    Raises Unreadable when the system does not let the Client look.
+    """
+    if pid != pgid or pid <= 1 or not started or started == "None":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        raise Unreadable("The system does not let the Client look at the process") from None
+    if ended(pid):
+        # ended() is True also on a system that cannot look at a process at all,
+        # which the Client's own process tells apart from one that has ended.
+        if start_time(os.getpid()) is None:
+            raise Unreadable("The system does not let the Client look at the process")
+        return False
+    current = start_time(pid)
+    if current is None:
+        raise Unreadable("The system does not let the Client look at the process")
+    if current != started:
+        return False
+    try:
+        return os.getpgid(pid) == pgid
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        raise Unreadable("The system does not let the Client look at the process") from None
+
+
 def _gate(go, workspace, argv):
     ready, _, _ = select.select([go], [], [], _GATE_SECONDS)
     data = os.read(go, 1) if ready else b""

@@ -68,9 +68,10 @@ class Refusing(Server):
         return await super().request(method, path, token, **kwargs)
 
 
-def config(address=A, *, bindings=(), installs=(INSTALL,)):
+def config(address=A, *, bindings=(), installs=(INSTALL,), signed_in=True):
     return SimpleNamespace(
-        server_url=address, account_token="account", enrollment_key=None,
+        server_url=address, account_token="account" if signed_in else None,
+        enrollment_key=None if signed_in else "legacy",
         bindings=bindings, installs=installs,
     )
 
@@ -238,10 +239,12 @@ def test_a_session_approved_at_another_address_belongs_there(scenario):
     async def body(path):
         with open_store(path) as store:
             pending = Install("installer", IDENTITY[0])
-            with pytest.raises(ClientError):
-                await manager_for(store, Server(), A, installs=(pending,)).resolve(
+            # Only the old shared key: the session waits (docs/modules/joining.md).
+            with pytest.raises(ClientError) as waits:
+                await manager_for(store, Server(), A, installs=(pending,), signed_in=False).resolve(
                     IDENTITY, pending, REF
                 )
+            assert waits.value.code == "session_pending"
             manager = manager_for(store, Server(), B, installs=(pending,))
             manager.decide_session(IDENTITY, "approved")
             assert not manager.sessions[IDENTITY].withheld
