@@ -1,0 +1,80 @@
+# THROWAWAY, never merged: is the scenario wrapper the cause of 11 failed window cases? (#1078)
+name: Proof · Wrapper and orphans (throwaway)
+on:
+  push:
+    branches: [proof/1078-reap]
+permissions: {}
+jobs:
+  cases:
+    name: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [wrapper, plain, repaired]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: ubuntu-24.04
+      TEAMUP_RESULTS_DIR: results
+      TEAMUP_VERSION: 0.5.4.dev1
+    steps:
+      - name: Fetch main (API tarball, no git)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner
+          rm -f "$RUNNER_TEMP/tree.tar.gz"
+      - name: Prepare a disposable scenario directory
+        run: |
+          scenario_dir=$(mktemp -d /tmp/tu-ci-XXXXXX)
+          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
+      - name: Prepare Chromium for the browser scenarios
+        timeout-minutes: 5
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Repair (throwaway)
+        if: ${{ matrix.variant == 'repaired' }}
+        run: python3 .github/proof_repair.py
+      - name: Tests of the wrapper
+        if: ${{ matrix.variant != 'plain' }}
+        continue-on-error: true
+        run: uv run --no-sync pytest tests/scripts/ci/test_limited_step.py -q -p no:cacheprovider 2>&1 | tail -15
+      - name: The 11 window cases
+        timeout-minutes: 20
+        env:
+          TEAMUP_SCENARIOS: nightly
+          TEAMUP_REQUIRE_BROWSER: "1"
+          TEAMUP_SCENARIO_ONLY: NS-49A,NS-49B,NS-54A,NS-54B,NS-55A,NS-55B,NS-55C,NS-55D,NS-55E,NS-55F,NS-55G
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+          WRAP: ${{ matrix.variant != 'plain' && 'python3 -E -s -m scripts.ci.limited_step --limit 1100 --out results/nightly/step.json --' || '' }}
+        run: |
+          code=0
+          $WRAP uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider > "$RUNNER_TEMP/out.log" 2>&1 || code=$?
+          python3 - <<'PY'
+          import json
+          for x in json.load(open("results/nightly/scenarios.json"))["scenarios"]:
+              print(x["id"], x["status"], x["duration_s"], "still running" if "Clients still running" in (x["detail"] or "") else "")
+          PY
+          tail -1 "$RUNNER_TEMP/out.log"; echo "exit code $code"
