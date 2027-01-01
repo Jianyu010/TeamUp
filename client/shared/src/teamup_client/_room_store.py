@@ -208,8 +208,8 @@ class RoomStore:
         )
         where = f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}"
         if kind == "acknowledge_board" and retry_key is None:
-            # Only a closed unknown acknowledgement can give way to a fresh one.
-            where += " AND NOT (blocked = 1 AND attempts > 0 AND receipt IS NULL)"
+            # Keep a confirmed acknowledgement until its result is released or blocked.
+            where += " AND NOT (blocked = 1 AND attempts > 0)"
         return self._get_command(where, (scope.actor, kind, *selector[1]))
 
     def reviewable_draft(

@@ -498,6 +498,11 @@ class RoomCommands[ActiveBinding: Binding]:
                 error.disposition = None
             elif error.disposition is None:
                 _describe(error)
+            elif (method == "ack_board" and error.code == "command_result_unavailable"
+                  and error.disposition["state"] == "confirmed"
+                  and error.disposition["reason"] in {"server_restored", "membership_changed"}):
+                raise ClientError(error.code, "The previous acknowledgement no longer applies. Read the Board and acknowledge it again.",
+                                  reason=error.reason, disposition=error.disposition) from None
             elif (method == "ack_board" and error.code == "command_outcome_unknown"
                   and error.disposition["state"] == "unknown" and not error.disposition["can_retry"]):
                 raise ClientError(error.code, "The acknowledgement outcome is unknown. Read the Board and acknowledge it again.",
