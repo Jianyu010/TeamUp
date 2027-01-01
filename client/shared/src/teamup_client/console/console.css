@@ -174,6 +174,11 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #sessions .node:not(:hover,:focus-visible) .member-owner,
 #sessions .session-ready:not(:hover,:focus-visible,[aria-expanded="true"]) > span > small:not(.wake-unconfirmed) { display: none; }
 #sessions .node.session-ready > span > small.join-detail { display: block; }
+#sessions .node.session-ready > span > small.new-mark { display: inline-block; }
+.new-count, #sessions .node small.new-mark {
+  padding: 0 6px; border-radius: 9px; background: var(--accent); color: #12201c;
+  font-size: 11px; font-weight: 600; line-height: 18px;
+}
 #sessions .session-ready > span > small, .member-owner { color: var(--muted); font-size: 11px; }
 #sessions .session-ready > span > .wake-unconfirmed { color: #ebc487; }
 .empty { color: var(--muted); padding: 12px; text-align: center; }

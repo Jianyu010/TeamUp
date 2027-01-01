@@ -1689,6 +1689,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reader.session_remove(params["session"])
             return self._reader.session_action(params["session"], room_id, membership_id)
 
+        if path == "/api/sessions/seen":
+            if query:
+                raise ValueError
+            body = self._action_body(required=True)
+            if (
+                set(body) != {"sessions"}
+                or not isinstance(body["sessions"], list)
+                or not all(isinstance(item, str) for item in body["sessions"])
+            ):
+                raise ValueError
+            return self._reader.sessions_seen(body["sessions"])
+
         if path == "/api/room-archive":
             params = self._params(query)
             if set(params) != {"session", "room"} or not is_uuid(params["room"]):

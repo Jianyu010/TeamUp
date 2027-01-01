@@ -2236,6 +2236,15 @@ class NoticeStore:
         ).fetchone()
         return bool(seen[0]) if seen else None
 
+    def mark_admissions_seen(self, identities):
+        """The person saw these chats in My sessions. Only what they were shown is marked."""
+        with self._db:
+            self._db.executemany(
+                "UPDATE session_admissions SET seen = 1 "
+                "WHERE harness_instance_id = ? AND session_key = ? AND seen = 0",
+                list(identities),
+            )
+
     def admissions(self):
         """The identities of the chats that joined by themselves."""
         return {

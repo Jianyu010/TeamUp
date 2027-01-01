@@ -1053,6 +1053,17 @@ class Coordinator:
             "harness_instance_id": identity[0], "session_key": identity[1], "state": "rejected",
         })
 
+    async def console_sessions_seen(self, session_ids: list[str]) -> dict:
+        """What the page showed in My sessions is marked as seen (joining.md).
+
+        An ID this Client doesn't know is skipped; a chat that joins later is not marked.
+        """
+        identities = [
+            identity for identity in map(self._console_identity, session_ids) if identity is not None
+        ]
+        self._notices.mark_admissions_seen(identities)
+        return {"state": "ready"}
+
     async def console_retired_history(
         self,
         session_id: str,

@@ -1321,6 +1321,14 @@ class ConsoleReader:
         except ClientError as exc:
             return {"state": exc.code}
 
+    async def sessions_seen(self, session_ids: list[str]) -> dict:
+        if self._lifecycle is None:
+            return {"state": "ready"}
+        try:
+            return await self._lifecycle.console_sessions_seen(session_ids)
+        except ClientError as exc:
+            return {"state": exc.code}
+
     async def retired_history(
         self,
         session_id: str,
