@@ -4,10 +4,12 @@ docs/modules/managed-workers.md at 3f350fe159a6c01a95f0d2a0497a9b2873cf9c20 merg
 experimental 772d5ebb88f93b8ffd026eec2174ba7142b023f4, "Simple use cases for #993", row 4 of
 step 1: "Native Windows | no journal file, no permission record and no process; the status works
 and says that the platform is not supported". "Seeing the manager" gives the answer of
-``teamup-client workers status`` in step 1; "The three parts and what each one owns" keeps the
-permission records in ``<socket>.workers.sqlite3``; "Next to nothing" says that this file appears
-only with the first start; "Platforms" repeats the row for native Windows. The three POSIX rows
-are in test_worker_manager_step1.py.
+``teamup-client workers status`` in step 1; "Steps" says that the worker manager exists in every
+Client; "The three parts and what each one owns" keeps the permission records in
+``<socket>.workers.sqlite3``; "Next to nothing" says that this file appears only with the first
+start; "Platforms" repeats the row for native Windows. Rows 1 and 3 run on every platform and are
+in test_worker_manager_step1.py; row 2 needs the POSIX worker harness and is in
+test_worker_manager_step1_posix.py.
 
 This test needs a native Windows run and skips itself everywhere else.
 """
@@ -83,6 +85,8 @@ def test_native_windows_answers_the_status_without_journal_permission_or_process
                                description="test task marker", client_task_id="windows-step-1")
                     await asyncio.sleep(2)
                 status = workers_status(developer.config_path)
+                # "Steps": the worker manager exists in every Client; "Platforms": native Windows
+                # has no worker supervisor, which is what ``supported`` says.
                 assert status["manager"] is True and status["manager_id"]
                 assert status["platform"] == sys.platform == "win32"
                 assert status["supported"] is False, "the status must say that the platform is not supported"
