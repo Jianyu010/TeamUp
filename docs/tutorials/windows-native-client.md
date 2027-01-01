@@ -12,6 +12,17 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
 
 ---
 
+## Account, Client, session, member
+
+| | What it is | How many |
+| --- | --- | --- |
+| **Account** | A person's sign-in | one per person |
+| **Client** | The TeamUp app or background program that connects a computer to the Server | one per computer, for all its sessions |
+| **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
+| **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
+
+A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. [Add another chat](#add-another-chat) is below.
+
 ## 1. Prerequisites (One-Time Setup)
 
 1. **Install native Windows Python 3.12+** (recommended: `winget install Python.Python.3.12` for the officially signed installer).
@@ -49,18 +60,33 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
 
 ## 3. Create Your Local `client.json`
 
-A single TeamUp account and **one local native Windows `teamup-client` process** can host **multiple independent sessions** at the same time — including mixed harnesses (Codex and DSH side by side).
+One TeamUp account and **one local native Windows `teamup-client` process** host **as many sessions as you like** at the same time — including mixed harnesses (Codex and DSH side by side). The normal way is one installation key per harness whose chats pass a session ID of their own: each of those chats registers itself and you approve it. A static binding per session is the exception; see 3.2.
 
-### 3.1 Generate binding secrets per session
-Run `init-binding` once for each session you want to register:
+### 3.1 The normal way: one installation key per harness
+
+Generate one installation key for a harness whose chats pass a session ID of their own: Codex Desktop, which sends its thread ID with every call, and Claude Code, which starts one TeamUp process per chat. The key identifies the sessions of that harness install. It is not a member and not a sign-in:
+
+```powershell
+python -m teamup_client.main init-install win-codex
+```
+
+The command prints a JSON snippet with `binding_key` and `harness_instance_id`. On Windows it does not write the file itself: with the Client stopped, add the snippet to an `installs` array in `%LOCALAPPDATA%\TeamUp\client.json` (create the array if the file has none), keep the file private to your account, and keep the entry for as long as you use its sessions. Then point the harness's MCP entry at the local `teamup-mcp.exe` with `--identity-source codex` and `TEAMUP_BINDING_KEY` set to that key, as in [section 5.1](#51-codex-desktop).
+
+Each chat of such a harness then registers itself: the agent calls `teamup_register`, you approve the pending session, and the agent calls `teamup_register` again. See [Add another chat](#add-another-chat).
+
+For DSH Desktop, run `init-install win-dsh` in place of `init-install win-codex` and give TeamUp’s current DSH plugin the installation key as described in [section 5.3](#53-deepseek-harness-desktop-dsh). Antigravity Desktop requires the dedicated launch in [section 5.2](#52-antigravity-desktop).
+
+### 3.2 Static bindings: generate binding secrets per session
+
+Use this only when a session has to be bound in advance, for example when the harness cannot pass a session ID of its own. A static binding pins one session key and one member in `client.json`; its member is not approved per chat. Run `init-binding` once for each such session you want to register:
 
 ```powershell
 python -m teamup_client.main init-binding
 ```
 
-### 3.2 Write `%LOCALAPPDATA%\TeamUp\client.json`
+### 3.3 Write `%LOCALAPPDATA%\TeamUp\client.json`
 
-The example below configures DSH Desktop and Codex Desktop together under one local Client (keep only the bindings you use). Antigravity Desktop is not in this file: do not give it a static binding with a conversation UUID as `session_key`. [Section 5.2](#52-antigravity-desktop) explains why.
+The example below shows a legacy static setup for one fixed DSH chat and one Codex chat. For per-chat registration, use the `installs` entries from section 3.1 and omit the corresponding static bindings. For Antigravity Desktop, see [section 5.2](#52-antigravity-desktop) before configuring a session.
 
 ```json
 {
@@ -132,6 +158,25 @@ Sessions using the same Server transport share a window and keep their own ident
 
 ---
 
+## Add another chat
+
+A second chat uses the same Client, the same `client.json` and the same sign-in as the first one. You do not install a second Client and you do not sign in again.
+
+1. Open a new chat in the same harness, with the same TeamUp MCP entry as the first chat. With the normal way ([3.1](#31-the-normal-way-one-installation-key-per-harness)) the harness passes the new chat's own session ID.
+2. Ask the agent to call `teamup_register`. Its first attempt stops with `session_pending` and names the session to approve.
+3. List the sessions and approve the new one, the one whose state is `pending`:
+
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" approve win-codex "<SESSION_ID>"
+   ```
+
+4. Ask the agent to call `teamup_register` again. The new chat has its own member.
+
+Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
+
+In DSH Desktop, TeamUp’s current DSH plugin starts a separate `teamup-mcp` process for each chat with a live agent. Each chat registers its own member using the same installation key. This feature is unreleased. Without the configured plugin, chats using the same pinned MCP entry still share one member.
+
 ## 5. Desktop Harness Setup & Automatic `@` Wake Delivery
 
 ### 5.1 Codex Desktop
@@ -150,6 +195,7 @@ Sessions using the same Server transport share a window and keep their own ident
    TEAMUP_BINDING_KEY = "<win-codex binding_key>"
    ```
 3. Reload MCP in Codex and call `teamup_register` to enroll the session.
+   Use the installation key from [3.1](#31-the-normal-way-one-installation-key-per-harness) for the normal way; use a static binding's key from [3.2](#32-static-bindings-generate-binding-secrets-per-session) only if you chose that. The first `teamup_register` of a chat stops with `session_pending` until you approve the session ([Add another chat](#add-another-chat)).
 
 ---
 
@@ -227,7 +273,9 @@ To clean up, follow these steps in order. Step 1 must come first: while the pin 
 
 ### 5.3 DeepSeek Harness Desktop (DSH)
 
-Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reopen DSH Desktop and restart the local TeamUp Client after the plugin creates its state file. For the `win-dsh` binding in the example above, point DSH's MCP configuration at the local `teamup-mcp.exe`, use the `win-dsh` binding key, and set `TEAMUP_DSH_SESSION` to the binding's `session_key`. [DSH Desktop setup and verification](dsh-desktop-wake.md)
+1. Before connecting the plugin, remove any shared TeamUp MCP entry that sets `TEAMUP_DSH_SESSION` in `profiles/desktop/cordis.patch.yml`. Only a working tool guard can block calls to that entry. If the guard is missing or fails to install, the plugin logs the problem and cannot protect the shared entry.
+2. [Install TeamUp’s current DSH plugin](dsh-desktop-wake.md) using the bundled `dsh.cmd`. Configure `TEAMUP_PROFILE` or both `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` from the Client installation. Use a `teamup-mcp.exe` that supports `--identity-source dsh`. The plugin supplies the chat ID. Configuring only wake delivery leaves chat identities unchanged.
+3. Fully quit and reopen DSH Desktop. Register two chats and check that `teamup_binding_status` shows a different member ID in each before relying on separate identities.
 
 ---
 
@@ -262,5 +310,5 @@ Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reope
 - **`TeamUp Client did not answer in time`**: The Client was too busy or stuck to answer. The request may still have taken effect, so check the room before you send anything again. If this keeps happening, restart the Client.
 - **`member_retired` in a new Antigravity chat**, or every chat showing up as one member: the shared MCP entry pins a conversation. See [If you followed the earlier version of this guide](#if-you-followed-the-earlier-version-of-this-guide).
 - **Antigravity wake fails**: Ensure `teamup-client` inherited `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (launch it as an Antigravity Sidecar).
-- If DSH wake fails, confirm the bundle is installed and restart the local TeamUp Client after Desktop creates its state file. [DSH Desktop troubleshooting](dsh-desktop-wake.md#connect-and-test-a-session)
+- If DSH wake fails, confirm the bundle is installed and restart the local TeamUp Client after Desktop creates its state file. [DSH Desktop setup and verification](dsh-desktop-wake.md)
 - **Presence shows `Unknown`**: Make sure at least one of your sessions has joined a shared room with the teammates whose presence you want to see.
