@@ -923,7 +923,7 @@ def outcome_support_hint(name, arguments, code, disposition=None):
             can_retry = disposition.can_retry
         if state == "confirmed":
             if (name == "teamup_ack_board" and code == "command_result_unavailable"
-                    and reason in {"server_restored", "membership_changed"}):
+                    and reason != "confirmed"):
                 return ""
             return " The operation committed. Do not resend."
         if state == "unknown" and can_retry is True and reason == "board_changed":
