@@ -504,6 +504,13 @@ repeats the write every 30 seconds while it runs. Later mentions for this worker
 wait. Only if the Client ends before the write succeeds does the turn count as
 interrupted.
 
+**Restart.** When the journal opens, even after a lock clears, the Client
+claims all validated worker sessions before it judges a saved answer or its
+failure notice. Each worker can send without waiting for another worker's
+network checks. A session that is still being restored has not refused the
+answer. Only confirmed delivery or a final reason listed under *Give up*
+ends recovery.
+
 **Send.** Before every attempt the Client checks the policy and any required
 consent, the bindings, the worker's and the lead's membership and the open
 task, and acknowledges the current Board. Installation, room and lead must
