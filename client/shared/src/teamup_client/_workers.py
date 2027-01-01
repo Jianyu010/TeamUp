@@ -1370,6 +1370,12 @@ class Supervisor:
                     membership(roster, sender)
                     membership(roster, lead)
                     current = await call_as_sender("get_task", room_id=self.room, task_id=worker.task)
+                    # An incomplete task is a failed read, not a decision about authority.
+                    if not (is_string(current["title"]) and current["status"] in ("open", "finished")
+                            and is_uuid(current["creator_member_id"]) and is_uuid(current["task_id"])
+                            and is_uuid(current["room_id"]) and isinstance(current["participant_member_ids"], list)
+                            and all(is_uuid(member) for member in current["participant_member_ids"])):
+                        raise ValueError("Incomplete task response")
                     _require(current["task_id"] == worker.task and current["room_id"] == self.room
                              and current["title"].startswith(self._prefix(worker.kind))
                              and current["status"] == "open"
