@@ -222,6 +222,13 @@ requests after the scan wait for the journal and the usual permission checks.
 Worker mentions stay `waiting` without consuming their restore time. Interactive
 requests during the delay get the existing temporary `unavailable` error.
 
+While the worker history cannot be read, an approval with `owner_decision`
+returns `unavailable` and writes neither approval nor proof, `record_session_origin`
+and the list of origins return `unavailable` without contacting the Server, and
+the owner's `sessions` report carries `worker_history_unavailable: true`.
+Ordinary approvals, rooms and other chats continue, and the CLI still permits
+approval without proof.
+
 A damaged or unreadable journal that prevents initialization at the first
 attempt still stops a Client started with the option. If another storage error
 appears after a startup lock, the Client logs `journal_unavailable` once,
@@ -527,7 +534,9 @@ turn is finished: no interruption notice goes out for it. If the write fails,
 for example because the disk is full, the Client keeps the answer in memory and
 repeats the write every 30 seconds while it runs. Later mentions for this worker
 wait. Only if the Client ends before the write succeeds does the turn count as
-interrupted.
+interrupted. The journal holds one saved answer per task. A later turn of the
+same task does not start until the first answer is settled, so two answers of
+one task are never in the journal at the same time.
 
 **Restart.** When the journal opens, even after a lock clears, the Client
 claims all validated worker sessions before it judges a saved answer or its
@@ -582,7 +591,10 @@ journal, `<socket>.workers.sqlite3`, and while it is being sent also in the
 are private to the local account and overwrite deleted text (`secure_delete`).
 Another program with that account's rights can read them, including a worker
 ([#1008](https://github.com/Jianyu010/TeamUp/issues/1008)). The text never
-appears in a log, on stderr or in a status.
+appears in a log, on stderr or in a status. The lead's local notification store
+keeps a preview of the posted message, up to its first 140 characters, in
+`<socket>.notices.sqlite3` for as long as that notice exists; that file is
+private to the local account too and does not overwrite deleted text.
 
 - Every start of a Client with this rule deletes, in both files, the text of
   settled answers and of answers older than seven days, with or without

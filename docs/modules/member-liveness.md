@@ -25,7 +25,7 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 
 | `state` | Meaning |
 | --- | --- |
-| `ready` | Wake is permitted for this session, a harness driver is attached (a known Codex thread, a live Claude Code socket, or another implemented driver; for `dsh`, the selected state file is usable at that moment and the app has not refused this chat), and recent wakes have not failed |
+| `ready` | Wake is permitted for this session, a harness driver is attached (a known Codex thread, a live Claude Code socket, or another implemented driver; for `dsh`, the selected state file is usable at that moment, with everything the driver chosen at startup requires (`tracked-queue-v1` in `capabilities` for the tracked DSH queue driver, not for the legacy DSH driver), and the app has not refused this chat), and recent wakes have not failed |
 | `disabled` | The owner turned wake off for this session, or it has no permitted rooms |
 | `no_driver` | Nothing is attached that TeamUp could wake. For `dsh` this includes a state file that is not usable at that moment, and a chat whose connection the app refused or that the app answered `not_found` for |
 | `restricted` | Wake admits only a nonempty `senders` list, so TeamUp room notices such as check-ins cannot start a turn |
