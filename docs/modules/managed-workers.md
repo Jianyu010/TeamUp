@@ -230,10 +230,13 @@ Ordinary approvals, rooms and other chats continue, and the CLI still permits
 approval without proof.
 
 A damaged or unreadable journal that prevents initialization at the first
-attempt still stops a Client started with the option. If another storage error
-appears after a startup lock, the Client logs `journal_unavailable` once,
-leaves a damaged file unchanged and retries every 30 seconds with the same
-waiting rules until workers can resume without a restart.
+attempt still stops a Client started with the option. A start that ends on a
+storage error other than a lock is unchanged: it ended this way before the
+claims and the lease replacement, and the person is told on stderr with the
+file's name and never its folder. If another storage error appears after a
+startup lock, the Client logs `journal_unavailable` once, leaves a damaged
+file unchanged and retries every 30 seconds with the same waiting rules
+until workers can resume without a restart.
 Without the option, a failed cleanup still logs one redacted diagnostic
 and the Client starts without workers.
 
@@ -542,9 +545,11 @@ one task are never in the journal at the same time.
 claims all validated worker sessions before it judges a saved answer or its
 failure notice. In the same step, the Client replaces any fallback lease
 loaded for a claimed session with the managed worker lease and removes the
-saved fallback. Until the journal identifies which sessions belong to the
-supervisor, mentions for that installation stay `waiting` and cannot go to
-a fallback driver. Other installations continue as usual.
+saved fallback. The saved leases are replaced all together or not at all: a
+step that fails leaves them as they were. Until the journal identifies which
+sessions belong to the supervisor, mentions for that installation stay
+`waiting` and cannot go to a fallback driver. Other installations continue
+as usual.
 
 Each worker can send without waiting for another worker's
 network checks. A session that is still being restored has not refused the
