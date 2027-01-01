@@ -892,6 +892,8 @@ def outcome_support_hint(name, arguments, code, disposition=None):
         if state == "unknown" and can_retry is True and reason == "board_changed":
             return " First read the Board, then acknowledge the Board and repeat the exact same call."
         if state == "unknown" and can_retry is False:
+            if name == "teamup_ack_board" and code == "command_outcome_unknown":
+                return ""  # The Client already explains how to acknowledge the Board again.
             return " Delivery remains unknown. Recovery has ended. Do not resend."
         # Only these calls reserve their caller key in the room queue.
         key_field = {
