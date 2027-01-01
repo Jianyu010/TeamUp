@@ -95,6 +95,8 @@ For a new or pending session that the app identifies as a helper, its call is re
 - its app, and its member's name and responsibility once it has registered;
 - its folder, if the registration hook reported one. Otherwise the list says that the folder isn't known. TeamUp doesn't receive chat titles today, so the list shows none.
 
+If a chat joined by itself with no known folder, a later registration hook can fill in the folder once. A known folder stays unchanged. Rejected or removed chats and helpers get no folder from a later hook. This local update leaves the session state, admission time, decisions and proofs unchanged and makes no additional Server request.
+
 For each row in `teamup-client sessions`, `joined_by_itself` is a Boolean, `joined_at` is the time of automatic admission in ISO 8601 with a time zone or null, and `folder` is the reported path or null. The existing `harness` identifies the app. The fields `member_name` and `member_description` are null until a member is registered. Workspace follows in step 2.
 
 **New ones stand out.** Workspace puts sessions that joined since the person last opened **My sessions** at the top, marks them **New**, and shows their number beside the entry in the menu. Opening the list clears the number. There is no desktop alert for each chat. Today's alert, which asks for an approval, stays for the waiting cases only.
