@@ -26,6 +26,9 @@ def test_baseline_and_racing_legacy_write(stack):
     membership = membership_id(api, reader, room)
     api.send(writer, room, "Before the baseline")
     original_history = api.history(reader, room)
+    # Every history row carries the reader's own same_account statement, false for a
+    # sender on another account; the shared sync record carries none.
+    assert all(row["same_account"] is False for row in original_history)
     capabilities = api.call("GET", "/v1/sync/capabilities", reader.token)
     assert capabilities["version"] == 1
     generation = capabilities["server_generation"]
@@ -64,7 +67,10 @@ def test_baseline_and_racing_legacy_write(stack):
         for change in baseline["changes"]
         if change["collection"] == "roster"
     } == {writer.member_id, reader.member_id}
-    assert change_records(baseline, "messages") == original_history
+    assert change_records(baseline, "messages") == [
+        {name: value for name, value in row.items() if name != "same_account"}
+        for row in original_history
+    ]
 
     stack.relay.upstream.restart()
     assert api.call("GET", "/v1/sync/capabilities", reader.token) == capabilities

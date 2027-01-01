@@ -16698,7 +16698,7 @@ class Collaboration:
                         "message": _room_message(record),
                         "wake_taken": (
                             True if record["wake_proof"] not in (None, "[]") else
-                            False if wake_settlement and record["wake_proof"] == "[]"
+                            False if record["wake_proof"] == "[]"
                             and record["wake_attempt_epoch"] is None else None
                         ),
                         **({"wake_ambiguous": True} if record["ambiguous"] else {}),
