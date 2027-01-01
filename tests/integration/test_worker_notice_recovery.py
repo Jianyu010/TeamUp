@@ -342,8 +342,11 @@ def answered(lab, home, kind):  # noqa: F811
     """A task whose first answer is in the room."""
     (home / "hold").write_text("0")
     task = lab.create(kind)
-    wait_until(lambda: launched_state(lab, task) == "active")
-    assert "FIRST" in sent(lab, task)[f"worker-{task['task_id']}"]["text"]
+    key = f"worker-{task['task_id']}"
+    # The journal marks the worker active when it saves the finished answer, before anything
+    # is sent (docs/modules/managed-workers.md, "A finished answer is delivered").
+    wait_until(lambda: launched_state(lab, task) == "active" and key in sent(lab, task))
+    assert "FIRST" in sent(lab, task)[key]["text"]
     return task
 
 
