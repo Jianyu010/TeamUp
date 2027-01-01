@@ -20,6 +20,7 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, call
+from test_codex_registration import hook
 from test_member_origin_approval import desk  # noqa: F401 - the fixture of the rig
 
 from tests._env import minimal_env
@@ -224,3 +225,21 @@ def test_without_a_sign_in_nothing_is_recorded_and_the_next_call_joins(desk):  #
     desk.dev.config_path.write_text(json.dumps(config))
     with desk.client():
         assert desk.ask(session, "register", name="New chat", description="Joins.")["member_id"]
+
+
+def test_the_registration_hook_makes_a_member_in_the_chosen_folder_only(desk):  # noqa: F811
+    """J18: The registration hook runs in the chosen folder: the chat is a member without a
+    question. Outside the folder nothing happens."""
+    profile = desk.dev.config_path.parent
+    chosen, outside = profile / "chosen", profile.parent / "outside"
+    chosen.mkdir()
+    outside.mkdir()
+    in_folder, elsewhere = str(uuid4()), str(uuid4())
+    with desk.client():
+        asyncio.run(hook(desk.dev, elsewhere, install="ordinary", cwd=outside))
+        assert desk.sql("SELECT COUNT(*) FROM sessions WHERE session_key = ?", elsewhere) == [(0,)], (
+            "the hook acted outside the chosen folder"
+        )
+        asyncio.run(hook(desk.dev, in_folder, install="ordinary", cwd=chosen))
+        assert desk.state(in_folder) == "approved", "the hook left a question open"
+        assert desk.ask(in_folder, "binding_status")["state"] == "bound", "the chat is not a member"
