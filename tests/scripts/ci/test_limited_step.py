@@ -199,6 +199,31 @@ def test_nothing_the_step_started_runs_on(tmp_path, pid_file, session, then):
 
 
 @linux_only
+def test_an_orphan_that_ends_during_the_step_is_gone_at_once(tmp_path):
+    """The step adopts Clients whose launcher has ended. A case stops such a Client and checks that its
+    ID is gone; until the step collects it, it still looks like a running one."""
+    code = (
+        "import os, subprocess, sys, time\n"
+        "launcher = 'import subprocess, sys; "
+        "print(subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(0.5)\"], "
+        "stdout=subprocess.DEVNULL, start_new_session=True).pid)'\n"
+        "pid = int(subprocess.check_output([sys.executable, '-c', launcher]))\n"
+        f"deadline = time.monotonic() + {PROCESS_START_TIMEOUT}\n"
+        "while time.monotonic() < deadline:\n"
+        "    try:\n"
+        "        os.kill(pid, 0)\n"
+        "    except ProcessLookupError:\n"
+        "        sys.exit(7)\n"
+        "    time.sleep(0.05)\n"
+        "sys.exit('the orphan ended, but its ID still exists')\n"
+    )
+    step = Step(tmp_path, [sys.executable, "-c", code], limit=3 * PROCESS_START_TIMEOUT)
+    assert step.returncode == 7, step.log  # Also: collecting an orphan never replaces the command's own code.
+    assert step.rows == []
+    assert step.may_measure
+
+
+@linux_only
 def test_a_process_the_step_did_not_start_is_left_alone(tmp_path, pid_file):
     other = tmp_path / "other.pid"
     proc = subprocess.Popen([sys.executable, "-c", SLEEPER, str(other)])
