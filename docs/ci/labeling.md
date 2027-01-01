@@ -168,6 +168,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/architecture-failed` | `2 · Architecture` (dependency direction) |
 | `gate/linux-ut-server-failed` | `3 · Linux UT · Server` |
 | `gate/linux-ut-client-failed` | `3 · Linux UT · Client` |
+| `gate/linux-ut-operations-failed` | `3 · Linux UT · Operations` |
 | `gate/linux-ut-failed` | `3 · Linux UT` |
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
@@ -261,6 +262,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/architecture-failed | E99695 | Dependency direction check failed |
 | gate/linux-ut-server-failed | E99695 | Linux Server unit tests failed |
 | gate/linux-ut-client-failed | E99695 | Linux Client unit tests failed |
+| gate/linux-ut-operations-failed | E99695 | Linux operations unit tests failed |
 | gate/linux-ut-failed | E99695 | Linux Server member, script, WSL and Node unit tests failed |
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
