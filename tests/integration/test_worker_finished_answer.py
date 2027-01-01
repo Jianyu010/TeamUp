@@ -60,7 +60,15 @@ from _worker_answers import (
 )
 from teamup_core._room_changes import rotate_generation
 from test_worker_client_loss import messages, turns, wait_until
-from test_worker_notice_recovery import ask, journal, launched, marks, notices, sent
+from test_worker_notice_recovery import (
+    ask,
+    journal,
+    launched,
+    launched_state,
+    marks,
+    notices,
+    sent,
+)
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
 
@@ -415,7 +423,9 @@ def test_a_journal_from_v0_5_3_is_updated_and_the_answer_arrives_once(lab, relay
     home = lab.root / "dsh"
     with older_client(lab, "released"):
         task = lab.create("dsh")
-        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab)), 60)
+        # The old Client records `active` only after its first message is visible.
+        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab))
+                   and launched_state(lab, task) == "active", 60)
     before, text = tables(lab), answer_text(lab, task, "SECOND")
     with worker_client(lab, "before") as proc:
         event = later(lab, task, "one", timeout=60)
@@ -480,7 +490,9 @@ def test_a_journal_from_v0_5_3_gets_the_new_table_at_the_first_start_with_the_op
     home = lab.root / "dsh"
     with older_client(lab, "released"):
         task = lab.create("dsh")
-        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab)), 60)
+        # The old Client records `active` only after its first message is visible.
+        wait_until(lambda: any("FIRST" in row["text"] for row in messages(lab))
+                   and launched_state(lab, task) == "active", 60)
     before, row = tables(lab), launched(lab, task)
     old = time.time() - 3 * 365 * 86400
     os.utime(f"{lab.dev.socket_path}.workers.sqlite3", (old, old))
