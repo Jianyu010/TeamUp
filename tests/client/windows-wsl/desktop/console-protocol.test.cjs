@@ -182,7 +182,7 @@ test("relays named reads and writes with the main process credential", async (t)
     [notice, "GET", ""],
     [archive, "GET", ""],
     [leave, "POST", ""],
-    [retire, "POST", ""],
+    [retire, "POST", ""], [removal, "POST", ""], [seen, "POST", ""],
     [board, "GET", ""],
     [board, "POST", boardBody],
     [remove, "POST", membership],
