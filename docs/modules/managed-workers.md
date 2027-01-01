@@ -233,12 +233,21 @@ It neither enables new launches nor changes existing policy behavior.
 
 - From step 2 on, `serve --worker-policy POLICY` no longer enables the worker
   part; see "Today's policies, older Clients and Servers".
-- Step 2 replaces the assumption in [finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
+- Step 2 replaces the assumption in [finished-answer recovery (#1003)](#a-finished-answer-is-delivered)
   that starting without `--worker-policy` means there is no current
   permission. Before reconnect, check the stored permission for the verified
-  Server, account and room. A valid imported grant survives restart without
-  the option. All other recovery checks still apply. Without a valid grant,
-  follow the same local cleanup rules as for revoked permission.
+  Server, account and room. Step 2 changes the merged rule of "A finished
+  answer is delivered" under "Limit": "An answer that is in the queue and was
+  never sent can go out when the Client reconnects, before the supervisor has
+  checked the permission again." Until step 2, the merged rule applies. A valid
+  imported grant survives restart without the option. All other recovery
+  checks still apply. Without a valid grant there are two cases, kept apart.
+  The stored permission for this Server, account and room was withdrawn or is
+  missing: the same as withdrawn, the text is deleted at once. The Client
+  cannot read the stored permissions, or it is an answer from the old
+  `--worker-policy` time that has not been imported yet: nothing is sent and
+  nothing is deleted, the answer waits for the seven days at most. Nothing may
+  be lost because of an update.
 - From step 2 on, a new or changed permission no longer needs a restart of the
   Client; see "Where the permissions live and who may write them".
 - From step 2 on, a permission is no longer read from a file that the owner
@@ -544,11 +553,11 @@ takes effect immediately. Owner status identifies both the waiting
 question and the earlier recovery by task and event. The requester sees
 nothing during the wait because the member cannot send another message.
 
-There is no separate recovery wait timer. [Finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
-ends on confirmation, definitive refusal, exhaustion of the three Board
-repairs or at most seven days after the turn ended, even offline. Fixed
-replies and notices use the record time below. Restart never resets either
-deadline. Permission, task or binding loss ends the wait earlier.
+There is no separate recovery wait timer. [Finished-answer recovery (#1003)](#a-finished-answer-is-delivered)
+ends on confirmation or on one of the endings in its "Give up" list, at most
+seven days after the turn ended, even offline. Fixed replies and notices use
+the record time below. Restart never resets either deadline. Permission,
+task or binding loss ends the wait earlier.
 When the slot becomes free, recheck authority and device capacity. Ending
 the wait never changes the earlier delivery state. An unknown outcome
 stays unknown unless confirmed.
@@ -758,8 +767,9 @@ Nothing runs twice, and no used place comes back.
   places. The manager's second check stops what an earlier run left behind, with
   the recorded proof. An interrupted turn is never run again.
 - **A lost answer.** The room side owns the link and keys `worker-<task>`
-  and `wake-<event>`. The room queue alone holds the saved answer text.
-  [Finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
+  and `wake-<event>`. The saved answer text lies in a table of its own in the
+  worker journal, and in the room queue only while it is being sent.
+  [Finished-answer recovery (#1003)](#a-finished-answer-is-delivered)
   governs saved answers, including cleanup without a current permission.
   A charge or missing process alone never authorizes a notice or a replay.
 - **One charge, no replay.** A retry of the same task spends one place in all, and
@@ -827,7 +837,7 @@ Never launch a real worker for those steps or a second Client on the device.
 | Step | Situation | What must be seen |
 | --- | --- | --- |
 | 1 | A normally started Client, without the option | the manager exists; `manager_id` is new at this start and stays the same until the Client ends; the status shows it |
-| 1 | The same Client, with no permission | no process, no thread, no timer and no file; `<socket>.workers.sqlite3` does not exist; nothing new is said in a room |
+| 1 | The same Client, with no permission | no process, no thread, no timer and no file; `<socket>.workers.sqlite3` does not exist in a profile without a journal; nothing new is said in a room |
 | 1 | A member joins or leaves a room | the worker manager is not created, ended or restarted, and `manager_id` stays the same |
 | 1 | Native Windows | no journal file, no permission record and no process; the status works and says that the platform is not supported |
 | 2 | A normally started Client gets its first permission and starts a worker | the worker starts without a restart of the Client |
