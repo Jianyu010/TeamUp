@@ -167,10 +167,11 @@ class RoomStore:
                 (scope.room_id, intent),
             )
         )
-        return self._get_command(
-            f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}",
-            (scope.actor, kind, *selector[1]),
-        )
+        where = f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}"
+        if kind == "acknowledge_board" and retry_key is None:
+            # Only a closed unknown acknowledgement can give way to a fresh one.
+            where += " AND NOT (blocked = 1 AND attempts > 0 AND receipt IS NULL)"
+        return self._get_command(where, (scope.actor, kind, *selector[1]))
 
     def reviewable_draft(
         self, scope: CommandScope, kind: str, retry_key: str | None, intent: str

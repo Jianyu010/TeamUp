@@ -8,6 +8,10 @@ from tests._source import CLIENT_SOURCES, ROOT, SERVER_SOURCES
 
 V0_5_3 = "c83263102c4e762f347d92f71f12258687f79c30"
 
+# The published releases that people may update from directly, or go back to: the newest one last.
+# After a release, add it here. Every test that needs "the releases" takes this list.
+RELEASES = {"v0.5.3": V0_5_3}
+
 
 def unpack(commit, target):
     """Write the release's own sources to ``target``. A shallow checkout gets the commit first."""
