@@ -207,6 +207,25 @@ The Server's task creator, current binding and grant determine eligibility.
 A task cannot supply launch flags, an executable, native ID, workspace, grant
 or permission. The supervisor never changes the owner's installation defaults.
 
+### When the worker journal is locked at startup
+
+With `--worker-policy`, a SQLite busy or locked result while opening the
+journal delays workers only. The Client starts, writes one redacted line to
+stderr without paths or journal contents, and retries every two seconds.
+Rooms and other chats continue to work. Once the journal opens, the supervisor
+checks for leftover processes before it starts any worker or sends a saved
+answer. No Client restart is needed.
+
+The supervisor can read the end of the room's task history while it waits.
+As on a normal start, tasks through that initial scan are history. New launch
+requests after the scan wait for the journal and the usual permission checks.
+Worker mentions stay `waiting` without consuming their restore time. Interactive
+requests during the delay get the existing temporary `unavailable` error.
+
+A damaged or unreadable journal that prevents initialization still stops a
+Client started with the option. Without the option, a failed cleanup still
+logs one redacted diagnostic and the Client starts without workers.
+
 ## Ownership and failure semantics
 
 - Collaboration continues to authorize ordinary registration, invitations,
