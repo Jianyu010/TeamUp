@@ -73,6 +73,8 @@ if TYPE_CHECKING:
 
 ONE_SHOT_COALESCE_SECONDS = 1.25
 LOOKUP_TIMEOUT = 2
+CAPABILITY_TIMEOUT = 2
+DEFAULT_PRESENCE_INTERVAL = 15
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
 WAKE_UNCONFIRMED_SECONDS = 60
@@ -142,6 +144,38 @@ def _observed_revision(slot: DispatchSlot, observation: WakeObservation) -> str 
     return "candidate" if initial_write or slot.candidate_writing else None
 
 
+def _valid_capabilities(caps: object) -> bool:
+    if not isinstance(caps, dict):
+        return False
+    flags = ("reachability_held", "wake_settlement")
+    if any(key in caps and not isinstance(caps[key], bool) for key in flags):
+        return False
+    # A complete legacy envelope can omit both optional flags. A response
+    # containing only the explicit wake flags also answers the question.
+    if "version" in caps or "server_generation" in caps:
+        return is_integer(caps.get("version"), 1, 1) and is_string(caps.get("server_generation"), 1024)
+    return any(key in caps for key in flags)
+
+
+@dataclass
+class _WakeSupport:
+    """One answer for both extensions, scoped to a binding on one connection."""
+
+    target: WakeTarget
+    known: bool = False
+    held: bool = False
+    settlement: bool = False
+    verified: bool = False
+    reading: bool = False
+    retry_at: float = 0.0
+
+    def matches(self, current: WakeTarget | None) -> bool:
+        old = self.target
+        return (current is not None and old.scope == current.scope
+                and old.revision == current.revision and old.binding_epoch == current.binding_epoch
+                and old.member_id == current.member_id and old.member_token == current.member_token)
+
+
 class DeliveryManager:
     """Authoritative Client owner of notice queues, in-flight wake tracking, and dispatch."""
 
@@ -173,8 +207,8 @@ class DeliveryManager:
         self._held_scopes: dict[str, int] = {}
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
-        self._settlement: dict[tuple[str, str], tuple[str, int]] = {}
-        self._negotiated: dict[tuple[str, str], tuple[str, int]] = {}
+        self.capability_retry_interval: float = DEFAULT_PRESENCE_INTERVAL
+        self._support: dict[tuple[str, str], _WakeSupport] = {}
         self._sending_notices: set[tuple[str, int]] = set()
         self._connecting: dict[tuple[str, str], asyncio.Event] = {}
         self._requeue_keys: dict[str, tuple] = {}
@@ -225,9 +259,9 @@ class DeliveryManager:
         for key, (_, review) in tuple(self._release_reviews.items()):
             if review.target.scope == scope:
                 self._release_reviews.pop(key)
-        if self._negotiated.get(identity) == (scope, epoch):
-            self._negotiated.pop(identity)
-            self._settlement.pop(identity, None)
+        support = self._support.get(identity)
+        if support and (support.target.scope, support.target.binding_epoch) == (scope, epoch):
+            self._support.pop(identity)
         self._scope_owners.pop(scope, None)
         self._held_scopes.pop(scope, None)
         self._hold_until.pop(scope, None)
@@ -643,42 +677,107 @@ class DeliveryManager:
         # A harness can identify itself after the inbox stream has opened.
         return any(getattr(driver, "delivery_mode", None) == "queue" for driver in self._drivers.values())
 
-    def connecting(self, session: DeliverySession) -> None:
-        self._settlement.pop(session.identity, None)
-        self._connecting.setdefault(session.identity, asyncio.Event())
+    def connecting(self, session: DeliverySession) -> asyncio.Event:
+        self._support.pop(session.identity, None)
+        return self._connecting.setdefault(session.identity, asyncio.Event())
 
-    def set_settlement_support(self, session: DeliverySession, supported: bool) -> None:
-        waiting = self._connecting.pop(session.identity, None)
-        if waiting is not None:
-            waiting.set()
-        self._settlement.pop(session.identity, None)
-        target = self._bindings.wake_target(session.identity)
-        if target is None:
-            self._negotiated.pop(session.identity, None)
+    def disconnected(self, session: DeliverySession, connection: asyncio.Event | None = None) -> None:
+        # A cancelled watcher may finish after its replacement has started.
+        if connection is not None and self._connecting.get(session.identity) is not connection:
             return
-        self._negotiated[session.identity] = (target.scope, target.binding_epoch)
-        if supported:
-            self._settlement[session.identity] = (target.scope, target.binding_epoch)
+        self._support.pop(session.identity, None)
+        if waiting := self._connecting.pop(session.identity, None):
+            waiting.set()
+
+    def _support_for(self, target: WakeTarget) -> _WakeSupport:
+        support = self._support.get(target.identity)
+        if support is None or not support.matches(target):
+            support = self._support[target.identity] = _WakeSupport(target)
+        return support
+
+    def _current_support(self, support: _WakeSupport) -> bool:
+        identity = support.target.identity
+        return self._support.get(identity) is support and support.matches(self._bindings.wake_target(identity))
+
+    async def _read_support(self, support: _WakeSupport) -> None:
+        if support.known or support.reading or self._monotonic() < support.retry_at:
+            return
+        target = support.target
+        support.reading = True
+        try:
+            self._bindings.require_session_binding(target.identity, target.revision)
+            try:
+                async with asyncio.timeout(CAPABILITY_TIMEOUT):
+                    caps = await self._upstream.request("GET", "/sync/capabilities", target.member_token)
+            except ClientError as exc:
+                if exc.code != "not_found":
+                    return
+                caps = {}
+            else:
+                if not _valid_capabilities(caps):
+                    return
+            self._bindings.require_session_binding(target.identity, target.revision)
+            if not self._current_support(support):
+                return
+            support.held = caps.get("reachability_held") is True
+            support.settlement = caps.get("wake_settlement") is True
+            support.known = True
+        except (ClientError, OSError):
+            return
+        finally:
+            support.reading = False
+            if not support.known:
+                support.retry_at = self._monotonic() + self.capability_retry_interval
+
+    async def negotiate(self, session: DeliverySession, ready: asyncio.Event, epoch: int | None) -> None:
+        """Only the first attempt gates the initial inbox handout."""
+        try:
+            if not self.has_queue_driver():
+                return
+            target = self._bindings.wake_target(session.identity)
+            if target is None or self._connecting.get(session.identity) is not ready:
+                return
+            support = self._support_for(target)
+            support.verified = is_integer(epoch, 1) and epoch == target.binding_epoch
+            while self._current_support(support):
+                await self._read_support(support)
+                ready.set()
+                if support.known or not self._current_support(support):
+                    return
+                await asyncio.sleep(max(0, support.retry_at - self._monotonic()))
+        finally:
+            ready.set()
+
+    def supports_held(self, session: DeliverySession) -> bool:
+        support = self._support.get(session.identity)
+        return bool(support and support.held and support.matches(self._bindings.wake_target(session.identity)))
+
+    async def ensure_held(self, session: DeliverySession) -> None:
+        # A standalone presence publisher may have no stream to negotiate for it.
+        if session.identity not in self._connecting and self.has_queue_driver():
+            target = self._bindings.wake_target(session.identity)
+            if target is not None:
+                await self._read_support(self._support_for(target))
 
     async def _ensure_settlement(self, session: DeliverySession, target: WakeTarget, profile=None) -> None:
-        # A standalone delivery worker can run before a stream is connected.
-        # Confirm advertised support on the wire before relying on it.
-        if (session.identity in self._connecting
-                or self._negotiated.get(session.identity) == (target.scope, target.binding_epoch)):
+        if session.identity in self._connecting or not self.has_queue_driver():
+            return
+        support = self._support_for(target)
+        if support.reading or self._monotonic() < support.retry_at:
+            return
+        if support.known and (support.verified or not support.settlement):
             return
         if profile is None:
             profile = await self._bindings.verify_session_member(session.identity)
-        if profile.get("wake_settlement") is not True or profile.get("binding_epoch") != target.binding_epoch:
+        if (profile.get("wake_settlement") is not True or profile.get("binding_epoch") != target.binding_epoch
+                or not self._current_support(support)):
             return
-        try:
-            caps = await self._upstream.request("GET", "/sync/capabilities", target.member_token)
-        except (ClientError, OSError):
-            caps = {}
-        if self._target(session) == target and session.identity not in self._connecting:
-            self.set_settlement_support(session, isinstance(caps, dict) and caps.get("wake_settlement") is True)
+        support.verified = True
+        await self._read_support(support)
 
     def _supports_settlement(self, target: WakeTarget) -> bool:
-        return self._settlement.get(target.identity) == (target.scope, target.binding_epoch)
+        support = self._support.get(target.identity)
+        return bool(support and support.matches(target) and support.verified and support.settlement)
 
     def inbox_options(self, session: DeliverySession) -> dict[str, str]:
         target = self._target(session)

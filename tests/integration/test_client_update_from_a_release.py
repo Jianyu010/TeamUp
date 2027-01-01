@@ -226,6 +226,10 @@ def test_a_worker_goes_on_after_the_update_and_after_a_way_back(released):
                             description="test task marker", client_task_id="task")
                 until(lambda: texts("FIRST"), "the release's worker did not answer")
                 (first,) = texts("FIRST")
+                # The release writes this after the whole first turn, so a moment after the answer is in the room.
+                # If it ends before that, the worker isn't restored: a case of its own (#1095).
+                until(lambda: '"worker_supervisor": "active"' in (root / "before.log").read_text(),
+                      "the release did not record the worker as active")
             for start, profile.sources in enumerate(([], released, []), 1):
                 with workers(f"start{start}"):
                     profile.ask(STATIC, "send_message", room_id=room, client_message_id=f"follow {start}",
