@@ -2967,6 +2967,15 @@ class BindingManager:
         ``none`` when nothing is.
         """
         row = self._notices.session(*identity)
+        if row is not None and row["state"] == "rejected":
+            # Rejecting a rejected session again is no new decision (joining.md): nothing
+            # is written and no decision is counted, so a release that is under way goes
+            # on. While one is still owed, the watch for a late enrollment starts again.
+            if not self._owes_release(identity):
+                return "none"
+            self._refused_since.pop(identity, None)
+            self._release_owed.set()
+            return "pending"
         approved = row is not None and row["state"] == "approved"
         if not self._notices.decide_session(*identity, "rejected"):
             raise ClientError("not_found", "Unknown session")
