@@ -1581,11 +1581,16 @@ jobs:
           import os
 
           jobs = json.loads(os.environ["NEEDS"])
+          # A part that vanished from the workflow is no longer in `needs`, so the loop
+          # below cannot see it: the parts of the splits are named here and have to be there.
           for job in (
-              "windows-server-members", "windows-server", "windows-server-core",
+              "windows-server-members", "windows-server", "windows-server-core", "linux-st-identity",
               "linux-st-workers", "linux-st-workers-mentions", "linux-st-workers-recovery", "linux-st-workers-lifecycle",
           ):
-              if jobs.get(job, {}).get("result") != "success":
+              if job not in jobs:
+                  raise SystemExit(f"{job} is missing from this run")
+          for job, value in jobs.items():
+              if value.get("result") != "success":
                   raise SystemExit(f"{job} did not pass")
       - name: Windows covers what Linux covers
         if: ${{ !cancelled() }}

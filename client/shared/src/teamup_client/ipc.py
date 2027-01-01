@@ -104,6 +104,9 @@ class ClientError(Exception):
         self.message = message
         self.reason = reason
         self.disposition = command_disposition(disposition)
+        # Whether the Client sent a disposition at all. One this version does not understand
+        # stays None above, so a caller can still tell it from an older Client that sent none.
+        self.disposition_reported = disposition is not None
 
 
 def _encode(socket_path, binding_key, method, params, session):
