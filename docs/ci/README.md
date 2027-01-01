@@ -217,6 +217,7 @@ Final release tags use the format `vX.Y.Z`. The baseline tag is `v0.1.0`.
 - **Minor releases.** Tag the next minor release, `X.(Y+1).0`, when weekly passes and a PR has been merged since `vX.Y.0`.
 - **Release notes.** `scripts/ci/release.py` generates the notes deterministically without calling a model. They include the merged PRs by category, the closed issues, the contributors, and a table of evidence for the suite with scenario counts, pass counts, and run links.
 - The release script requires a target commit newer than the latest tag.
+- **Release list.** The upgrade tests start from the releases in `RELEASES` of `tests/_old_release.py`. While a published release is newer than the last one there, the release script keeps one issue open that names it. The issue blocks no merge, and the script closes it when the list has caught up. A problem with this check prints a warning and never fails the release.
 
 ### Public release feed
 
