@@ -303,6 +303,100 @@ def test_without_a_clean_end_nothing_is_measured_and_the_report_says_so(tmp_path
             os.kill(int(parent.read_text()), signal.SIGKILL)
 
 
+# Starts a process, waits until it runs, then ends itself with SIGKILL.
+KILLED = f"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+pid = Path(sys.argv[1])
+subprocess.Popen([sys.executable, "-c", {SLEEPER!r}, str(pid), "stubborn"], start_new_session=True)
+while not pid.exists():
+    time.sleep(0.01)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+def _names(row, word):
+    """Whether a row of the report names this fault, in its title or its detail."""
+    return word in f"{row['title']} {row['detail']}".lower()
+
+
+@linux_only
+def test_a_command_that_cannot_start_is_named_as_a_start_failure(tmp_path):
+    """The command could not start at all: the report says that the start failed, holds neither
+    the path nor an argument of the command, and does not name the cleanup (#1119, F18)."""
+    missing = tmp_path / "no-such-command"
+    step = Step(tmp_path, [str(missing), "an-argument"], limit=60)
+    assert step.returncode != 0, step.log
+    # The command was never started, so the speed tests stay skipped (Loop Lab msg-75077).
+    assert not step.may_measure, "a start failure permits the speed tests"
+    assert "scenarios-cleanup" not in {row["id"] for row in step.rows}, step.rows
+    named = [row for row in step.rows if row["status"] == "error" and _names(row, "start")]
+    assert named, step.rows
+    report = json.dumps(step.rows)
+    assert str(missing) not in report and "an-argument" not in report, "a path or an argument is in the report"
+
+
+@linux_only
+def test_a_wait_that_fails_still_ends_every_process_the_step_started(tmp_path, pid_file):
+    """The wait fails after the start, with a child still running: the cleanup runs all the
+    same, the child is gone, and the report names the waiting fault (#1102, F14)."""
+    parent = tmp_path / "parent.pid"
+    # One ChildProcessError from the wait, once the child has written its ID.
+    code = (
+        "import os, runpy\n"
+        "from pathlib import Path\n"
+        f"real, seen, failed = os.waitpid, Path({str(pid_file)!r}), False\n"
+        "def waitpid(pid, options):\n"
+        "    global failed\n"
+        "    if seen.exists() and not failed:\n"
+        "        failed = True\n"
+        "        raise ChildProcessError(10, 'No child processes')\n"
+        "    return real(pid, options)\n"
+        "os.waitpid = waitpid\n"
+        f"runpy.run_module({STEP!r}, run_name='__main__', alter_sys=True)\n"
+    )
+    command = [sys.executable, "-c", f"import os; open({str(parent)!r}, 'w').write(str(os.getpid()))\n" + PARENT,
+               str(pid_file), "same-session", "wait"]
+    try:
+        step = Step(tmp_path, command, limit=60, launcher=("-c", code))
+        assert pid_file.exists(), step.log
+        assert not _alive(int(pid_file.read_text())), "a process the step started runs on after the wait failed"
+        # The command was started and no process is left; the waiting fault keeps the step red.
+        assert step.may_measure, "a proven cleanup after a failed wait is not reported"
+        assert step.returncode != 0, "a failed wait is not red"
+        assert "scenarios-cleanup" not in {row["id"] for row in step.rows}, step.rows
+        named = [row for row in step.rows if row["status"] == "error" and _names(row, "wait")]
+        assert named, step.rows
+        assert str(pid_file) not in json.dumps(step.rows), "a command line can hold a path or a password"
+    finally:
+        if parent.exists():
+            try:
+                os.kill(int(parent.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@linux_only
+def test_a_command_ended_by_a_signal_and_a_failed_cleanup_are_both_named(tmp_path, pid_file):
+    """The command is ended by a signal and the cleanup fails: the report names both faults,
+    and nothing of the command line (#1102, F17)."""
+    code = (
+        "import os, runpy, signal; "
+        "os.kill = os.killpg = signal.pidfd_send_signal = lambda *a: None; "
+        f"runpy.run_module({STEP!r}, run_name='__main__', alter_sys=True)"
+    )
+    step = Step(tmp_path, [sys.executable, "-c", KILLED, str(pid_file)], limit=60, launcher=("-c", code))
+    assert pid_file.exists(), step.log
+    assert _alive(int(pid_file.read_text())), "the stand-in was stopped although signals do nothing"
+    assert not step.may_measure
+    rows = step.rows
+    assert {row["status"] for row in rows} == {"error"}, rows
+    assert [row for row in rows if row["id"] == "scenarios-cleanup"], rows
+    ended = [row for row in rows if row["id"] != "scenarios-cleanup" and _names(row, "signal")]
+    assert ended, rows
+    assert str(pid_file) not in json.dumps(rows), "a command line can hold a path or a password"
+
+
 def _job_steps():
     workflow = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
     job = workflow.split("\n  suites:\n")[1].split("\n\n  ")[0]
