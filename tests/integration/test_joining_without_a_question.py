@@ -200,3 +200,27 @@ def test_each_app_joins_with_its_real_session_reference(desk):  # noqa: F811
     with desk.client():
         members = asyncio.run(scenario())
     assert len(set(members.values())) == len(APPS), members
+
+
+def test_without_a_sign_in_nothing_is_recorded_and_the_next_call_joins(desk):  # noqa: F811
+    """J11: Nobody is signed in: the sentence about signing in. No session is recorded. After the
+    sign-in the next call joins."""
+    session = str(uuid4())
+    config = json.loads(desk.dev.config_path.read_text())
+    account_token = config.pop("account_token")
+    config.pop("enrollment_key", None)
+    desk.dev.config_path.write_text(json.dumps(config))
+    with desk.client():
+        with pytest.raises(ClientError) as refused:
+            desk.ask(session, "register", name="New chat", description="Joins.")
+        assert refused.value.code == "unauthorized", refused.value
+        line = str(refused.value).strip().splitlines()[-1]
+        assert line.startswith('Tell the person: "Please run this and sign in: '), line
+        assert line.endswith('Then tell me to go on."'), line
+        assert f"login --config {desk.dev.config_path}" in line, line
+        assert "{" not in line and "}" not in line, f"a placeholder is left in the line: {line}"
+        assert desk.sql("SELECT COUNT(*) FROM sessions WHERE session_key = ?", session) == [(0,)]
+    config["account_token"] = account_token  # the person signs in
+    desk.dev.config_path.write_text(json.dumps(config))
+    with desk.client():
+        assert desk.ask(session, "register", name="New chat", description="Joins.")["member_id"]
