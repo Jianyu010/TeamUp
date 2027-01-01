@@ -159,7 +159,7 @@ The Windows jobs and `3 · Windows Coverage` are required, so a red one blocks t
 
 ## Scenario checks and performance
 
-Nightly reports individual Client Console, Admin Console, archive, and task checks on the CI dashboard. The Linux runner also runs the browser checks with pinned Playwright and Chromium. A required failure blocks the nightly verdict while independent checks still report their own results.
+Nightly reports individual Client Console, Admin Console, archive, and task checks on the CI dashboard. The Linux runner also runs the browser checks with pinned Playwright and Chromium. Its [35-minute scenario step](contract.md) reserves the last minute for cleanup. Performance runs only after all scenario processes have exited. The report names a timeout or a failure to verify cleanup. A required failure blocks the nightly verdict while independent checks still report their own results.
 
 `4 · Nightly Windows` and `4 · Nightly Windows Performance` run the same nightly scenario IDs and performance profile on `windows-2025` inside `nightly.yml`, each under the 90-minute limit from #599. Each uploads its own artifact, and the report job requires both: a failed Windows scenario freezes merges exactly as a Linux one does, with no report-only period. Windows benchmarks are recorded as baselines: one that is only too slow warns, while a crash, a wrong answer or missing results still turn the report red. Every benchmark runs in its own process under its own time limit, so one that hangs turns only its own ID red. A scenario Windows cannot run is listed in `windows_exclusions.nightly` with its exact ID, reason and covering test, never as a skip marker. See the [nightly Windows jobs](contract.md#nightly-windows-jobs).
 
