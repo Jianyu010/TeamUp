@@ -48,6 +48,8 @@ A verified reconnect can automatically attempt each eligible staged intent that 
 
 When recovery of an unknown `acknowledge_board` ends, the Client tells the caller to read the Board and acknowledge it again. The next explicit acknowledgement for that version starts a new operation under the usual access checks. Calls still share an open acknowledgement, and the Client preserves confirmed results.
 
+A confirmed `acknowledge_board` whose result can no longer be returned, because the Server was restored or the membership changed, gives way in the same way. The next explicit acknowledgement for that version starts a new operation.
+
 Use the optional local `client_request_id` on Join and Leave to distinguish a new deliberate intent from an earlier interrupted one. Reuse that key for a retry. A new key after confirming the current membership creates a new intent and preserves the old outcome. On the durable path, a keyed Leave with no current membership records a blocked, unsent intent so that its key cannot end a later membership. The Client strips the local key on the legacy HTTP path. Local approval revocation or an identity mismatch blocks earlier captured work even if the original member later becomes available.
 
 The [guard matrix](../architecture/local-storage-and-sync.md#scheduled-guards) maps installed nightly guards NS-20A–L, weekly recovery NP-17, and weekly agent scenarios WE-04 and WE-08.
