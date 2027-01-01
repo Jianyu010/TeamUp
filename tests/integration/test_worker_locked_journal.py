@@ -28,6 +28,7 @@ from _worker_answers import (
     lab,  # noqa: F401 - the fixture
     relay,  # noqa: F401 - the fixture
     release,
+    save_a_lease_of_its_app,
     swallow,
     wait_for,
     worker_client,
@@ -250,6 +251,27 @@ def test_a_mention_for_a_worker_waits_and_is_answered_once(lab):  # noqa: F811
         assert len(new := spoken_by_others(lab)[len(said_before):]) == 1, new
         assert "SECOND" in new[0]
         assert turns(home) == ran + 1
+
+
+def test_a_mention_for_a_worker_never_goes_to_its_app_before_the_journal_opens(lab, other):  # noqa: F811
+    """An earlier Client saved the worker's chat as an ordinary one of its app, and that app is
+    running (#1108). Until the journal says whose chat it is, the mention waits."""
+    home = lab.root / "dsh"
+    with worker_client(lab, "before"):
+        task = answered(lab, home, "dsh")
+        worker = launched(lab, task)["member"]
+        ran, said_before = turns(home), spoken_by_others(lab)
+    save_a_lease_of_its_app(lab, task)
+    with client_without_journal_until(lab) as unlock:
+        mention(lab, worker, "while-locked")
+        assert_no_worker_ran(lab, home, ran)
+        assert other.texts() == [], "the worker's mention went to the app"
+        unlock()
+        wait_for(lambda: len(spoken_by_others(lab)) > len(said_before), "the mention got no answer", 45)
+        time.sleep(3)
+        assert len(new := spoken_by_others(lab)[len(said_before):]) == 1, new
+        assert "SECOND" in new[0]
+        assert turns(home) == ran + 1 and other.texts() == []
 
 
 def test_a_leftover_worker_is_stopped_before_any_worker_starts(lab):  # noqa: F811

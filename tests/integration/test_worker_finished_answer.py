@@ -52,6 +52,7 @@ from _worker_answers import (
     relay,  # noqa: F401 - the fixture
     release,
     request,
+    save_a_lease_of_its_app,
     settled,
     spoken,
     swallow,
@@ -730,3 +731,86 @@ def test_a_real_refusal_ends_a_saved_answer_while_another_worker_is_taken_back(l
         lines = answer_lines(lab, task, "after", 0)
         assert len(lines) == 1, lines
         assert_redacted_line(lab, lines[0], task)
+
+
+def test_the_message_about_a_lost_answer_is_sent_while_another_worker_is_taken_back(lab, both, relay):  # noqa: F811
+    """The answer was given up by a start without the option, and its message is still due. It is
+    neither dropped nor held up by the other worker."""
+    task, _, _, token, _ = unsent_answer_of_the_second(lab, relay)
+    text = answer_text(lab, task, "FIRST")
+    make_older(lab, "FIRST", WEEK)
+    with plain_client(lab, "plain"):
+        wait_for(lambda: held_in(lab, text) == [], "the old text stays in a file", 30)
+    restarted, name = relay.now(), f"answer-{task['task_id']}"
+    with first_worker_held(relay, token) as held, worker_client(lab, "after", impatient=True, ready=False):
+        wait_for(lambda: relay.said(restarted) or not open_answers(lab),
+                 "nothing became of the message about the lost answer", 20)
+        assert relay.said(restarted), "the message about the lost answer was dropped although nothing had refused it"
+        assert_given_up_once(lab, relay, task, name, absent=(key(task),))
+        assert held.asked.is_set() and taking_back(lab, "after"), "the other worker was not held up"
+        held.let_go()
+        wait_for(lambda: '"ready"' in (lab.root / "after.log").read_text(), "the Client never got ready", 30)
+        quiet()
+        assert_given_up_once(lab, relay, task, name, absent=(key(task),))
+        assert relay.answers(restarted) == [], "the answer was sent after all"
+        assert open_answers(lab) == []
+        assert_next_answer(lab, relay, task)
+
+
+def open_answers(lab):  # noqa: F811
+    """What the journal still has to send: saved answers, and messages about lost ones."""
+    with journal(lab) as db:
+        return db.execute("SELECT task FROM answers").fetchall()
+
+
+@pytest.mark.parametrize("saved_lease, read", [(False, 4), (True, 3)], ids=["first_start", "lease_from_before"])
+def test_a_mention_during_the_restart_with_a_saved_answer_is_answered(lab, relay, saved_lease, read):  # noqa: F811
+    """A mention arrives while the Client takes the worker back and looks after its saved answer.
+
+    The Client reads the lead's binding several times meanwhile. The mention arrives at the read
+    with the given number, and that read gets its answer only after the mention had time to go
+    wrong: the worker's chat was still registered as an ordinary one of its app then, and the
+    mention went to an app that isn't there.
+    """
+    home = lab.root / "dsh"
+    relay.on(answer, swallow)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(relay.answers, 30)
+        kill(proc)
+    relay.down()
+    request(relay, "POST", f"/rooms/{task['room_id']}/messages",
+            {"client_message_id": "two", "text": "follow-up marker", "mention_member_id": launched(lab, task)["member"]})
+    if saved_lease:
+        save_a_lease_of_its_app(lab, task)
+    own, reads, arrived, go_on = worker_token(lab, task), [], Event(), Event()
+
+    def lead_binding(handler, seen):
+        reads.append(seen)
+        if len(reads) == read:
+            arrived.set()
+            go_on.wait(40)
+        forward(handler, seen)
+
+    def inbox(handler, seen):
+        arrived.wait(40)
+        forward(handler, seen)
+
+    relay.on(lambda seen: seen.token == relay.leader and seen.path.startswith("/v1/members/me"), lead_binding, None)
+    relay.on(lambda seen: seen.token == own and seen.path.startswith("/v1/inbox?"), inbox, None)
+    relay.up()
+    with worker_client(lab, "after", impatient=True, ready=False):
+        try:
+            wait_for(arrived.is_set, f"the Client never read the lead's binding {read} times", 30)
+            quiet(3)
+            assert taking_back(lab, "after"), "the worker was already back"
+        finally:
+            arrived.set()
+            go_on.set()
+        assert_delivered_once(lab, relay, task)
+        wait_for(lambda: "sent" in marks(lab, task).values(), "the mention got no answer", 30)
+        (event,) = marks(lab, task)
+        assert "SECOND" in sent(lab, task)[f"wake-{event}"]["text"]
+        assert turns(home) == 3
+        assert_no_text_kept(lab, task)
