@@ -358,7 +358,8 @@ the migration ticket and proof for the same `owner_id`. The changed profile
 records both under `expected_server`. Check the current account too.
 An unverified address change grants nothing.
 
-**Worker installation.** For [member origin (#984)](https://github.com/Jianyu010/TeamUp/blob/1efe576c4acf551ccd5764d61731485b35f0510b/docs/modules/member-origin.md#the-rules),
+**Worker installation.** For [member origin](member-origin.md#the-rules)
+([#984](https://github.com/Jianyu010/TeamUp/issues/984)),
 an installation set up for background workers is one reserved for them
 by a worker policy, import or permission, or previously used for workers.
 The Client records that designation durably by installation identity before
@@ -463,6 +464,10 @@ a room or a permission as something the manager holds.
 From step 2 on, the same command also answers `permissions`, with the fields of
 the `show` action of `worker_permissions` for each record.
 
+From step 2 on, "owner status" for a refused question, a fixed reply or a
+notice means an entry in the list `endings` of `teamup-client workers status`.
+This page only adds the kind `refused_question` in step 2.
+
 ### Next to nothing
 
 Without a permission and without the option, the manager starts no process, no
@@ -562,11 +567,14 @@ provably unsent request or a retained reviewable draft. Preserve a
 definitive refusal. If nothing was staged, close the event locally.
 Record the task, event and reason once in owner status. The room slot is
 free and the key stays reserved. Uncertain delivery remains `unknown`.
+After an uncertain fixed reply the person who asked may learn nothing,
+because a second one is never sent; the owner's status has the entry.
 After cleanup, restart, reconnect and redelivery of the event send nothing.
 A late matching receipt changes only the disposition to `confirmed`.
 
 Step 2 of #993 extends the [local queue interface](https://github.com/Jianyu010/TeamUp/blob/95de4901057b4a4431c90fbf3daf319ed661db3f/docs/modules/room-sync.md#local-message-controls-step-2)
-for this cleanup. For fixed replies only, the supervisor uses the
+of [#1010](https://github.com/Jianyu010/TeamUp/issues/1010) for this cleanup.
+For fixed replies only, the supervisor uses the
 recorded task and event instead of a turn reference for the scoped lookup.
 For cleanup it also supplies the queue’s matching operation reference. The queue verifies that
 exact association. It permits only lookup for cleanup and settlement of
