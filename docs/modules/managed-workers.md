@@ -242,12 +242,15 @@ It neither enables new launches nor changes existing policy behavior.
   checked the permission again." Until step 2, the merged rule applies. A valid
   imported grant survives restart without the option. All other recovery
   checks still apply. Without a valid grant there are two cases, kept apart.
-  The stored permission for this Server, account and room was withdrawn or is
-  missing: the same as withdrawn, the text is deleted at once. The Client
-  cannot read the stored permissions, or it is an answer from the old
-  `--worker-policy` time that has not been imported yet: nothing is sent and
-  nothing is deleted, the answer waits for the seven days at most. Nothing may
-  be lost because of an update.
+  "Not imported yet" is checked first. The Client recognises it by the absence
+  of a stored mark that the import for this Server, account and room has
+  finished, and not by the missing permission alone. Where that mark is
+  missing, or where the Client cannot read the stored permissions, nothing is
+  sent and nothing is deleted, and the answer waits for the seven days at
+  most. Where the mark is there, the stored permission for this Server,
+  account and room was withdrawn, has expired or is missing: the same as
+  withdrawn, the text is deleted at once. Nothing may be lost because of an
+  update.
 - From step 2 on, a new or changed permission no longer needs a restart of the
   Client; see "Where the permissions live and who may write them".
 - From step 2 on, a permission is no longer read from a file that the owner
@@ -476,8 +479,8 @@ the `show` action of `worker_permissions` for each record.
 From step 2 on, "owner status" for a refused question, a fixed reply or a
 notice means an entry in the list `endings` of `teamup-client workers status`.
 The list holds one entry for each worker message whose recovery ends without a
-normal confirmation, written once when that recovery has ended. A normal
-confirmation creates no entry.
+normal confirmation, written once when that recovery has ended, also when its
+notice is still due. A normal confirmation creates no entry.
 
 ```json
 {
@@ -499,11 +502,14 @@ confirmation creates no entry.
   refused question or a fixed reply, `refused_question`.
 - `delivery` is `never_sent`, `refused`, `unknown` or `confirmed`. A late
   matching receipt changes only `delivery` to `confirmed` in the same entry
-  and keeps its time, reason and count.
+  and keeps its time, reason and count. `notice` is the only other field that
+  may change.
 - Keep the first `reason`: the queue's reason or the Server code for another
-  refusal.
-- For an answer that required a failure notice, `notice` reports `sent`,
-  `not_sent` or `unknown`. Otherwise it is `null`.
+  refusal. Where the Client decides the ending itself, `reason` is one of
+  `permission_withdrawn`, `permission_expired`, `task_closed`, `lead_left`,
+  `seven_days`, `later_turn` and `no_confirmation`.
+- For an answer that required a failure notice, `notice` starts at `due` and
+  may change once, to `sent`, `not_sent` or `unknown`. Otherwise it is `null`.
 
 An entry holds no message text. Exclude answer, question and notice text,
 harness session identifiers, caller keys and queue operation references. Only
@@ -512,7 +518,14 @@ a room, a session tool or the Server.
 
 Entries stay in the worker journal across restarts. The status shows the newest
 100 in descending order of `ended_at`, and `endings_total` counts all of them,
-including those outside the list.
+including those outside the list. With nothing ended, `endings` is `[]` and
+`endings_total` is `0`.
+
+From step 2 on, the same command also answers `waiting`, one entry for each
+question that still waits. An entry names `room_id`, `task_id`, `task_number`,
+`event` and the turn or the mention it waits for. It holds no text and follows
+the same limits on data as `endings`. An entry disappears when the wait ends,
+and with nothing waiting the list is `[]`.
 
 ### Next to nothing
 
@@ -548,10 +561,12 @@ available. End the wait if the permission, task or binding ends.
 **Waiting for recovery from step 2.** Start no follow-up turn while an
 earlier recovery holds the worker member’s command slot in that room.
 Wait until recovery ends or releases the slot, as during Board recovery.
-This wait holds no device slot or lock needed by other work. Revocation
-takes effect immediately. Owner status identifies both the waiting
-question and the earlier recovery by task and event. The requester sees
-nothing during the wait because the member cannot send another message.
+For a saved answer, later mentions wait until the answer is settled; a freed
+slot alone does not end that wait. This wait holds no device slot or lock
+needed by other work. Revocation takes effect immediately. The `waiting` list
+of the owner status shows the waiting question and the earlier recovery it
+waits for, by task and event. The requester sees nothing during the wait
+because the member cannot send another message.
 
 There is no separate recovery wait timer. [Finished-answer recovery (#1003)](#a-finished-answer-is-delivered)
 ends on confirmation or on one of the endings in its "Give up" list, at most
@@ -631,8 +646,11 @@ notices and #1003 failure notices, using each notice’s own durable record,
 stable notice key and task and turn identity. A first-turn notice may
 have no mention event. Never invent one or use the event-only path for
 these notices. Owner status identifies them by task and turn. These rules
-supersede the earlier notice retry rules from step 2 onward. Saved answers
-keep their separate #1003 rules.
+supersede the earlier notice retry rules from step 2 onward. They do not
+apply to the message about a lost answer, for which "A finished answer is
+delivered" keeps its rule, "The note needs no time limit": the limit of three
+repeats and seven days is only for the other notices. Saved answers keep
+their separate #1003 rules.
 
 **Interactive request limit.** The five-minute expiry applies only to
 unreviewed interactive requests. The single prompt still has two minutes.
@@ -898,9 +916,9 @@ Never launch a real worker for those steps or a second Client on the device.
 | 2 | Permission revoked while a question waits | Zero messages, one owner status entry naming task, event and reason |
 | 2 | Task closes or binding ends before the question reaches the front | For each case, zero messages and one owner entry with task, event and reason |
 | 2 | The same event returns after restart following a normal or fixed reply | Exactly one reply in total under `wake-<event>`, zero repeat turns |
-| 2 | Earlier recovery is confirmed while a question waits | Owner sees both records by task and event. Zero follow-up turns before release, one answer afterwards. |
+| 2 | Earlier recovery is confirmed while a question waits | Owner sees the waiting question and what it waits for in `waiting`, by task and event, until the wait ends. Zero follow-up turns before release, one answer afterwards. |
 | 2 | Earlier recovery ends without confirmation | One follow-up answer after release. Earlier delivery stays unknown. |
-| 2 | Board recovery frees the member’s command slot | Eligible follow-up proceeds without waiting for a receipt. The earlier outcome stays unknown. |
+| 2 | Board recovery frees the member’s command slot | A follow-up behind a saved answer waits until the answer is settled; only the other messages proceed without waiting for a receipt. The earlier outcome stays unknown. |
 | 2 | Permission revoked during the recovery wait | Immediate cancellation of the wait, zero messages, one refusal entry in owner status |
 | 2 | Interruption notice still unresolved after seven days offline | Zero further notice attempts after restart. No claim of non-delivery. |
 | 2 | Fixed reply arrived but the response was lost | One exact repeat confirms it. One room message for that event. The next question is answered once. |
