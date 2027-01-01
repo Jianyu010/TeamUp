@@ -269,6 +269,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
 | gate/linux-st-identity-failed | E99695 | Linux chat identity, wake and remote worker integration tests failed |
+| gate/linux-st-chats-failed | E99695 | Linux chat mark integration tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
 | gate/linux-st-workers-mentions-failed | E99695 | Linux worker early mention integration tests failed |
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
@@ -289,6 +290,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |
 | gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
+| gate/windows-st-chats-failed | E99695 | Windows chat mark integration tests failed |
 | gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
