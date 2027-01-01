@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.scenarios import _binding_handoff
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import Api, Server, allow, new_secret
@@ -610,12 +611,22 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
 
 
 @pytest.mark.parametrize("answered", ["refused", "lost"])
-def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
+def test_a_reconnect_does_not_end_a_request_from_before(stack, monkeypatch, answered):
     """A reconnect replaces the binding of a session that nobody rejected. The Client still
     records a refusal that arrives afterwards, so the member can read the Board and go on. If
     the answer is lost, the member still hears the state of its own request (#1001)."""
     server, client, door = stack("reconnect1001")
     thread, witness_thread = str(uuid4()), str(uuid4())
+    results = []
+
+    class Session(_binding_handoff.ClientSession):
+        """Keeps each tool result whole: the session helper returns no metadata of a failure."""
+
+        async def call_tool(self, *args, **kwargs):
+            results.append(await super().call_tool(*args, **kwargs))
+            return results[-1]
+
+    monkeypatch.setattr(_binding_handoff, "ClientSession", Session)
 
     async def exercise():
         async with (
@@ -646,8 +657,9 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
                     )
                 except AssertionError as refused:
                     _, content = refused.args[0]
-                    return content[0].text
-                return f"a result: {result}"
+                    [failed] = [row for row in results if row.content is content]
+                    return content[0].text, failed.meta
+                return f"a result: {result}", None
 
             send = asyncio.create_task(attempt())
             await door.until(held.arrived.is_set, "answer to hold")
@@ -665,17 +677,18 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
 
             await asyncio.wait_for(connected(), allow(30))
             held.go.set()
-            answer = await send
+            answer, meta = await send
             if answered == "refused":
                 assert answer.startswith("board_ack_required:"), f"found {answer}{door.story()}"
                 await enter_room(sender, room, join=False)
                 order = ["next", "early"]  # The refused one goes out only when asked again.
             else:
-                assert answer.startswith("command_outcome_unknown:") and "{" in answer, (
+                assert answer.startswith("command_outcome_unknown:"), (
                     f"found {answer}{door.story()}"
                 )
-                state, _ = json.JSONDecoder().raw_decode(answer[answer.index("{"):])
-                assert state == {
+                # The chat reads the state as a sentence. The data is beside the text, not in it.
+                assert "{" not in answer and "State: unknown." in answer, f"found {answer}"
+                assert (meta or {}).get("disposition") == {
                     "state": "unknown", "reason": "outcome_unknown",
                     "holds_slot": True, "can_retry": True,
                 }
