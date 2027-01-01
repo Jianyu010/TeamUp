@@ -73,6 +73,53 @@ E       TimeoutError: the Server never came back
 
 tests/scenarios/nightly/test_ns54_switch_personal.py:130: TimeoutError"""
 
+# The forms below are real pytest texts too. A plain assert names no exception in its reason.
+PLAIN_ASSERT = """\
+    def test_rooms():
+        page = {"rooms": 1, "sessions": 2}
+>       assert page["rooms"] == 2
+E       assert 1 == 2
+
+tests/scenarios/nightly/test_x.py:4: AssertionError"""
+
+EXPIRED = """\
+                if remaining <= 0:
+>                   raise TimeoutExpired(self.args, timeout)
+E                   subprocess.TimeoutExpired: Command '['teamup-client', 'login']' timed out after 20 seconds
+
+/usr/lib/python3.12/subprocess.py:2077: TimeoutExpired"""
+
+GAVE_UP = """\
+    def test_server():
+>       pytest.fail("the Server never came back")
+E       Failed: the Server never came back
+
+tests/scenarios/nightly/test_x.py:14: Failed"""
+
+# The handled error is easy to find, but it isn't why the case failed.
+ASSERT_AFTER_ERROR = """\
+>           raise ValueError("the first one")
+E           ValueError: the first one
+
+tests/scenarios/nightly/test_x.py:9: ValueError
+
+During handling of the above exception, another exception occurred:
+
+>           assert page["rooms"] == 2
+E           assert 1 == 2
+
+tests/scenarios/nightly/test_x.py:12: AssertionError"""
+
+# Notes follow the error, for example what the page did last.
+WITH_NOTES = """\
+>       raise error
+E       TimeoutError: the page never answered
+E       page events:
+E         0.10s GET /rooms 200
+E         0.20s error: TypeError: x is undefined
+
+tests/scenarios/nightly/test_x.py:21: TimeoutError"""
+
 # A benchmark keeps Python's own traceback.
 BENCHMARK = """\
 Traceback (most recent call last):
@@ -106,8 +153,14 @@ def _table(*rows):
         (STILL_RUNNING, "AssertionError: Clients still running: {12000, 11922}"),
         (SECOND_ERROR, "TimeoutError: the Server never came back"),
         (BENCHMARK, "RuntimeError: the console showed 3 of 40 rooms"),
+        (PLAIN_ASSERT, "assert 1 == 2"),
+        (EXPIRED, "TimeoutExpired: Command '['teamup-client', 'login']' timed out after 20 seconds"),
+        (GAVE_UP, "Failed: the Server never came back"),
+        (ASSERT_AFTER_ERROR, "assert 1 == 2"),
+        (WITH_NOTES, "TimeoutError: the page never answered"),
     ],
-    ids=["no browser", "assertion", "second error", "benchmark"],
+    ids=["no browser", "assertion", "second error", "benchmark", "plain assert", "expired command",
+         "pytest.fail", "plain assert after a handled error", "error with notes"],
 )
 def test_the_table_shows_the_error_of_a_long_traceback(detail, reason):
     ((case, _, _, shown),) = _table(_row("NS-54A", detail=detail))
