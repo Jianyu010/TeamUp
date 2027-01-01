@@ -419,7 +419,7 @@ function chatProcess(ctx, config, limits, id, cleanup) {
       const sdk = await bounded(import('@modelcontextprotocol/client'), signal);
       signal.throwIfAborted();
       phase = 'connecting to teamup-mcp';
-      const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.3' }, {
+      const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.4' }, {
         capabilities: {}, versionNegotiation: { mode: 'auto' },
       });
       const wire = transportFor(sdk, config, id, cleanup);
