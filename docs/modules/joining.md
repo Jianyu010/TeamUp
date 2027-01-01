@@ -325,8 +325,14 @@ Each step is one pull request with its tests. It also updates the older contract
 | 5 | The plugin reads the connection file, and the app's package contains the plugin | D9 |
 | 6 | `dsh-setup`, and the setup sentence that names it | D1–D3, D6–D8, D10 |
 | 7 | The runs with a weaker model | W1–W3 |
-| 8 | Version B, only if it is chosen | B1–B4 |
+| 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
+| 9 | Version B, only if it is chosen | B1–B4 |
 
 **Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
+
+**What the two remaining apps need** before they meet the rule:
+
+- **Antigravity:** a trial in the real app that shows that the [per-call version](mcp-client-v1.md#antigravity-per-call-identity-opt-in-prototype) names the right conversation for every call, helpers included. Then that version becomes the normal setup.
+- **Kimi:** a way to tell from each call, or from each launch that Kimi makes by itself, which chat it belongs to. Kimi's MCP connection has no such information today, so the first step is a small trial that looks for one. If there is none, Kimi has to add it.
 
 Beside these steps there is one small trial for each app under [Helper agents](#helper-agents). The trials for Codex and ZCode come before step 1 is released, because step 1 covers their helpers too. Antigravity's comes before a conversation can join there without an approval.
