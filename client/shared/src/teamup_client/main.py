@@ -72,7 +72,7 @@ from ._notices import open_store
 from ._personal import EXIT_STATUS, UNAVAILABLE, PersonalServer
 from ._protocol import is_string, is_uuid
 from ._room_commands import RoomCommands
-from ._room_store import CommandScope, open_room_store
+from ._room_store import open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
@@ -233,9 +233,8 @@ async def _activate_client(
         )
         coordinator.set_room_invalidator(room_sync.invalidate)
         coordinator.set_saved_room_eraser(partial(forget_saved_room, config.socket_path))
-        coordinator.set_room_commands(
-            RoomCommands(room_store, upstream.request, coordinator.binding_current)
-        )
+        room_commands = RoomCommands(room_store, upstream.request, coordinator.binding_current)
+        coordinator.set_room_commands(room_commands)
         await coordinator.verify_console_bindings()
         renewal = (
             WorkspaceRenewal(upstream, config.account_token, renewal_secret)
@@ -267,12 +266,7 @@ async def _activate_client(
                 binding = bindings.binding_snapshot(bindings.sessions[identity])
                 if binding.member_id != member:
                     return None
-                pending = room_store.pending_command(CommandScope(
-                    binding.server_profile, binding.account_id, member, room,
-                ))
-                if pending and pending.request and pending.request["kind"] == "send_message":
-                    return pending.request["parameters"]
-                return None
+                return room_commands.pending_message(binding, room)
 
             await startup.enter_async_context(workers.running(bindings.wake_allowed, pending_message))
         runtime.push_async_exit(startup.pop_all())

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -306,6 +306,12 @@ def _command_not_sent() -> ClientError:
     )
 
 
+@dataclass(frozen=True)
+class PendingMessage:
+    fields: dict
+    close: Callable[[], Awaitable[None]]
+
+
 class RoomCommands[ActiveBinding: Binding]:
     def __init__(
         self,
@@ -323,6 +329,23 @@ class RoomCommands[ActiveBinding: Binding]:
     @staticmethod
     def supports(method: str) -> bool:
         return method in KINDS
+
+    def pending_message(self, binding: ActiveBinding, room_id: str) -> PendingMessage | None:
+        """Return the pending message and a close operation limited to this attempt."""
+        scope = CommandScope(binding.server_profile, binding.account_id, binding.member_id, room_id)
+        pending = self._store.pending_command(scope)
+        if not pending or not pending.request or pending.request["kind"] != "send_message":
+            return None
+        fields = {k: v for k, v in pending.request["parameters"].items()
+                  if k not in ("membership_id", "expected_board_version")}
+
+        async def close():
+            # Let an in-flight send settle. Never block a receipt or a newer claim.
+            async with self._queue_lock(scope):
+                if self._store.pending_command(scope) == pending:
+                    self._store.block_command(pending.operation_id, attempt=pending.attempts, redact=True)
+
+        return PendingMessage(fields, close)
 
     def invalidate_member(
         self, server_profile: str, account_id: str, member_id: str
