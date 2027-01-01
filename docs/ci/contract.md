@@ -134,15 +134,17 @@ Run all commands from the repository root. Set up the Python environment with `u
 
 | Suite | Command | Time limit | Model calls |
 | --- | --- | --- | --- |
-| Nightly scenarios | `TEAMUP_SCENARIOS=nightly uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q` | 15 minutes | No |
-| Nightly performance | `uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json` | 25 minutes | No |
+| Linux nightly scenarios | `TEAMUP_SCENARIOS=nightly python3 -E -s -m scripts.ci.limited_step --limit 2040 --out results/nightly/step.json -- uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider` | 35 minutes including cleanup | No |
+| Nightly performance | `uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json --budget 1680` | 30 minutes | No |
 | Weekly agent end-to-end tests | `uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json` | 90 minutes | Yes, via opencode and the csi gateway |
 | Linux weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 3900` | 70 minutes | No |
 | Windows weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 6000` | 110 minutes | No |
 
 The Linux weekly performance job allows 90 minutes for setup, benchmarking and artifact upload. Within its 70-minute performance step, the runner has 65 minutes, leaving five minutes to stop child processes and save results. All 31 benchmarks passed in [35 minutes](https://github.com/Jianyu010/TeamUp/actions/runs/51162928148/job/158012637006). A run with a failing presence check took [49 minutes](https://github.com/Jianyu010/TeamUp/actions/runs/51149925091/job/157967445125). The budget caps the active benchmark and preserves an error row for every unfinished ID. Each benchmark keeps its own deadline.
 
-The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes and defaults to `results`. The `conftest.py` file writes `results/nightly/scenarios.json`. The workflow then runs `scripts/ci/results.py merge` to produce `results/nightly/summary.json`.
+The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes and defaults to `results`. The `conftest.py` file writes `results/nightly/scenarios.json`. The Linux workflow merges that file, `perf.json` and `step.json` into `results/nightly/summary.json` with `scripts/ci/results.py merge`. A collected scenario without a final result remains an error under its own ID.
+
+On Linux, `scripts.ci.limited_step` gives the scenario command 2,040 seconds and reserves the last minute of the step for cleanup and reporting. While the command runs, the wrapper reaps exited children, including adopted orphans, and uses only the command’s own exit status or terminating signal to determine its result. A timeout returns 124 and records a `scenarios-step` error naming the limit in the schema-1 nightly part `step.json`. A normal finish preserves the command’s exit code and adds no rows. In either case the wrapper stops only its own descendants, including processes in separate sessions. It writes `stopped=true` to `GITHUB_OUTPUT` only after confirming that none remain. Otherwise performance is skipped and a `scenarios-cleanup` error explains why. A missing part also makes the report red.
 
 The nightly report attempts to publish the summary and sets the merge freeze when the verdict is red. The report then fails the GitHub Actions run so its conclusion reflects the suite verdict.
 
