@@ -79,7 +79,8 @@ class Chat:
         if decide:
             with pytest.raises(ClientError) as refused:
                 self.ask("list_rooms")
-            assert refused.value.code == "session_pending"
+            # A signed-in ordinary chat joins by itself, a stray one of a worker installation waits (joining.md).
+            assert refused.value.code == ("session_pending" if install == "workers" else "not_registered")
             desk.decide(self.session, install=install, **({} if install == "workers" else {"owner_decision": True}))
         self.member = self.ask("register", name="Careful Reader", description="Reads.")["member_id"]
         self.settle()
@@ -373,7 +374,7 @@ def test_after_a_release_a_session_of_its_own_gets_the_member_back(desk, release
         assert released.returncode == 0, released.stderr
         refused = desk.command("bind", "ordinary", chat.session, chat.member)
         assert refused.returncode != 0 and "normal_member_pinned" in refused.stderr
-        own = desk.knock("one for each chat")
+        own = desk.knock("one for each chat", waits=True)  # The older Client still asks.
         desk.decide(own, install="one for each chat")
         if by == "session":
             desk.ask(own, "connect_binding", "one for each chat", member_id=chat.member)
