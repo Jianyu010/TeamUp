@@ -26,6 +26,7 @@ state. Tests mirror these module boundaries.
 - Add `zcode` to the accepted Client harness kinds. An installation secret and
   the native ZCode session ID resolve one member using the existing per-session
   enrollment and approval policy. Registration retries reuse that identity.
+  [Planned change](joining.md): new chats join without an approval.
 - Add the explicit `teamup-mcp --zcode` stdio mode (keeping `teamup_mcp.main:zcode_main`
   as a Python helper). It uses the existing `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY`
   launch environment. It must not infer ZCode identity from Claude compatibility

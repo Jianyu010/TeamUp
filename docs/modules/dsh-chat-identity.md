@@ -19,7 +19,7 @@ TeamUp's DSH plugin starts **one `teamup-mcp` process for each live chat**, in t
 - Chat IDs are compared exactly, including case. Never trim a nonblank ID to select a different chat.
 - A chat ID inside tool arguments has no effect. No tool has a chat-ID parameter, and a `teamup_authorization` argument outside the [Antigravity per-call profile](mcp-client-v1.md#antigravity-per-call-identity-opt-in-prototype) stays `invalid_request`.
 - TeamUp never answers from the most recently active chat, and never infers a chat from an earlier call.
-- No per-chat edit of the shared profile is needed. All chats of one profile use one installation key, and each chat's member is assigned per session ID under the normal approval policy.
+- No per-chat edit of the shared profile is needed. All chats of one profile use one installation key, and each chat's member is assigned per session ID under the normal approval policy. That policy [will change](joining.md): the person's own chats join without a question.
 
 The plugin speaks MCP to the per-chat process with the official MCP client library, which the bundle carries as its own dependency. An installed bundle cannot use DSH's own MCP client, so the plugin owns the transport; the client library keeps that part small. The bundle is installed from its packed tarball: a directory link does not install a bundle's dependencies, and then the plugin cannot start its transport and the reason is only in its log.
 
@@ -98,6 +98,8 @@ A missing `sessionController` means the wake bridge cannot mount yet. Allow ten 
 | The guard is missing or fails to install | No chat process and no TeamUp tools. The plugin's log gives the reason and the DSH version, once. |
 
 The refusal message inside DSH is: `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.`
+
+**Planned change, not built yet.** [Joining without a question](joining.md#dsh) replaces this one message with one next step for each case, and [one command](joining.md#setting-up-dsh-and-moving-an-old-setup) sets up the plugin and moves an old setup. The plugin will then also take its connection from a file when its row names none. Until then this page applies unchanged.
 
 The pin diagnostics only add text; they never select another chat. Neither the binding key nor the member token appears in an answer, an error or a notice.
 
