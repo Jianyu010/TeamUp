@@ -1214,7 +1214,7 @@ supervisor retries after rechecking authority, even after five such failures,
 without waiting for reconnect. An outage never counts toward the old
 five-block limit. Only a final block returns `command_blocked`. The
 supervisor stops retrying that notice, records a redacted reason and
-settles the task. The released slot allows later answers to proceed.
+settles the notice. The task stays open and later answers can proceed.
 
 The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
@@ -1579,10 +1579,14 @@ update migrates nothing and a final state is never offered again, so nothing old
 starts by surprise. A mention an older version left undecided was not refused
 and follows this rule like any other waiting mention.
 
-**Older Clients.** The Server and journal schema are unchanged. Older Clients
-do not resume a first launch in the new `queued` state. An older
-Client keeps its behavior and can still refuse a mention that arrives before its
-worker is restored; it treats a `waiting` mention as it did before.
+**Older Clients.** Waiting for restoration and queuing a first launch require
+no Server changes or additional journal columns. Separately, the
+[interruption notice](#when-the-client-ends) adds three nullable columns
+to `launches`: `install_id`, `room_id` and `lead_id`. Client v0.5.3 reads
+only the columns it knows and leaves these three null on insert. It restores
+only `active` launches, so it does not resume a first launch in the new
+`queued` state. It can still refuse a mention that arrives before its worker
+is restored and handles a `waiting` mention as before.
 
 ### Simple use cases
 
