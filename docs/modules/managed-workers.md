@@ -534,8 +534,9 @@ appears in a log, on stderr or in a status.
 - If no such Client starts again, nobody deletes the text. Copies of the profile
   and the worker app's own history are not covered.
 
-**Older journals and going back.** A new Client adds the table to every existing
-journal, whatever its age. An older Client ignores the table: it neither sends
+**Older journals and going back.** At its first start with
+`--worker-policy`, a new Client adds the table to an existing journal, whatever
+its age. Without the option it leaves a journal that has no such table unchanged. An older Client ignores the table: it neither sends
 nor deletes the saved answer, and it treats a copy in the queue by its own rules.
 When a new Client returns, it continues with the saved answer as above, whatever
 mark the older Client left on that turn.
