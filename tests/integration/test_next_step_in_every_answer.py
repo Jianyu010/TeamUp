@@ -16,21 +16,27 @@ import asyncio
 import json
 import os
 import re
+import secrets
+import select
 import shlex
 import sqlite3
 import subprocess
 import sys
-from contextlib import contextmanager
+import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from teamup_client._config import read_config
 from teamup_client._notices import open_store
 from teamup_client._upstream import connect
 from teamup_client.ipc import ClientError
 from teamup_client.main import build_coordinator
+from teamup_server.collaboration import Collaboration
 from test_adapter_source import CODEX, adapter
+from test_codex_wake import CodexDeveloper, FakeCodex
 from test_joining_rights_and_removal import PROFILE, Chats, Refused, running
 from test_loop import (
     Developer,
@@ -143,6 +149,18 @@ def refused(desk, chat, method, **arguments):
     raise AssertionError("the call was not refused")
 
 
+class Profile:
+    """What Run needs of a rig that is a plain profile: its files and its own database."""
+
+    def __init__(self, dev):
+        self.dev, self.relay = dev, None
+
+    def sql(self, statement, *values):
+        path = self.dev.socket_path.with_name(f"{self.dev.socket_path.name}.notices.sqlite3")
+        with closing(sqlite3.connect(path)) as db:
+            return db.execute(statement, values).fetchall()
+
+
 class Run:
     """What one produced answer was made of: the profile, and what may never show in it."""
 
@@ -176,12 +194,34 @@ def not_registered():
         return code, message, Run(desk)
 
 
+@contextmanager
+def unsigned_profile(home_name=None):
+    """A profile with no credential at all, a Server with a throwaway account for it, and no
+    started Client."""
+    with short_socket_dir() as root:
+        port = available_port()
+        with relayed(port) as relay:
+            home = root
+            if home_name is not None:
+                home = root / home_name
+                home.mkdir(mode=0o700)
+            dev = Developer(home, "alice", relay.server_port)
+            db = private_data_dir(root) / "server.db"
+            seed_accounts(db, dev)
+            configure(dev, installs=[install("ordinary")])
+            config = json.loads(dev.config_path.read_text())
+            config.pop("account_token")
+            config.pop("enrollment_key", None)
+            dev.config_path.write_text(json.dumps(config))
+            with process(
+                "teamup_server.main", "server/src", ["--db", db, "--port", port], root / "server.log"
+            ) as server:
+                wait_for_start(lambda: tcp_is_ready(port), server)
+                yield Chats(dev, relay, port)
+
+
 def nobody_is_signed_in():
-    with running("alice") as (desk,):
-        config = json.loads(desk.dev.config_path.read_text())
-        config.pop("account_token")
-        config.pop("enrollment_key", None)
-        desk.dev.config_path.write_text(json.dumps(config))
+    with unsigned_profile() as desk:
         desk._client = desk.dev.daemon()  # nobody is signed in, so the owner cannot call
         desk._client.__enter__()
         try:
@@ -189,6 +229,45 @@ def nobody_is_signed_in():
             return code, message, Run(desk, command=("login",))
         finally:
             desk.stop()
+
+
+def sign_in_expired_with_the_app():
+    """The Console runs and its sign-in has expired: the account changed its password elsewhere,
+    which ends every session of the account."""
+    with short_socket_dir() as root:
+        port = available_port()
+        a = Developer(root, "alice", port)
+        b = CodexDeveloper(root, "bob", port, FakeCodex(root))
+        profile = json.loads(b.config_path.read_text())
+        del profile["enrollment_key"]
+        b.config_path.write_text(json.dumps(profile))
+        database = private_data_dir(root) / "server.db"
+        Collaboration(database, {"alice": a.enrollment_key}).create_account("bob", PASSWORD)
+        thread = str(uuid4())
+        with process(
+            "teamup_server.main", "server/src", ["--db", database, "--port", port], root / "server.log"
+        ) as server:
+            wait_for_start(lambda: tcp_is_ready(port), server)
+
+            async def exercise():
+                async with b.signed_in_console(PASSWORD), b.codex_process() as agent:
+                    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as api:
+                        elsewhere = (await api.post(
+                            "/v1/auth/login", json={"username": "bob", "password": PASSWORD}
+                        )).json()["access_token"]
+                        changed = await api.post(
+                            "/v1/auth/password", headers={"Authorization": f"Bearer {elsewhere}"},
+                            json={"current_password": PASSWORD, "new_password": secrets.token_urlsafe(32)},
+                        )
+                        assert changed.status_code == 200, changed.text
+                    answer = await agent.call_tool("teamup_register", PROFILE, meta={"threadId": thread})
+                    text = answer.content[0].text
+                    assert answer.isError, text
+                    code, _, message = text.partition(": ")
+                    return code, message
+
+            code, message = asyncio.run(exercise())
+        return code, message, Run(Profile(b))
 
 
 def client_unreachable():
@@ -394,11 +473,15 @@ def server_refusal():
     def check(line, run):
         assert line.startswith('Tell the person: "TeamUp can\'t reach its Server. '), line
         assert "Restart the TeamUp Client after correcting the profile" in line, line
+        assert str(run.profile) not in line and str(run.desk.dev.socket_path) not in line, line
+        for secret in run.secrets:
+            assert secret not in line, "a key or a token is in the line"
     return check
 
 
 COMMANDS = {
-    "sign_in": ('Tell the person: "Please run this and sign in: ', '. Then tell me to go on."'),
+    "sign_in": ('Tell the person: "Please stop the TeamUp Client on this computer, then run this and sign in: ',
+                '. Then start the Client again the way you started it before, and tell me to go on."'),
     "removed_chat": ('Tell the person: "You removed this chat from TeamUp. To bring it back, run: ', '"'),
     "waiting_with_the_old_key": ('Tell the person: "To let this chat into TeamUp, run: ', '"'),
     "place_held_under_another_credential": (
@@ -409,6 +492,9 @@ COMMANDS = {
 ROWS = [
     ("not_registered", "not_registered", verbatim(NEXT + "call teamup_register."), not_registered),
     ("sign_in", "unauthorized", command(*COMMANDS["sign_in"]), nobody_is_signed_in),
+    ("sign_in_with_the_app", "unauthorized", verbatim(
+        'Tell the person: "Please open TeamUp and sign in. Then tell me to go on."'),
+     sign_in_expired_with_the_app),
     ("client_unreachable", "unavailable", verbatim(
         'Tell the person: "I can\'t reach TeamUp on this computer. Please open TeamUp, and sign in if it asks. '
         'Then tell me to go on."'), client_unreachable),
@@ -519,6 +605,86 @@ def test_the_approve_command_of_a_removed_chat_runs_unchanged_and_brings_it_back
         odd_profile(Run(desk, command=("sessions", "approve"), ids=("ordinary", chat)))
         done = run_in_the_usual_shell(the_command(message, "removed_chat"), desk.dev.config_path.parent)
         assert done.returncode == 0, done.stderr
+        assert desk.tool(chat, "register", **PROFILE)["member_id"]
+
+
+def at_terminal(command, answers, home):
+    """The command in the usual shell at a terminal; each answer is typed when its question shows."""
+    env = minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=home)
+    owner_side, command_side = os.openpty()
+    try:
+        child = subprocess.Popen(["sh", "-c", command], env=env, stdin=command_side, stdout=command_side,
+                                 stderr=command_side)
+    finally:
+        os.close(command_side)
+    output, pending, deadline = b"", list(answers), time.monotonic() + 60
+    try:
+        while time.monotonic() < deadline and child.poll() is None:
+            if select.select([owner_side], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(owner_side, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            if pending and pending[0][0] in output.decode(errors="replace").lower():
+                os.write(owner_side, (pending.pop(0)[1] + "\n").encode())
+                output = b""  # the next question is looked for in what follows this answer
+        code = child.wait(timeout=max(1, deadline - time.monotonic()))
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        os.close(owner_side)
+    return code, output.decode(errors="replace")
+
+
+def test_the_sign_in_command_without_a_terminal_ends_at_once_and_names_the_username():
+    """N2: where no terminal answers, the command doesn't wait for input: it ends with code 2
+    and names --username."""
+    with unsigned_profile("it's alice") as desk:
+        desk._client = desk.dev.daemon()
+        desk._client.__enter__()
+        try:
+            code, message = refused(desk, str(uuid4()), "register", **PROFILE)
+            assert code == "unauthorized", message
+            odd_profile(Run(desk, command=("login",)))
+            command = the_command(message, "sign_in")
+        finally:
+            desk.stop()
+        env = minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=desk.dev.config_path.parent)
+        shell = ["powershell", "-NoProfile", "-Command", command] if os.name == "nt" else ["sh", "-c", command]
+        done = subprocess.run(shell, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=120, check=False)
+        assert done.returncode == 2, (done.returncode, done.stdout, done.stderr)
+        assert "--username" in done.stderr, done.stderr
+        assert "account_token" not in json.loads(desk.dev.config_path.read_text())
+
+
+posix_terminal = pytest.mark.skipif(
+    os.name != "posix", reason="the sign-in command is answered at a pseudo-terminal, which Windows has no equivalent for"
+)
+
+
+@posix_terminal
+def test_the_sign_in_command_at_a_terminal_signs_in_and_the_chat_works_after_a_restart():
+    """N2: stop the Client, run the command of the line at a terminal with a throwaway account,
+    start the Client again: the chat's call then works."""
+    with unsigned_profile("it's alice") as desk:
+        desk._client = desk.dev.daemon()
+        desk._client.__enter__()
+        chat = str(uuid4())
+        code, message = refused(desk, chat, "register", **PROFILE)
+        assert code == "unauthorized", message
+        odd_profile(Run(desk, command=("login",)))
+        command = the_command(message, "sign_in")
+        desk.stop()  # the person stops the Client
+        done, text = at_terminal(command, [("username", "alice"), ("password", PASSWORD)],
+                                 desk.dev.config_path.parent)
+        assert done == 0, text
+        assert "TeamUp login saved." in text, text
+        desk.start()  # and starts it again the way it was started before
         assert desk.tool(chat, "register", **PROFILE)["member_id"]
 
 
