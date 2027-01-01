@@ -1,6 +1,7 @@
 """Local guidance for an installation session. Commands stay on the private socket."""
 
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -15,11 +16,19 @@ def _command(profile: Path, action: str, *args: str) -> str:
     else:
         entry = python.with_name("teamup-client.exe" if os.name == "nt" else "teamup-client")
         command = [str(entry)] if entry.is_file() else [str(python), "-m", "teamup_client.main"]
+    if action == "sessions" and any(value.startswith("-") for value in args[1:]):
+        args = (args[0], "--", *args[1:])
     command.extend([action, "--config", str(profile), *args])
     if any(any(c in word for c in "\r\n\0") for word in command):
         raise ClientError("invalid_request", "Invalid session command")
     if os.name == "nt":
-        return "& " + " ".join("'" + word.replace("'", "''") + "'" for word in command)
+        def quote(word: str) -> str:
+            if re.fullmatch(r"[A-Za-z0-9_./:-]+", word):
+                return word
+            # PowerShell treats typographic quotation marks as delimiters too.
+            return "'" + re.sub("[‘’‚‛']", lambda m: m[0] * 2, word) + "'"
+
+        return "& " + " ".join(quote(word) for word in command)
     return shlex.join(command)
 
 

@@ -18,7 +18,6 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
-from pathlib import Path
 from time import monotonic
 
 from . import _joining
@@ -89,9 +88,8 @@ def valid_session(value):
     return (
         value is None
         or isinstance(value, dict)
-        and {"id", "kind"} <= value.keys() <= {"id", "kind", "id_source", "helper", "folder"}
+        and {"id", "kind"} <= value.keys() <= {"id", "kind", "id_source", "helper"}
         and ("helper" not in value or value["helper"] is True and value["kind"] == "codex")
-        and ("folder" not in value or is_string(value["folder"], 4096) and Path(value["folder"]).is_absolute())
         and SESSION_KEY(value["id"])
         and isinstance(value["kind"], str) and value["kind"] in HARNESS_KINDS
         and ("id_source" not in value or isinstance(value["id_source"], str) and value["id_source"] in ID_SOURCES)
@@ -1680,7 +1678,7 @@ class BindingManager:
         return self._workers is not None and self._workers.owns(identity)
 
     async def resolve(
-        self, identity: tuple[str, str], install, session_ref: dict | None
+        self, identity: tuple[str, str], install, session_ref: dict | None, *, folder: str | None = None
     ) -> Session:
         if install is None:
             if identity not in self.sessions:
@@ -1709,7 +1707,7 @@ class BindingManager:
                 row = self._notices.admit_session(
                     identity, row["member_token"] if row else self._new_credential(),
                     session_ref["kind"], self.state_profile,
-                    session_ref.get("folder"),
+                    folder,
                 )
         if row is None:
             row = self._notices.add_session(
