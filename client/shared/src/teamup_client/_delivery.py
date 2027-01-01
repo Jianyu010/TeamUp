@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 ONE_SHOT_COALESCE_SECONDS = 1.25
 LOOKUP_TIMEOUT = 2
 CAPABILITY_TIMEOUT = 2
-CAPABILITY_RETRY_SECONDS = 1
+DEFAULT_PRESENCE_INTERVAL = 15
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
 WAKE_UNCONFIRMED_SECONDS = 60
@@ -194,6 +194,7 @@ class DeliveryManager:
         self._held_scopes: dict[str, int] = {}
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
+        self.capability_retry_interval: float = DEFAULT_PRESENCE_INTERVAL
         self._support: dict[tuple[str, str], _WakeSupport] = {}
         self._sending_notices: set[tuple[str, int]] = set()
         self._connecting: dict[tuple[str, str], asyncio.Event] = {}
@@ -707,7 +708,7 @@ class DeliveryManager:
         finally:
             support.reading = False
             if not support.known:
-                support.retry_at = self._monotonic() + CAPABILITY_RETRY_SECONDS
+                support.retry_at = self._monotonic() + self.capability_retry_interval
 
     async def negotiate(self, session: DeliverySession, ready: asyncio.Event, epoch: int | None) -> None:
         """Only the first attempt gates the initial inbox handout."""
