@@ -2091,6 +2091,22 @@ class Handler(BaseHTTPRequestHandler):
             raise TypeError
         return data
 
+    def _already_removed(self, identity):
+        """Whether the record of this session is `rejected`.
+
+        The one state in which Remove answers before the expected member is checked
+        (joining.md). A session that is gone from the list for any other reason, such
+        as another chat that took its member over, is checked as before.
+        """
+        lifecycle = self._reader._lifecycle
+        if lifecycle is None:
+            return False
+        return any(
+            row["state"] == "rejected"
+            and lifecycle.bindings.console_id((row["harness_instance_id"], row["session_key"])) == identity
+            for row in lifecycle.lifecycle.session_report()
+        )
+
     def _run(self, operation, *, write=False, desktop=False, after_response=None):
         member = self.headers.get("X-TeamUp-Expected-Member")
         if member is not None:
@@ -2124,9 +2140,9 @@ class Handler(BaseHTTPRequestHandler):
                                 operation.close()
                                 return {"state": "member_identity_changed"}
                             scope = (identity, *pending_binding)
-                    elif path == "/api/sessions/remove" and session is None:
-                        # Gone from the list: the route itself answers 200 when it is
-                        # already removed, before any member is checked (joining.md).
+                    elif path == "/api/sessions/remove" and session is None and self._already_removed(identity):
+                        # Already removed: the route answers 200 before any member is
+                        # checked (joining.md).
                         return await operation
                     else:
                         if session is None or session.member_id != member:
