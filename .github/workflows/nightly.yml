@@ -94,8 +94,8 @@ jobs:
           python3 -E -s -m scripts.ci.limited_step --limit 2040 --out results/nightly/step.json -- \
             uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
       - name: Performance (NP)
-        # This checks for leftover children even if nothing started or needed killing.
-        # The report below decides whether the scenarios passed.
+        # Even a clean exit with nothing to kill sets this output after the last child is reaped.
+        # A launch or cleanup failure leaves this output unset.
         if: ${{ steps.scenarios.outputs.no_children_left == 'true' }}
         timeout-minutes: 30
         continue-on-error: true
