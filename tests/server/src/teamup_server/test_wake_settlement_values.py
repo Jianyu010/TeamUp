@@ -31,6 +31,13 @@ def wake(deployment, request):
 
     event = mention()["event_id"]
 
+    def hand_out(*, unprocessed=True):
+        """A read by a Client whose app has no queue, such as Claude Code: no wake_settlement."""
+        query = "/inbox?kinds=mention" + ("&unprocessed=true" if unprocessed else "")
+        (read,) = get(client, "target", query).json()["events"]
+        assert read["event_id"] == event
+        return read.get("wake_taken", "no mark on this page")
+
     def reserve(number):
         if request.param == "batch":
             return post(client, "target", "/inbox/wake-batch", json={
@@ -50,7 +57,8 @@ def wake(deployment, request):
     reserve(1).raise_for_status()
     assert mention()["wake_taken"] is None, "a reservation is uncertain"
     return SimpleNamespace(
-        taken=lambda: mention()["wake_taken"], reserve=reserve, settle=settle)
+        event=event, taken=lambda: mention()["wake_taken"], hand_out=hand_out,
+        reserve=reserve, settle=settle)
 
 
 @pytest.mark.parametrize(("taken", "mark"), [({}, None), ({"taken_event_ids": []}, False)],
@@ -68,3 +76,39 @@ def test_null_is_an_invalid_request_that_changes_nothing(wake):
     assert wake.settle(taken_event_ids=[]).status_code == 200
     # Only a mark that null left alone can become "untaken" again.
     assert wake.taken() is False
+
+
+# A Client whose app has no queue never sends `wake_settlement`. The page that hands it a mention
+# still shows the mark from before, and every later one shows unknown (#1076).
+
+
+def test_the_page_that_hands_an_untaken_mention_out_still_says_so_once(wake):
+    assert wake.settle(taken_event_ids=[]).status_code == 200
+    assert wake.hand_out() is False, "the proof was erased before anyone could read it"
+    assert wake.hand_out() is None, "it was handed out before, so nobody can prove non-use"
+    assert wake.taken() is None
+
+
+def test_an_ordinary_read_that_came_first_leaves_the_mark_unknown(wake):
+    assert wake.settle(taken_event_ids=[]).status_code == 200
+    wake.hand_out(unprocessed=False)
+    assert wake.hand_out() is None
+    assert wake.taken() is None
+
+
+def test_an_open_attempt_is_never_shown_as_untaken(wake):
+    assert wake.hand_out() is None
+    # That page handed the mention out, so an empty settlement brings no proof back.
+    assert wake.settle(taken_event_ids=[]).status_code == 200
+    assert wake.hand_out() is None
+    assert wake.taken() is None
+
+
+def test_a_taken_mention_stays_taken_however_often_it_is_handed_out(wake):
+    assert wake.settle(taken_event_ids=[wake.event]).status_code == 200
+    assert [wake.hand_out(), wake.hand_out(), wake.taken()] == [True, True, True]
+
+
+def test_a_settlement_without_proof_is_not_shown_as_untaken(wake):
+    assert wake.settle().status_code == 200
+    assert [wake.hand_out(), wake.hand_out()] == [None, None]
