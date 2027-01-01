@@ -61,30 +61,30 @@ async def clean_answers(socket, commands):
     """Clean existing journals under the Client lock, before reconnect, even without a policy."""
     path = socket.with_name(socket.name + ".workers.sqlite3")
     try:
-        os.close(private_file(path))
+        try:
+            os.close(private_file(path))
+        except FileNotFoundError:
+            return
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as check:
             if not check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='answers'").fetchone():
                 return
-    except FileNotFoundError:
-        return
+        with closing(sqlite3.connect(path, autocommit=True)) as db:
+            db.execute("PRAGMA secure_delete = ON")
+            for answer in answers.pending(db):
+                if answer.text is None:
+                    continue
+                later = db.execute("""
+                    SELECT 1 FROM replies WHERE task=? AND event>? AND state IN ('running','sent')
+                """, (answer.task, answer.event)).fetchone()
+                stop = answer.expired(db) or bool(later)
+                status = await answer.queue(commands, give_up=stop)
+                if status == "confirmed":
+                    answers.settle(db, answer, delivered=True)
+                elif stop or status == "closed":
+                    answers.settle(db, answer, notify=True)
+                    _log("answer_notice_due", answer.number)
     except (LocalError, OSError, sqlite3.Error) as exc:
         _log("answer_journal_unavailable", error=exc)
-        return
-    with closing(sqlite3.connect(path, autocommit=True)) as db:
-        db.execute("PRAGMA secure_delete = ON")
-        for answer in answers.pending(db):
-            if answer.text is None:
-                continue
-            later = db.execute("""
-                SELECT 1 FROM replies WHERE task=? AND event>? AND state IN ('running','sent')
-            """, (answer.task, answer.event)).fetchone()
-            stop = answer.expired(db) or bool(later)
-            status = await answer.queue(commands, give_up=stop)
-            if status == "confirmed":
-                answers.settle(db, answer, delivered=True)
-            elif stop or status == "closed":
-                answers.settle(db, answer, notify=True)
-                _log("answer_notice_due", answer.number)
 
 
 def _require(condition):
