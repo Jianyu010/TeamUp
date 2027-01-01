@@ -5,7 +5,7 @@ import logging
 import secrets
 import sqlite3
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 from random import uniform
@@ -289,10 +289,10 @@ class Coordinator:
                 membership_id=membership_id,
             )
 
-    async def _dispatch_room_command(self, session, method, params, *, chat_kind=None):
+    async def _dispatch_room_command(self, session, method, params, *, chat_kind=None, own_chat=False):
         binding = self._binding(session)
         if chat_kind is not None:
-            binding = replace(binding, chat_kind=chat_kind)
+            binding = replace(binding, chat_kind=chat_kind, own_chat=own_chat)
         commands = self._room_commands
         assert commands is not None
         try:
@@ -453,14 +453,24 @@ class Coordinator:
         if method == "turn_settled":
             self.delivery.note_session_activity(session, method, params)
             return {"accepted": True}
+        own_chat = bool(session_ref and session_ref.get("kind") == "codex" and session_ref.get("id_source") == "call")
         try:
             if method == "send_message":
                 chat_kind = None
                 if session_ref and not self.bindings.managed_session(session.identity):
                     chat_kind = session_ref["kind"]
-                submit = partial(self._dispatch_room_command, session, method, chat_kind=chat_kind) if durable else None
+                submit = partial(
+                    self._dispatch_room_command, session, method, chat_kind=chat_kind, own_chat=own_chat
+                ) if durable else None
+                async def direct(method, path, token, *, body):
+                    self.bindings.require_binding(session, revision)
+                    if durable:
+                        actor = replace(self._binding(session), own_chat=own_chat)
+                        return await self._room_commands.send_direct(actor, path, body)
+                    return await self._bound_request(session, revision, method, path, token, body=body)
+
                 sender: MessageSender[dict] = self._sender(
-                    partial(self._bound_request, session, revision), binding.member_token,
+                    direct, binding.member_token,
                     submit, params.get("wake_event_id"),
                 )
                 target = params.get("mention_member_id")
@@ -469,6 +479,12 @@ class Coordinator:
                     (target,) if target else tuple(params.get("mention_member_ids", ())),
                 )
                 result = await sender.send_message(message)
+            elif method == "send_dm" and self._room_commands is not None and session.member_id is not None:
+                result = await self._room_commands.send_direct(
+                    replace(self._binding(session), own_chat=own_chat),
+                    operation.route.format(**params),
+                    {k: v for k, v in params.items() if k != "dm_id"},
+                )
             else:
                 result = await self._dispatch_operation(
                     session, revision, binding, method, operation, params, durable
@@ -1261,12 +1277,15 @@ class Coordinator:
         if self._room_commands is None:
             await self._drain_with_hints(binding, session, signals, request, contact)
             return
-        recovery = asyncio.create_task(self._room_commands.retry_pending(self._binding(session)))
-        try:
-            await self._drain_with_hints(binding, session, signals, request, contact)
-        finally:
-            recovery.cancel()
-            await asyncio.gather(recovery, return_exceptions=True)
+        actor = self._binding(session)
+        watch_marks = getattr(self._room_commands, "watch_marks", None)
+        async with watch_marks(actor) if watch_marks else nullcontext():
+            recovery = asyncio.create_task(self._room_commands.retry_pending(actor))
+            try:
+                await self._drain_with_hints(binding, session, signals, request, contact)
+            finally:
+                recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
 
     def reachability(self, session):
         return self.bindings.reachability(session)

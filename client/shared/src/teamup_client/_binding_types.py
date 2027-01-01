@@ -35,6 +35,7 @@ class ConfirmedBinding:
     incarnation: str | None = None
     # Request context only. The live binding itself is still checked on every dispatch.
     chat_kind: str | None = field(default=None, compare=False)
+    own_chat: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)

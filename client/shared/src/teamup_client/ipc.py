@@ -112,6 +112,7 @@ class ClientError(Exception):
         self.message = message
         self.reason = reason
         self.disposition = command_disposition(disposition)
+        self.http_status: int | None = None
         self.stored_operation: str | None = None  # Internal only. Never put this ID on the wire.
 
 
