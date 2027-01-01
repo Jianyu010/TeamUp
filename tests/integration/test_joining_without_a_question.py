@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
@@ -288,6 +289,49 @@ def test_the_registration_hook_makes_a_member_in_the_chosen_folder_only(desk):  
         assert ask_as(desk, in_folder, "binding_status", "codex")["state"] == "bound", (
             "the chat is not a member"
         )
+
+
+def listed(desk):  # noqa: F811
+    """What `teamup-client sessions` prints, by session."""
+    result = desk.command()
+    assert result.returncode == 0, result.stderr
+    return {row["session_key"]: row for row in json.loads(result.stdout)["sessions"]}
+
+
+def test_a_hook_call_that_comes_late_adds_the_folder_once(desk):  # noqa: F811
+    """The folder of a chat that joined by itself (the Lab lead's decision, Loop Lab msg-74974):
+    the hook call comes too late, so the chat joined with an unknown folder; the next hook call
+    adds it. A second, different folder changes nothing, and neither the state nor a proof
+    changes."""
+    profile = desk.dev.config_path.parent
+    chosen, other = profile / "chosen", profile / "other"
+    chosen.mkdir()
+    other.mkdir()
+    session = str(uuid4())
+
+    async def joins_by_itself():
+        async with adapter(desk, ["--identity-source", "codex"], {}) as agent:
+            answer = await agent.call_tool(
+                "teamup_register", {"name": "Late chat", "description": "Joins."},
+                meta={"threadId": session},
+            )
+        assert not answer.isError, answer.content[0].text
+
+    with desk.client():
+        asyncio.run(joins_by_itself())  # the chat is a member before its hook call comes
+        row = listed(desk)[session]
+        assert row["folder"] is None, row
+        assert (row["state"], row["joined_by_itself"], desk.proofs()) == ("approved", True, 0), row
+        asyncio.run(hook(desk.dev, session, install="ordinary", cwd=chosen))
+        row = listed(desk)[session]
+        assert row["folder"] is not None, "the hook call that came late did not add the folder"
+        assert Path(row["folder"]).resolve() == chosen.resolve(), row
+        assert (row["state"], row["joined_by_itself"], desk.proofs()) == ("approved", True, 0), row
+        asyncio.run(hook(desk.dev, session, install="ordinary", cwd=other))
+        row = listed(desk)[session]
+        assert row["folder"] is not None, "the second hook call took the folder away"
+        assert Path(row["folder"]).resolve() == chosen.resolve(), "a known folder was replaced"
+        assert (row["state"], row["joined_by_itself"], desk.proofs()) == ("approved", True, 0), row
 
 
 @pytest.fixture
