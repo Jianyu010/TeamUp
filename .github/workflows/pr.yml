@@ -504,7 +504,7 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Worker integration tests
         run: |
-          # Bash matches GLOBIGNORE against paths including tests/integration/.
+          # Bash matches GLOBIGNORE against each expanded path, including the directory prefix.
           # Pytest would still run explicitly named files even with --ignore.
           GLOBIGNORE='tests/integration/test_worker_approval.py:tests/integration/test_worker_client_loss.py:tests/integration/test_worker_interruption_notices.py:tests/integration/test_worker_launch_outage.py:tests/integration/test_worker_sharing.py:tests/integration/test_worker_notice_recovery.py:tests/integration/test_worker_early_mentions.py:tests/integration/test_worker_finished_answer.py'
           uv run --no-sync python -m pytest -q tests/integration/test_worker_* \
