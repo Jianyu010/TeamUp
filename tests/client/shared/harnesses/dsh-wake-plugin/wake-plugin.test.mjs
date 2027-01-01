@@ -39,7 +39,8 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
   };
 
   try {
-    assert.deepEqual(inject, ['sessionController']);
+    const waits = Array.isArray(inject) ? inject.includes('sessionController') : inject?.sessionController && inject.sessionController.required !== false;
+    assert.ok(!waits, 'the plugin, and with it the guard, must not wait for sessionController (#957)');
     apply(context, { statePath });
     dispose = await setup;
     const deadline = Date.now() + 3000;
@@ -98,7 +99,12 @@ test('the Cordis apply hook logs a refused wake through ctx.logger', async () =>
       body: JSON.stringify({ sessionId: 'other-session', text: 'secret mention text' }),
     });
     assert.equal(response.status, 404);
-    assert.deepEqual(warnings, ['[teamup-dsh-wake] refused a wake for a session it is not serving']);
+    // The row has no connection, which the plugin says once. Nothing else may be in the log.
+    const missing = warnings.filter((line) => /connection|TEAMUP_PROFILE/i.test(line));
+    assert.equal(missing.length, 1, warnings.join('\n'));
+    assert.deepEqual(
+      warnings.filter((line) => !missing.includes(line)), ['[teamup-dsh-wake] refused a wake for a session it is not serving'],
+    );
   } finally {
     await dispose?.();
     rmSync(dir, { recursive: true, force: true });

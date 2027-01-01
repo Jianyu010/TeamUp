@@ -8,16 +8,18 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from inspect import iscoroutinefunction
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import unquote_to_bytes
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -30,7 +32,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Send
 
 from . import admin_updates, transport_tickets
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
@@ -67,6 +69,7 @@ _ERRORS = {
     "membership_changed": (409, "The current room membership has changed."),
     "member_identity_changed": (409, "The authenticated member has changed."),
     "binding_changed": (409, "The member binding has changed."),
+    "normal_member_pinned": (409, "Use a separate member for this binding or a session of its own."),
     "binding_pinned": (409, "The owner must release or transfer this static binding."),
     "wake_in_flight": (409, "Another wake is outstanding for this binding."),
     "binding_in_use": (
@@ -173,37 +176,6 @@ def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-class _RememberFinished:
-    """Record a request whose handler ran on a worker thread and returned.
-
-    The health check reads it (docs/modules/server-health.md). A validation failure
-    answers before the handler, so it is no progress.
-    """
-
-    def __init__(self, app: ASGIApp, remember: Callable[[], None]) -> None:
-        self._app = app
-        self._remember = remember
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
-
-        async def remember_send(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                route = scope.get("route")
-                endpoint = getattr(route, "endpoint", None)
-                if (
-                    endpoint is not None
-                    and not iscoroutinefunction(endpoint)
-                    and message["status"] != 422
-                ):
-                    self._remember()
-            await send(message)
-
-        await self._app(scope, receive, remember_send)
-
-
 def _log_time(value: str) -> datetime:
     if _LOG_TIMESTAMP.fullmatch(value):
         try:
@@ -280,6 +252,16 @@ class _Enrollment(_Body):
         return value
 
 
+class _ProvisionMember(_Enrollment):
+    origin: Literal["normal", "worker"] | SkipJsonSchema[None] = None
+    requester_member_id: _Identifier | SkipJsonSchema[None] = None
+
+
+class _MemberOrigins(_Body):
+    # Invalid entries get individual refusals after the frame check.
+    members: list[object]
+
+
 class _RoomResponsibility(_Body):
     membership_id: Annotated[
         str, StringConstraints(strict=True, pattern=_MEMBERSHIP_PATTERN)
@@ -313,7 +295,20 @@ class _OwnerReleaseBinding(_Body):
     owner_override: Annotated[bool, Field(strict=True)] = False
 
 
-class _WakeAttempt(_Body):
+class _WakeSettlement(_Body):
+    taken_event_ids: Annotated[
+        list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]], Field(max_length=64)
+    ] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+    @field_validator("taken_event_ids")
+    @classmethod
+    def require_list(cls, value):
+        if value is None:
+            raise ValueError("Omit taken_event_ids when the outcome is unknown")
+        return value
+
+
+class _WakeAttempt(_WakeSettlement):
     attempt: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     action: Literal["reserve", "settle", "retract"]
@@ -347,7 +342,7 @@ class _RevivePrivateRoom(_Body):
     client_request_id: _ShortText | None = None
 
 
-class _WakeBatch(_Body):
+class _WakeBatch(_WakeSettlement):
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     revision: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
@@ -494,6 +489,7 @@ class _PublishBoard(_ConfirmBoard):
 
 
 class _Message(_Body):
+    from_own_chat: Annotated[bool, Field(strict=True)] = False
     wake_event_id: Annotated[int, Field(strict=True, gt=0, lt=2**63)] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     client_message_id: _ShortText
     text: _LongText
@@ -741,7 +737,7 @@ class _RoomCommand(_SyncRetirement):
 
 
 class _Reachability(_Body):
-    state: Literal["ready", "disabled", "no_driver", "restricted", "failing", "polling"]
+    state: Literal["ready", "disabled", "no_driver", "restricted", "held", "failing", "polling"]
     rooms: Annotated[
         list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
         Field(max_length=500, json_schema_extra={"uniqueItems": True}),
@@ -768,6 +764,7 @@ class _OpenDM(_Body):
 
 
 class _DMMessage(_Body):
+    from_own_chat: Annotated[bool, Field(strict=True)] = False
     client_message_id: _ShortText
     text: _LongText
 
@@ -925,7 +922,33 @@ class Gateway:
         def remember_finished() -> None:
             self._last_finished = monotonic()
 
-        app.add_middleware(_RememberFinished, remember=remember_finished)
+        class ProgressRoute(APIRoute):
+            """A route whose handler, once it ran on a worker thread and came back, is progress.
+
+            The health check reads it (docs/modules/server-health.md). An answer that comes
+            before the handler runs, or without a worker thread, is no progress; whatever
+            status the handler itself ends with is.
+            """
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                endpoint = args[1] if len(args) > 1 else kwargs.get("endpoint")
+                if endpoint is not None and not iscoroutinefunction(endpoint):
+
+                    @wraps(endpoint)
+                    def counted(*values: Any, **named: Any) -> Any:
+                        try:
+                            return endpoint(*values, **named)
+                        finally:
+                            remember_finished()
+
+                    if len(args) > 1:
+                        args = (args[0], counted, *args[2:])
+                    else:
+                        kwargs["endpoint"] = counted
+                super().__init__(*args, **kwargs)
+
+        # Every route from here on records the progress of its handler.
+        app.router.route_class = ProgressRoute
 
         @app.exception_handler(CollaborationError)
         async def collaboration_error(
@@ -1244,9 +1267,34 @@ class Gateway:
             return _console_asset("maintenance.js", "text/javascript; charset=utf-8")
 
         @app.get("/v1/account/members", dependencies=[Depends(_reject_body)])
-        def list_account_members(token: _Bearer, response: Response) -> dict:
+        def list_account_members(token: _Bearer, response: Response, include_origin: bool = False) -> dict:
             _no_store(response)
-            return collaboration.list_account_members(token)
+            return collaboration.list_account_members(token, include_origin=include_origin)
+
+        def require_enrollment(token: _Bearer) -> None:
+            # Authenticate before body validation. The writer rechecks inside each transaction.
+            collaboration.account_capabilities(token)
+
+        origin_dependencies = [Depends(require_enrollment), Depends(_require_utf8)]
+
+        @app.post("/v1/account/members", dependencies=origin_dependencies)
+        def provision_member(token: _Bearer, body: _ProvisionMember, response: Response) -> dict:
+            _no_store(response)
+            fields = {"origin", "requester_member_id"}
+            return collaboration.enroll(
+                token, account_origin=body.model_dump(include=fields, exclude_unset=True),
+                **body.model_dump(exclude=fields, exclude_unset=True),
+            )
+
+        @app.post("/v1/account/members/{member_id}/origin", dependencies=origin_dependencies)
+        def record_origin(token: _Bearer, member_id: _Identifier, body: dict, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.record_member_origin(token, member_id, body)
+
+        @app.post("/v1/account/members/origin", dependencies=origin_dependencies)
+        def record_origins(token: _Bearer, body: _MemberOrigins, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.record_member_origins(token, body.members)
 
         @app.post("/v1/members", dependencies=[Depends(_require_utf8)])
         def enroll(token: _Bearer, body: _Enrollment) -> dict:
@@ -2131,7 +2179,7 @@ class Gateway:
         @app.post("/v1/dms/{dm_id}/messages", dependencies=[Depends(_require_utf8)])
         def send_dm(token: _Bearer, dm_id: _Identifier, body: _DMMessage) -> dict:
             return collaboration.send_dm(
-                token, dm_id, body.client_message_id, body.text
+                token, dm_id, body.client_message_id, body.text, from_own_chat=body.from_own_chat
             )
 
         @app.get("/v1/dms/{dm_id}/messages")
@@ -2174,6 +2222,7 @@ class Gateway:
             limit: _Limit = 50,
             kinds: str | None = None,
             unprocessed: bool = False,
+            wake_settlement: bool = False,
         ) -> dict:
             return {
                 "events": collaboration.inbox(
@@ -2181,7 +2230,7 @@ class Gateway:
                     after,
                     limit,
                     _event_kinds(kinds),
-                    unprocessed=unprocessed,
+                    unprocessed=unprocessed, wake_settlement=wake_settlement,
                 )
             }
 
@@ -2215,7 +2264,10 @@ class Gateway:
         def wake_attempt(
             token: _Bearer, event_id: Annotated[int, Path(gt=0)], body: _WakeAttempt
         ) -> dict:
-            collaboration.wake_attempt(token, event_id, body.binding_epoch, body.action, body.attempt)
+            collaboration.wake_attempt(
+                token, event_id, body.binding_epoch, body.action, body.attempt,
+                taken_event_ids=body.taken_event_ids,
+            )
             return {"event_id": event_id}
 
         @app.post("/v1/inbox/wake-batch", dependencies=[Depends(_require_utf8)])
@@ -2223,6 +2275,7 @@ class Gateway:
             collaboration.wake_batch(
                 token, binding_epoch=body.binding_epoch, batch_number=body.batch_number,
                 revision=body.revision, action=body.action, event_ids=body.event_ids,
+                taken_event_ids=body.taken_event_ids,
             )
             return _WakeBatchReceipt(batch_number=body.batch_number, revision=body.revision)
 

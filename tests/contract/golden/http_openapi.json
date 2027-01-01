@@ -109,6 +109,16 @@
       "get": {
         "parameters": [
           {
+            "in": "query",
+            "name": "include_origin",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Origin",
+              "type": "boolean"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -140,6 +150,98 @@
           }
         },
         "summary": "List Account Members"
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ProvisionMember"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Provision Member V1 Account Members Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Provision Member"
+      }
+    },
+    "/v1/account/members/origin": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_MemberOrigins"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Record Origins V1 Account Members Origin Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Record Origins"
       }
     },
     "/v1/account/members/{member_id}/bind": {
@@ -196,6 +298,64 @@
           }
         },
         "summary": "Owner Bind Member"
+      }
+    },
+    "/v1/account/members/{member_id}/origin": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "member_id",
+            "required": true,
+            "schema": {
+              "title": "Member Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Body",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Record Origin V1 Account Members  Member Id  Origin Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Record Origin"
       }
     },
     "/v1/account/members/{member_id}/release": {
@@ -2358,6 +2518,16 @@
             "schema": {
               "default": false,
               "title": "Unprocessed",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "wake_settlement",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Wake Settlement",
               "type": "boolean"
             }
           },
@@ -7363,6 +7533,11 @@
           "title": "Client Message Id",
           "type": "string"
         },
+        "from_own_chat": {
+          "default": false,
+          "title": "From Own Chat",
+          "type": "boolean"
+        },
         "text": {
           "maxLength": 8000,
           "title": "Text",
@@ -7783,6 +7958,21 @@
       "title": "_Login",
       "type": "object"
     },
+    "_MemberOrigins": {
+      "additionalProperties": false,
+      "properties": {
+        "members": {
+          "items": {},
+          "title": "Members",
+          "type": "array"
+        }
+      },
+      "required": [
+        "members"
+      ],
+      "title": "_MemberOrigins",
+      "type": "object"
+    },
     "_MemberRole": {
       "additionalProperties": false,
       "properties": {
@@ -7805,6 +7995,11 @@
           "maxLength": 128,
           "title": "Client Message Id",
           "type": "string"
+        },
+        "from_own_chat": {
+          "default": false,
+          "title": "From Own Chat",
+          "type": "boolean"
         },
         "mention_member_id": {
           "anyOf": [
@@ -7989,6 +8184,88 @@
       "title": "_PasswordChange",
       "type": "object"
     },
+    "_ProvisionMember": {
+      "additionalProperties": false,
+      "properties": {
+        "binding_pinned": {
+          "default": false,
+          "title": "Binding Pinned",
+          "type": "boolean"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Description"
+        },
+        "harness_instance_id": {
+          "maxLength": 128,
+          "title": "Harness Instance Id",
+          "type": "string"
+        },
+        "member_token": {
+          "maxLength": 43,
+          "minLength": 43,
+          "title": "Member Token",
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Name"
+        },
+        "origin": {
+          "enum": [
+            "normal",
+            "worker"
+          ],
+          "title": "Origin",
+          "type": "string"
+        },
+        "requester_member_id": {
+          "title": "Requester Member Id",
+          "type": "string"
+        },
+        "role_description": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Role Description"
+        },
+        "session_key": {
+          "maxLength": 128,
+          "title": "Session Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "harness_instance_id",
+        "session_key",
+        "member_token"
+      ],
+      "title": "_ProvisionMember",
+      "type": "object"
+    },
     "_PublishBoard": {
       "additionalProperties": false,
       "properties": {
@@ -8042,6 +8319,7 @@
             "disabled",
             "no_driver",
             "restricted",
+            "held",
             "failing",
             "polling"
           ],
@@ -8745,6 +9023,16 @@
           "exclusiveMinimum": 0.0,
           "title": "Binding Epoch",
           "type": "integer"
+        },
+        "taken_event_ids": {
+          "items": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Taken Event Ids",
+          "type": "array"
         }
       },
       "required": [
@@ -8791,6 +9079,16 @@
           "exclusiveMinimum": 0.0,
           "title": "Revision",
           "type": "integer"
+        },
+        "taken_event_ids": {
+          "items": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "title": "Taken Event Ids",
+          "type": "array"
         }
       },
       "required": [

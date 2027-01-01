@@ -484,8 +484,12 @@ For Windows solo setup, `serve` and `accounts create` may initialize a missing
 database only under a verified private root. Other account commands,
 `rotate-sync-generation` and `reconcile-restore` require an initialized TeamUp
 database. A missing prior deployment is never silently initialized. A
-one-use first-setup marker is written only by `provision` on a fresh root;
-provision never re-arms an existing root. `provision --for-migration` creates
+one-use first-setup marker is written only by `provision` on a fresh root,
+and is created readable and writable by its owner alone (mode 0600 on POSIX),
+whatever the system's default permissions are; provision never re-arms an
+existing root. On Linux and macOS a folder from an earlier version can have a
+marker that others can read; `verify` refuses it until the owner runs
+`chmod 600 <root>/.teamup-first-setup`. `provision --for-migration` creates
 a fresh root without a marker for an explicit migration. Before creating a
 missing database, `serve` and `accounts create` consume the marker exclusively
 and durably; a missing database with no marker is refused. Only new empty

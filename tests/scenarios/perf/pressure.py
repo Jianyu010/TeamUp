@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack
 
 import httpx
 
+from tests._same_account import answered_no
 from tests.scenarios import _results, _stack
 from tests.scenarios.perf import _http
 
@@ -567,7 +568,7 @@ async def direct_delivery(ws, quick, profile):
         for offset in range(0, len(messages), 100):
             page = await _ipc(dev, "read_dm", dm_id=dm_id, after=after, limit=100)
             batch = page["messages"]
-            assert batch == messages[offset : offset + 100], (
+            assert batch == answered_no(*messages[offset : offset + 100]), (
                 "DM history disagrees with send receipts"
             )
             after = batch[-1]["message_id"]

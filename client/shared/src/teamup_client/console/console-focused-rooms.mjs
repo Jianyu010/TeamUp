@@ -21,6 +21,7 @@ const reasons = {
   same_owner: "Same account",
   recent_activity: "Recent room activity",
 };
+const retry = "A retry repeats the same request.";
 const failures = {
   forbidden: "This session no longer leads the room.",
   not_found: "The room or member is unavailable to the selected session.",
@@ -32,10 +33,56 @@ const failures = {
   unauthorized: "This session is no longer authorized.",
   invalid_request: "Check the entries and try again.",
   unsupported: "This connection does not support focused room actions.",
-  unavailable: "TeamUp could not confirm the request. A retry repeats the same request.",
+  unavailable: "TeamUp could not confirm the request. " + retry,
 };
 const changed = ["conflict", "forbidden", "not_found", "membership_changed", "room_archived",
   "member_retired", "not_registered", "unauthorized"];
+// What the page says about an invitation whose answer was not a success (client-console.md).
+const invitationSent = "The invitation was sent, but its result can't be shown. Do not send it again.";
+const invitationNotSent = "The invitation was not sent.";
+const invitationRefused = "The invitation was refused.";
+const invitationClosed = "TeamUp can't find out whether the invitation arrived. " +
+  "Check the pending invitations before you send a new one.";
+
+// The outcomes the queue publishes (ipc.command_disposition); anything else is no word at all.
+const invitationOutcomes = new Set(["temporary", "never_sent", "refused", "unknown", "confirmed"]);
+// The codes that end a request without a word from the queue.
+const invitationFinal = new Set(["invalid_request", "unsupported", ...changed]);
+
+// The row of the table in client-console.md for an answer about an invitation: whether the
+// key stays, what the page says, and whether the pending invitations are read again.
+function invitationAnswer(result) {
+  const outcome = result?.disposition;
+  const word = invitationOutcomes.has(outcome?.state) && typeof outcome.can_retry === "boolean" ? outcome : null;
+  if (word) {
+    if (word.state === "refused") {
+      // The queue blocked the invitation itself before any send: nobody refused it.
+      if (result.state === "command_blocked") return {keep: false, text: invitationNotSent};
+      // Never beside a text that promises a retry: this key is gone.
+      const known = failures[result.state];
+      const why = refusalReason(result) ?? (known === failures.unavailable ? null : known);
+      return {keep: false, text: why ? invitationRefused + " " + why : invitationRefused};
+    }
+    if (word.state === "confirmed") return {keep: false, text: invitationSent};
+    if (word.state === "unknown") {
+      return word.can_retry ? {keep: true, text: failures.unavailable}
+        : {keep: false, text: invitationClosed, pending: true};
+    }
+    return word.can_retry ? {keep: true, text: invitationNotSent + " " + retry}
+      : {keep: false, text: invitationNotSent};
+  }
+  // An older Client names no disposition. Never "refused" here.
+  const state = result?.state;
+  if (state === "command_result_unavailable") return {keep: false, text: invitationSent};
+  if (state === "command_blocked" || state === "private_transport_unavailable") {
+    return {keep: false, text: invitationNotSent};
+  }
+  if (state === "command_pending" || state === "command_not_sent") {
+    return {keep: true, text: invitationNotSent + " " + retry};
+  }
+  if (invitationFinal.has(state)) return {keep: false, text: refusalReason(result) ?? failures[state]};
+  return {keep: true, text: failures.unavailable};
+}
 
 // Invitation accept and revoke carry expected_member only under the native
 // Windows shell. Browser and macOS requests keep their existing exact shape.
@@ -1411,7 +1458,7 @@ export function focusedRoomPanel(context) {
       ? loadChildren(false) : null;
   }
 
-  async function write({working, run, settled, done, statusTarget}) {
+  async function write({working, run, settled, done, statusTarget, undecided, pendingMessage, finalMessage, after}) {
     const current = scope;
     busy = true;
     render();
@@ -1425,12 +1472,18 @@ export function focusedRoomPanel(context) {
       }
       if (scope !== current) return;
       if (result.state === "ready") {
-        settled?.();
+        settled?.(result);
         await done(result);
       } else {
-        if (result.state !== "unavailable") settled?.();
+        // `undecided` says whether this caller's request key stays. A caller without one
+        // keeps it only while the answer is unavailable.
+        const kept = undecided ? undecided(result) === true : result.state === "unavailable";
+        if (!kept) settled?.(result);
         if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
-        setStatus(refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
+        // The promise of a repeated request belongs to a kept key alone.
+        setStatus(undecided ? (kept ? pendingMessage(result) : finalMessage(result))
+          : refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
+        if (after) await after(result);
         if (changed.includes(result.state)) {
           rows = null;
           leadState = "unknown";
@@ -1520,6 +1573,10 @@ export function focusedRoomPanel(context) {
       working: "Sending invitation…",
       statusTarget: inviteStatus,
       run: () => request(invitationPath, {room: room.id, session: actor.id}, {body}),
+      undecided: (result) => invitationAnswer(result).keep,
+      pendingMessage: (result) => invitationAnswer(result).text,
+      finalMessage: (result) => invitationAnswer(result).text,
+      after: (result) => invitationAnswer(result).pending ? loadPendingInvitations() : null,
       settled: () => requestIds.delete(key),
       done: async () => {
         setStatus("Invitation sent to " + (name ? memberLabel(name, team) : member) + ".", inviteStatus);

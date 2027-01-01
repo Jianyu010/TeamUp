@@ -323,6 +323,9 @@ OPERATIONS = {
     "read_dm": Operation("GET", "/dms/{dm_id}/messages", DM, PAGE),
     "notifications": Operation(optional={**PAGE, "complete_event_ids": _event_ids}),
     "binding_status": Operation(),
+    # Answered by the Client alone, before any parameter or identity check
+    # (member-origin.md#the-value-between-adapter-and-client). Never a tool.
+    "adapter_features": Operation(),
     "connect_binding": Operation(required={"member_id": is_uuid}, optional={"force": _boolean, "connect_wake": _boolean}),
     "release_binding": Operation(),
     "release_wake": Operation(),
@@ -349,7 +352,9 @@ IDENTITY = {"harness_instance_id": SESSION_KEY, "session_key": SESSION_KEY}
 # expose the private prompt and answer operations as agent tools.
 MCP_TOOL_NAMES = frozenset(
     f"teamup_{method}"
-    for method in OPERATIONS.keys() - {"register_session", "turn_settled", "mention_status", "publish_worker_offer"}
+    for method in OPERATIONS.keys() - {
+        "register_session", "turn_settled", "mention_status", "publish_worker_offer", "adapter_features",
+    }
 ) | {"teamup_request_worker", "teamup_review_worker_request", "teamup_share_workers",
      "teamup_request_worker_access", "teamup_launch_worker"}
 
@@ -371,7 +376,21 @@ OWNER_OPERATIONS = {
         required={
             **IDENTITY,
             "state": lambda value: value in ("approved", "rejected"),
-        }
+        },
+        # The owner's own decision for exactly this session, which is what a proof records.
+        optional={"owner_decision": _boolean},
+    ),
+    # What the owner may record, read again before every question
+    # (member-origin.md#the-owners-one-time-call).
+    "session_origins": Operation(),
+    "record_session_origin": Operation(
+        required={
+            **IDENTITY,
+            "origin": lambda value: value in ("normal", "worker"),
+            # The member that the question showed. Never looked up again for the call.
+            "expected_member_id": is_uuid,
+        },
+        optional={"requester_member_id": is_uuid},
     ),
     "set_wake": Operation(required={**IDENTITY, "rooms": _uuids, "senders": _uuids}),
     "set_dm_wake": Operation(

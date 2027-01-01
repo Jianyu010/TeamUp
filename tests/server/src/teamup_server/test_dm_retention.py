@@ -27,6 +27,7 @@ from test_contract import (
 from test_direct_messages import dm_events, dm_read, dm_send, enroll_team, open_dm
 
 from tests._env import PROCESS_START_TIMEOUT
+from tests._same_account import answered_no
 
 
 def prune(db_path, cutoff):
@@ -78,7 +79,7 @@ def test_dm_expiry_prunes_in_one_transaction_and_spares_rooms(tmp_path):
         _next_moment()  # The next message is clearly later than the cutoff.
         second = dm_send(client, "target", dm_id, "two", "second private").json()
 
-        assert dm_read(client, "sender", dm_id).json() == {"messages": [first, second]}
+        assert dm_read(client, "sender", dm_id).json() == {"messages": answered_no(first, second)}
         target_event = dm_events(client, "target", kinds="dm")[0]
         sender_event = dm_events(client, "sender", kinds="dm")[0]
         assert target_event["message"] == first
@@ -87,7 +88,7 @@ def test_dm_expiry_prunes_in_one_transaction_and_spares_rooms(tmp_path):
         assert prune(db_path, boundary) == (1, False)
 
         expected = {
-            "messages": [second],
+            "messages": answered_no(second),
             "expired_through_message_id": first["message_id"],
             "history_truncated": True,
         }
@@ -114,7 +115,7 @@ def test_dm_expiry_prunes_in_one_transaction_and_spares_rooms(tmp_path):
             event["message"] for event in dm_events(client, "target", kinds=None)
         ] == [room_message]
         assert get(client, "sender", f"{room_path}/messages").json() == {
-            "messages": [room_message]
+            "messages": answered_no(room_message)
         }
 
         assert stored(
@@ -142,7 +143,7 @@ def test_dm_expiry_prunes_in_one_transaction_and_spares_rooms(tmp_path):
         recreated = dm_send(client, "sender", dm_id, "one", "first private").json()
         assert recreated["message_id"] > second["message_id"]
         assert dm_read(client, "sender", dm_id).json() == {
-            "messages": [second, recreated],
+            "messages": answered_no(second, recreated),
             "expired_through_message_id": first["message_id"],
             "history_truncated": True,
         }
@@ -180,7 +181,7 @@ def test_dm_expiry_metadata_is_durable_across_restart_and_complete_prune(tmp_pat
             "expired_through_message_id": second["message_id"],
             "history_truncated": False,
         }
-        assert dm_read(client, "sender", other_dm).json() == {"messages": [fresh]}
+        assert dm_read(client, "sender", other_dm).json() == {"messages": answered_no(fresh)}
 
     with api(db_path) as client:
         assert dm_read(client, "sender", dm_id).json() == {
@@ -193,7 +194,7 @@ def test_dm_expiry_metadata_is_durable_across_restart_and_complete_prune(tmp_pat
         assert dm_read(
             client, "sender", dm_id, f"?after={second['message_id']}"
         ).json() == {
-            "messages": [later],
+            "messages": answered_no(later),
             "expired_through_message_id": second["message_id"],
             "history_truncated": False,
         }
@@ -393,7 +394,7 @@ def test_dm_expiry_prunes_bounded_batches_and_never_reuses_ids(tmp_path):
         fresh = dm_send(client, "sender", dm_id, "fresh", "fresh private").json()
         assert fresh["message_id"] == first["message_id"] + 502
         assert dm_read(client, "sender", dm_id).json() == {
-            "messages": [fresh],
+            "messages": answered_no(fresh),
             "expired_through_message_id": first["message_id"] + 501,
             "history_truncated": True,
         }
@@ -549,7 +550,7 @@ def test_v4_upgrade_adds_dm_watermark_and_prunes_legacy_whole_second_rows(tmp_pa
 
         history = get(client, "old", f"/dms/{dm_id}/messages").json()
         assert history == {
-            "messages": [
+            "messages": answered_no(
                 {
                     "message_id": 40,
                     "dm_id": dm_id,
@@ -574,10 +575,10 @@ def test_v4_upgrade_adds_dm_watermark_and_prunes_legacy_whole_second_rows(tmp_pa
                     "text": "Later legacy",
                     "created_at": "2020-01-02T03:04:05Z",
                 },
-            ]
+            )
         }
         assert get(client, "old", f"/rooms/{room_id}/messages").json() == {
-            "messages": [
+            "messages": answered_no(
                 {
                     "message_id": 43,
                     "room_id": room_id,
@@ -587,7 +588,7 @@ def test_v4_upgrade_adds_dm_watermark_and_prunes_legacy_whole_second_rows(tmp_pa
                     "mention_member_id": None,
                     "created_at": None,
                 }
-            ]
+            )
         }
 
         cutoff = datetime(2020, 1, 1, 0, 0, 0, 500000, tzinfo=UTC)
@@ -658,7 +659,7 @@ def test_explicit_legacy_dm_expiry_keeps_room_content(tmp_path):
             "history_truncated": True,
         }
         assert get(client, "sender", f"{room_path}/messages").json() == {
-            "messages": [{**room_message, "created_at": "2020-01-01T00:00:00Z"}]
+            "messages": answered_no({**room_message, "created_at": "2020-01-01T00:00:00Z"})
         }
         assert [
             match["snippet"]
@@ -683,7 +684,7 @@ def test_explicit_legacy_dm_expiry_keeps_room_content(tmp_path):
         fresh = dm_send(client, "sender", dm_id, "fresh", "fresh private").json()
         assert fresh["message_id"] > second["message_id"]
         assert dm_read(client, "target", dm_id).json() == {
-            "messages": [fresh],
+            "messages": answered_no(fresh),
             "expired_through_message_id": second["message_id"],
             "history_truncated": True,
         }

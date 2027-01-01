@@ -258,17 +258,17 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
-    assert windows.count(f"python -m pytest {options}") == 9
-    assert windows.count("-p no:cacheprovider") == 9
-    # The plugin reads the listed exclusions; the step that runs them must not load it.
-    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 9
-    assert windows.count("-p scripts.ci.windows_pytest") == 9
-    assert windows.count("windows_pytest run-excluded") == 9
+    # Eleven jobs since #1045 split the Server unit tests: ten before it.
+    for text in (
+        f"python -m pytest {options}", "-p no:cacheprovider",
+        # The plugin reads the listed exclusions; the step that runs them must not load it.
+        "-p scripts.ci.windows_pytest --outcomes-file=results/", "-p scripts.ci.windows_pytest",
+        "windows_pytest run-excluded",
+        # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
+        "    timeout-minutes: 30\n", "        timeout-minutes: 20\n", "        timeout-minutes: 5\n",
+    ):
+        assert windows.count(text) == 11, text
     assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
-    # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
-    assert windows.count("    timeout-minutes: 30\n") == 9
-    assert windows.count("        timeout-minutes: 20\n") == 9
-    assert windows.count("        timeout-minutes: 5\n") == 9
 
 
 def _windows_process_substitutions(workflow: str) -> list[str]:
@@ -620,7 +620,21 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
         platform = "windows" if "runs-on: windows" in job else "linux"
         written[platform] += [f"outcomes/{artifact}/{file}" for file in files]
     assert sorted(needs) == sorted(writers)
-    assert len(written["linux"]) == 8
+    # The splits are expected: the worker tests and the identity tests in jobs of their own, and
+    # the cross-component tests in three parts. A workflow with one of them missing fails here, not by a count.
+    worker_files = sorted(
+        path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/integration").glob("test_worker_*.py")
+    )
+    worker_jobs = [
+        name for name in writers if name.startswith("linux-st") and name != "linux-st" and any(
+            run.covers(file) for run in unrun_tests.runs(jobs[name]) if run.kind == unrun_tests.PYTHON
+            for file in worker_files
+        )
+    ]
+    assert len(worker_jobs) >= 2, worker_jobs
+    for part in ("linux-st-identity", "linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal"):
+        assert part in writers, part
+    assert "windows-st-cross" in writers
     assert sorted(linux.replace("\\", " ").split()) == sorted(written["linux"])
     assert sorted(windows.replace("\\", " ").split()) == sorted(written["windows"])
 
@@ -814,7 +828,7 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
     tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
-    assert len(tested) == 9
+    assert len(tested) == 11  # ten before #1045 split the Server unit tests
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
@@ -899,7 +913,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
         name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
         if name and "Windows" in name.group(1):
             windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
-    assert len(windows) == 11
+    assert len(windows) == 13  # twelve before #1045 split the Server unit tests
     for name, informational in windows.items():
         assert informational is (name not in required), name
 

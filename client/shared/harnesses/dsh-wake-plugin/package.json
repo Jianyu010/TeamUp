@@ -1,6 +1,6 @@
 {
   "name": "teamup-dsh-wake",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness Desktop plugin exposing authenticated local wake delivery for TeamUp mentions.",
@@ -9,6 +9,7 @@
     ".": "./index.js"
   },
   "files": ["index.js", "queue.js", "cordis.patch.yml"],
+  "dependencies": { "@modelcontextprotocol/client": "2.2.0" },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

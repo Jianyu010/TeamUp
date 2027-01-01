@@ -1257,7 +1257,10 @@ def test_the_new_index_does_not_slow_down_other_statements(world) -> None:
     svc.archive_room(world.lead, world.live)
     checked = [
         statement for statement in statements
-        if "pending_inbox_events" in statement or "SET wake_attempt_epoch = NULL" in statement
+        if "pending_inbox_events" in statement or (
+            statement.startswith("UPDATE inbox_events SET ")
+            and "wake_attempt_epoch = NULL" in statement
+        )
     ]
     assert len(checked) == 2
     with closing(sqlite3.connect(world.path)) as connection:
