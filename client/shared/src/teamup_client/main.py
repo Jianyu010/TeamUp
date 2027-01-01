@@ -62,6 +62,7 @@ from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
 from ._ipc_operations import OWNER_OPERATIONS
 from ._local import (
+    EndpointInUse,
     LocalError,
     listen,
     server_socket_refusal,
@@ -1053,7 +1054,7 @@ def main(argv=None):
     console_endpoint.add_argument("--config", required=True, type=Path)
     sign_in = commands.add_parser("login")
     sign_in.add_argument("--config", required=True, type=Path)
-    sign_in.add_argument("--username", required=True)
+    sign_in.add_argument("--username", help="Account name (prompted for at a terminal if omitted)")
     sign_in.add_argument(
         "--renewable", action="store_true",
         help="Keep the account session active while serving headlessly on a verified transport",
@@ -1289,7 +1290,21 @@ def main(argv=None):
         elif args.command == "console-endpoint":
             return asyncio.run(_console_endpoint(args.config))
         elif args.command == "login":
-            login(args.config, args.username, renewable=args.renewable)
+            username = args.username
+            if username is None:
+                if not _can_prompt():
+                    sign_in.error("--username is required without a terminal")
+                print("TeamUp username: ", end="", file=sys.stderr, flush=True)
+                try:
+                    username = sys.stdin.readline().strip()
+                except (KeyboardInterrupt, OSError):
+                    sign_in.error("Could not read --username")
+            if not username.strip():
+                sign_in.error("--username must not be empty")
+            try:
+                login(args.config, username, renewable=args.renewable)
+            except EndpointInUse:
+                raise ConfigError("Stop the TeamUp Client on this computer before signing in.") from None
             print("TeamUp login saved.")
         else:
             socket_path = os.getenv("TEAMUP_SOCKET")
