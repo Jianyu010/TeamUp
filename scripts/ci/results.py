@@ -368,15 +368,18 @@ def red(summary: dict[str, Any]) -> list[dict[str, Any]]:
 def _table_detail(row: dict[str, Any]) -> str:
     detail = str(row.get("detail") or "")
     if row.get("status") in RED:
-        # Pytest can append call logs, page events and a source location after
-        # the exception. Prefer its final exception line to those diagnostics.
-        lines = [line.strip() for line in detail.splitlines() if line.strip()]
-        for line in reversed(lines):
-            if re.match(r"^E\s+[\w.]*(?:Error|Exception|Failure|Timeout):", line):
-                detail = line[1:].strip()
-                break
-        else:
-            detail = lines[-1] if lines else ""
+        # Pytest groups the reason and its notes under consecutive E markers.
+        # A later block supersedes any exception handled earlier in the case.
+        reason = last_line = ""
+        in_block = False
+        for line in detail.splitlines():
+            if line.strip():
+                last_line = line.strip()
+            marker = re.match(r"^E\s+", line)
+            if marker and not in_block:
+                reason = line[marker.end():].strip()
+            in_block = bool(marker)
+        detail = reason or last_line
     return " ".join(detail.splitlines()).replace("|", "\\|")[:160]
 
 
