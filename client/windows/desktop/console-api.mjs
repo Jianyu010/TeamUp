@@ -221,8 +221,10 @@ export function makeConsoleApi(mcp, { memberId }) {
         if(key && progressIds.get(key)===args.client_progress_id)progressIds.delete(key);
         return {state:ready,...result};
       } catch(error) {
-        if(key && progressIds.get(key)===args.client_progress_id
-            && error.disposition?.state==='refused' && error.disposition.can_retry===false) {
+        if(key && progressIds.get(key)===args.client_progress_id && error.disposition
+            && (error.disposition.state==='confirmed'
+                || (error.disposition.can_retry===false
+                    && ['refused','never_sent','temporary'].includes(error.disposition.state)))) {
           progressIds.delete(key);
         }
         if(error.disposition)return refusal(error);

@@ -399,7 +399,8 @@ class RoomStore:
     ) -> StoredCommand | None:
         """Record a new command, with its first dispatch marker if ``dispatching``.
 
-        The returned command describes the state before that dispatch.
+        The returned command carries the state and reason of the row that was written. Its
+        attempt count is the one before that first dispatch marker.
         """
         request = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
         operation_id = body["operation_id"]
@@ -470,7 +471,9 @@ class RoomStore:
             return None
         return StoredCommand(
             operation_id, scope.room_id, generation, membership_id, intent,
-            None if blocked else json.loads(request), 0, blocked, None, chat_mark=chat_mark,
+            None if blocked else json.loads(request), 0, blocked, None,
+            "refused" if blocked else "unknown" if dispatching else "never_sent",
+            "membership_changed" if blocked else None, chat_mark=chat_mark,
         )
 
     def rollback_command_dispatch(self, operation_id: str) -> bool:

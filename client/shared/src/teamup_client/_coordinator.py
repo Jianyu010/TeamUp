@@ -899,7 +899,10 @@ class Coordinator:
                     requester_member_id=params.get("requester_member_id"),
                 )
             except ClientError as exc:
-                raise ClientError(exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}") from None
+                raise ClientError(
+                    exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}",
+                    reason=exc.reason, disposition=exc.disposition,
+                ) from None
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":

@@ -531,7 +531,7 @@ Without a word from the queue the page never says "refused":
 - `command_result_unavailable` is read as `confirmed`; `command_blocked` and `private_transport_unavailable` as `never_sent` with `can_retry: false`; `command_pending` and `command_not_sent` as `never_sent` with `can_retry: true`.
 - Every other code: the key stays, and the page says "TeamUp could not confirm the request. A retry repeats the same request."
 
-A final answer sends nothing by itself and locks nothing: a person who presses again sends a new request with a new key.
+A final answer that is not an `unknown` sends nothing by itself and locks nothing: a person who presses again sends a new request with a new key.
 
 **Leave this room** on the row of a session that currently leads the room opens a successor dialog instead of leaving directly. The dialog names the session and room and lists the ranked successors with the ranking reason and last activity. **Stay in room** and Escape close it without a write. **Hand off and leave** appoints the selected successor, **TeamUp will decide** appoints the top candidate, and **Let Leader Decide** records the departure for a two-minute decision. All three send `leave: true`. A stale selection reloads the candidates. A completed departure updates the workspace like an ordinary Leave. A pending decision keeps the session in the room, reports that it is still a member, and each workspace refresh checks whether the departure has completed. **Mark goal reached** on a room with live children reports **Close the active child rooms**.
 
@@ -590,6 +590,18 @@ The Tasks tab uses `GET /api/tasks?room=UUID&status=open|finished` with optional
 Task cards and history show role names from the current authorized room roster. Shared role names use the same identifier qualifiers as Members. Before a role is available in the roster, the console uses a known local session label or displays **Unknown member**, with the member ID available on hover. Roster refreshes update names in open cards and history. A Board refresh within the same room and reader scope keeps known names while the roster reloads.
 
 Task actions use `POST /api/tasks/{task_id}/{join|progress|finish}?session=ID&room=UUID` with the launch credential and exact loopback Origin. Progress carries JSON `client_progress_id` and `note`. Join carries an empty body. Finish carries an empty body, or the JSON finish fields described in [Finishing with an outcome](#finishing-with-an-outcome). The Client checks that the selected session is approved before dispatching the request. Locally rejecting a session prevents later dispatches and hides an in-flight result. The Server remains authoritative for an operation it has already received. When the workspace draws membership links, it uses each session's authorized open-task pages to mark its own active participation. An unavailable, slow, or incomplete task observation leaves its link neutral. The console bounds the number of open-task pages it reads for each activity link and uses the time left after the directory read. The workspace publishes its room and session inventory even when task observation misses its local deadline. Provider errors are returned using their task error codes. The browser can only call these named actions.
+
+**The progress key.** For a progress note the bridge keeps one `client_progress_id` per room, task and note text, so that a repeat of the same note is the same request and the Server cannot record it twice; another note text is a new intent with a key of its own. The key goes when the Server records the note. After a failed request the queue's word decides:
+
+| What the queue says about the failed progress request | Key |
+| --- | --- |
+| state `confirmed` | goes |
+| `can_retry: false` with `refused`, `never_sent` or `temporary` | goes |
+| every `unknown`, with or without `can_retry` | stays |
+| `can_retry: true` with `refused`, `never_sent` or `temporary` | stays |
+| no disposition at all | stays |
+
+A reviewable refusal keeps its key because it is resubmitted with the same key and a new operation ID ([Server refusals and retries](room-sync.md#server-refusals-and-retries)). A key that goes while a repeat of the same report is still possible sends a new `client_progress_id` for a note the Server may already have recorded, and the report appears twice. An `unknown` keeps its key because the note may already be recorded: with `can_retry: false` the page says "Delivery is unknown. Do not submit a replacement.", and the old key stays reserved, so that a new key cannot record the note twice. The price is that the same words can't be sent again from that window after such an `unknown`; a changed note text gets its own key.
 
 ### Finishing with an outcome
 

@@ -206,6 +206,8 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
                             started = False
                             print(json.dumps({"worker_turn": "journal_record_failed"}),
                                   file=sys.stderr, flush=True)
+                # `started` becomes true only in the branch that has just set
+                # `identity`, so a true `started` always has one here.
                 if started and identity is not None:
                     # The gate can time out during the journal write, even if
                     # its keeper has not yet noticed and still owns the pipe.

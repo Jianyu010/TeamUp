@@ -16894,7 +16894,8 @@ class Collaboration:
         if (
             action not in {"reserve", "finish"}
             or (taken_event_ids is not None and (
-                action != "finish" or any(type(i) is not int or i < 1 for i in taken_event_ids)
+                action != "finish" or type(taken_event_ids) is not list
+                or any(type(i) is not int or i < 1 for i in taken_event_ids)
             ))
             or type(binding_epoch) is not int
             or binding_epoch < 1
