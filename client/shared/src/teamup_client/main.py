@@ -79,6 +79,7 @@ from ._room_sync import RoomSync
 from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
+from ._worker_manager import STATUS_WAIT_SECONDS, WorkerManager
 from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
 from ._workers import Supervisor, clean_answers, worker_history
 from .ipc import ClientError, call, message_control
@@ -89,6 +90,7 @@ def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
     dsh_connect=None, dsh_state_reader=None, workers=None, read_worker_history=None,
+    worker_manager=None,
 ):
     if workers is not None:
         drivers = {**drivers, "managed-worker": workers}
@@ -108,6 +110,7 @@ def build_coordinator(
         bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console,
         sender=NativeSender, watcher=partial(NativeWatcher, upstream), inbox_reader=NativeInbox,
         review_worker=workers.review if workers is not None else None,
+        worker_manager=worker_manager,
     )
     bindings.set_lifecycle_callbacks(
         start_session=coordinator.start_session, stop_session=coordinator.stop_session,
@@ -168,7 +171,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, profile_path=None,
-    personal=None, worker_policy=None,
+    personal=None, worker_policy=None, worker_manager=None,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(
@@ -217,6 +220,7 @@ async def _activate_client(
             ),
             workers=workers,
             read_worker_history=partial(worker_history, config.socket_path),
+            worker_manager=worker_manager,
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
@@ -302,6 +306,8 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
         raise ConfigError("Use --worker-policy with a headless Client")
     stop = asyncio.Event()
     updating = False
+    # One worker manager for this start of the Client, whatever rooms do (managed-workers.md).
+    manager = WorkerManager()
 
     def finish_update():
         nonlocal updating
@@ -424,7 +430,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
                                         transport_ready=transport_ready, renewal_secret=renewal_secret,
-                                        profile_path=path,
+                                        profile_path=path, worker_manager=manager,
                                     )
 
                                 updated = await sign_in_profile(
@@ -442,7 +448,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     attach = open_desktop if desktop else partial(open_desktop, session=session)
                     reader = await _activate_client(
                         activation, updated, attach, signed_in_console=True,
-                        transport_ready=transport_ready, profile_path=path,
+                        transport_ready=transport_ready, profile_path=path, worker_manager=manager,
                     )
                     served_destination[0] = updated.destination
                     served_key[0] = updated.destination_key
@@ -451,7 +457,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 reader = None if needs_login else await _activate_client(
                     activation, config, open_desktop, transport_ready=transport_ready,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
-                    profile_path=path, personal=personal,
+                    profile_path=path, personal=personal, worker_manager=manager,
                     **({"worker_policy": worker_policy} if worker_policy else {}),
                 )
                 if desktop:
@@ -675,6 +681,31 @@ async def _owner(args):
     if method == "decide_session" and params["state"] == "approved" and not _can_prompt():
         print("Approved without a terminal. This records no proof of an owner decision.", file=sys.stderr)
     return result
+
+
+async def _worker_status(args):
+    """`teamup-client workers status`: the owner's read-only status over the owner interface."""
+    if args.config.is_dir():
+        raise ConfigError("--config must name a Client profile file, not a directory")
+    config = read_config(args.config)
+    key = owner_key(config)
+    if key is None:
+        raise ConfigError("Owner commands need account_token or enrollment_key")
+    try:
+        # "Bounded waits": at most one second, and an unanswered status is unavailable, never zero.
+        async with asyncio.timeout(STATUS_WAIT_SECONDS):
+            return await call(config.socket_path, key, "worker_status", {})
+    except TimeoutError:
+        raise ClientError("worker_manager_unavailable", "The worker manager did not answer in time") from None
+    except ClientError as error:
+        if error.code == "invalid_request" and error.message == "Invalid owner method or parameters":
+            # An older Client that is already running stays as it is; nobody restarts it.
+            raise ClientError(
+                "unsupported_capability",
+                "The running TeamUp Client does not know this status. It may be older than this "
+                "command: update it.",
+            ) from None
+        raise
 
 
 ORIGIN_REFUSALS = {
@@ -1002,6 +1033,8 @@ def main(argv=None):
     grant.add_argument("--max-followups", type=int, help="Maximum follow-up turns per worker (remote default 8)")
     grant.add_argument("--invite", action="store_true", help="Allow the local controller to invite this worker")
     grant.add_argument("--output", type=Path, required=True)
+    worker_status = actions.add_parser("status", help="Show the worker manager of the running Client")
+    worker_status.add_argument("--config", type=Path, required=True)
     serve.add_argument(
         "--console", action="store_true", help="Start the local console with interactive sign-in"
     )
@@ -1231,6 +1264,8 @@ def main(argv=None):
                 result = append_receiver(args.config, RECEIVER)
             elif args.action == "receive":
                 result = asyncio.run(receive(args))
+            elif args.action == "status":
+                result = asyncio.run(_worker_status(args))
             else:
                 result = asyncio.run(authorize_workers(args, discover()))
             print(json.dumps(result, indent=2))

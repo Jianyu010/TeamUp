@@ -25,6 +25,7 @@ from ._ipc_operations import (
 )
 from ._local import LocalError
 from ._protocol import is_integer
+from ._worker_manager import WorkerManager
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
 
@@ -41,7 +42,7 @@ MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identit
 class Coordinator:
     def __init__(
         self, bindings, delivery, inbox, lifecycle, upstream, notices, *,
-        sender, watcher, inbox_reader, open_console=None, review_worker=None,
+        sender, watcher, inbox_reader, open_console=None, review_worker=None, worker_manager=None,
     ):
         self.bindings = bindings
         self._tickets = Tickets()
@@ -64,6 +65,7 @@ class Coordinator:
         self._room_revision = 0
         self._open_console = open_console
         self._review_worker = review_worker
+        self.worker_manager = WorkerManager() if worker_manager is None else worker_manager
         self._reachability_supported = True
         self._workers: set[asyncio.Task] = set()
         self._hidden_checks: dict[tuple[str, str], asyncio.Event] = {}  # one per open stream
@@ -837,6 +839,8 @@ class Coordinator:
             return report
         if method == "server_address":
             return {"server": self.bindings.server_label}
+        if method == "worker_status":
+            return self.worker_manager.status()
         if method == "session_origins":
             return await self.bindings.session_origins()
         identity = (params["harness_instance_id"], params["session_key"])
