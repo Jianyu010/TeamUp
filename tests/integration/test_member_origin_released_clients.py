@@ -96,7 +96,8 @@ class Device:
         who = install, str(uuid4())
         with pytest.raises(ClientError) as refused:
             self.ask(who, "list_rooms")
-        assert refused.value.code == "session_pending"
+        # An older Client asks the owner first. This checkout lets the chat in by itself (joining.md, the rule).
+        assert refused.value.code == ("session_pending" if self.sources else "not_registered")
         self.owner("decide_session", harness_instance_id=install, session_key=who[1], state="approved")
         return who
 

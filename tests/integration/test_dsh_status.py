@@ -110,7 +110,7 @@ class Chat:
         self.root, self.port, self.installed = root, available_port(), installed
         self.alice = Developer(root, "alice", self.port)
         self.bob = (
-            InstallDeveloper(root, "bob", self.port, auto_approve=True)
+            InstallDeveloper(root, "bob", self.port)
             if installed else Developer(root, "bob", self.port)
         )
         self.session, self.accounts = str(uuid4()), None
