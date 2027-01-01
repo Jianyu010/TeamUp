@@ -50,7 +50,7 @@ When recovery of an unknown `acknowledge_board` ends, the Client tells the calle
 
 While a confirmed `acknowledge_board` result can still be returned, the Client returns it without sending another request. Once the result is permanently unavailable for any reason, the Client and MCP tell the authorized caller to read the Board and acknowledge it again. The next explicit acknowledgement for that version starts a new operation under the usual access checks.
 
-Only a new acknowledgement skips the closed operation. If a caller loses its binding during a call, the Client still reports `command_result_unavailable` for that call's own confirmed acknowledgement and hides the result. An older receipt never counts as confirmation of a newer unanswered attempt.
+Only a new acknowledgement skips the closed operation. If a caller loses its binding during a call, the Client still reports `command_result_unavailable` for that call's own confirmed acknowledgement and hides the result. An older receipt never confirms a newer unanswered attempt. If the store cannot tell which came first, the binding check returns `not_found`.
 
 Use the optional local `client_request_id` on Join and Leave to distinguish a new deliberate intent from an earlier interrupted one. Reuse that key for a retry. A new key after confirming the current membership creates a new intent and preserves the old outcome. On the durable path, a keyed Leave with no current membership records a blocked, unsent intent so that its key cannot end a later membership. The Client strips the local key on the legacy HTTP path. Local approval revocation or an identity mismatch blocks earlier captured work even if the original member later becomes available.
 
