@@ -79,14 +79,8 @@ jobs:
         timeout-minutes: 10
         continue-on-error: true # browser benchmarks report setup failure with their own IDs
         run: |
-          for attempt in 1 2; do
-            echo "Preparing Chromium (attempt $attempt of 2)"
-            timeout --kill-after=10s 270s bash -ec '
-              uv pip install --python .venv/bin/python playwright==1.65.2
-              .venv/bin/python -m playwright install --with-deps --only-shell chromium
-            ' && exit 0
-          done
-          exit 1
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
       - name: Large-scale model-free pressure and recovery
         timeout-minutes: 70
         continue-on-error: true # the checked-in report judges the written scenario verdicts
