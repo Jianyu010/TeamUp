@@ -36,11 +36,9 @@ from test_loop import (
 from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
+# "Seeing the manager": the five fields step 1 answers, and no other. "permissions" comes with
+# step 2.
 STATUS_KEYS = {"manager", "manager_id", "platform", "supported", "running_turns"}
-# Pull request 1005, "Recovery endings in owner status": the same command also answers these two
-# when finished-answer recovery lands, before or after step 1, and neither change removes the
-# other's fields. No other field belongs to step 1; "permissions" comes with step 2.
-RECOVERY_KEYS = {"endings", "endings_total"}
 
 
 def workers_status(config_path: Path) -> dict:
@@ -52,7 +50,7 @@ def workers_status(config_path: Path) -> dict:
     )
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
-    assert STATUS_KEYS <= set(answer) <= STATUS_KEYS | RECOVERY_KEYS, answer
+    assert set(answer) == STATUS_KEYS, answer
     return answer
 
 
@@ -69,6 +67,8 @@ def test_native_windows_answers_the_status_without_journal_permission_or_process
         root = Path(tmp_path)
         port = available_port()
         developer = Developer(root, "alice", port)
+        journal = developer.socket_path.with_name(developer.socket_path.name + ".workers.sqlite3")
+        assert not journal.exists(), "the profile already has a worker journal"
         with process(
             "teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
@@ -91,7 +91,6 @@ def test_native_windows_answers_the_status_without_journal_permission_or_process
                 assert status["platform"] == sys.platform == "win32"
                 assert status["supported"] is False, "the status must say that the platform is not supported"
                 assert status["running_turns"] == 0
-                journal = developer.socket_path.with_name(developer.socket_path.name + ".workers.sqlite3")
                 assert not journal.exists(), "the worker journal appeared without a start"
 
     asyncio.run(scenario())

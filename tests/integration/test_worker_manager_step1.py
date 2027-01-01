@@ -46,11 +46,9 @@ from test_loop import (
 from tests._env import minimal_env, short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
 
+# "Seeing the manager": the five fields step 1 answers, and no other. "permissions" comes with
+# step 2.
 STATUS_KEYS = {"manager", "manager_id", "platform", "supported", "running_turns"}
-# Pull request 1005, "Recovery endings in owner status": the same command also answers these two
-# when finished-answer recovery lands, before or after step 1, and neither change removes the
-# other's fields. No other field belongs to step 1; "permissions" comes with step 2.
-RECOVERY_KEYS = {"endings", "endings_total"}
 
 
 @pytest.fixture
@@ -88,7 +86,7 @@ def workers_status(config_path: Path) -> dict:
     )
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
-    assert STATUS_KEYS <= set(answer) <= STATUS_KEYS | RECOVERY_KEYS, answer
+    assert set(answer) == STATUS_KEYS, answer
     return answer
 
 

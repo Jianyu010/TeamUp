@@ -37,11 +37,9 @@ from tests._source import CLIENT_PYTHONPATH
 
 lab = _lab_fixture  # the isolated Client and Server fixture this module runs on
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker harness")
+# "Seeing the manager": the five fields step 1 answers, and no other. "permissions" comes with
+# step 2.
 STATUS_KEYS = {"manager", "manager_id", "platform", "supported", "running_turns"}
-# Pull request 1005, "Recovery endings in owner status": the same command also answers these two
-# when finished-answer recovery lands, before or after step 1, and neither change removes the
-# other's fields. No other field belongs to step 1; "permissions" comes with step 2.
-RECOVERY_KEYS = {"endings", "endings_total"}
 
 
 @contextmanager
@@ -76,7 +74,7 @@ def workers_status(lab) -> dict:
     )
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
-    assert STATUS_KEYS <= set(answer) <= STATUS_KEYS | RECOVERY_KEYS, answer
+    assert set(answer) == STATUS_KEYS, answer
     return answer
 
 
@@ -89,10 +87,11 @@ def assert_nothing_started(lab):
 
 def test_without_a_permission_the_manager_starts_nothing_and_says_nothing(lab):
     """Row 2 and "Next to nothing": no permission: no process, no journal file, nothing new in
-    the room."""
+    the room. The profile has no journal before the Client starts."""
     # "<socket>.workers.sqlite3 next to the Client's socket": the socket's own name plus the
     # suffix, which is how the Client names the file (client/shared/src/teamup_client/_workers.py).
     journal = lab.dev.socket_path.with_name(lab.dev.socket_path.name + ".workers.sqlite3")
+    assert not journal.exists(), "the profile already has a worker journal"
     with normal_client(lab, "normal") as (_proc, log):
         said_before = [m["message_id"] for m in messages(lab)]
         lab.create("dsh")
