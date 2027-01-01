@@ -78,7 +78,7 @@ from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
-from ._workers import Supervisor, worker_history
+from ._workers import Supervisor, clean_answers, worker_history
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -233,9 +233,8 @@ async def _activate_client(
         )
         coordinator.set_room_invalidator(room_sync.invalidate)
         coordinator.set_saved_room_eraser(partial(forget_saved_room, config.socket_path))
-        coordinator.set_room_commands(
-            RoomCommands(room_store, upstream.request, coordinator.binding_current)
-        )
+        commands = RoomCommands(room_store, upstream.request, coordinator.binding_current)
+        coordinator.set_room_commands(commands)
         await coordinator.verify_console_bindings()
         renewal = (
             WorkspaceRenewal(upstream, config.account_token, renewal_secret)
@@ -258,9 +257,12 @@ async def _activate_client(
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
         )
+        await clean_answers(config.socket_path, commands)
         await startup.enter_async_context(coordinator.watching_inboxes())
         if workers is not None:
-            await startup.enter_async_context(workers.running(coordinator.bindings.wake_allowed))
+            await startup.enter_async_context(workers.running(
+                coordinator.bindings.wake_allowed, coordinator.bindings.worker_actor, commands,
+            ))
         runtime.push_async_exit(startup.pop_all())
         return reader
 

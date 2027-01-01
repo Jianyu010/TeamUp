@@ -9,8 +9,9 @@ import sqlite3
 import sys
 import time
 from contextlib import ExitStack, asynccontextmanager, closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from . import _worker_answers as answers
 from ._config import owner_key
 from ._local import LocalError, private_file
 from ._protocol import is_integer, is_secret, is_string, is_uuid
@@ -56,6 +57,36 @@ def _log(state, number=None, error=None):
     print(json.dumps(entry), file=sys.stderr, flush=True)
 
 
+async def clean_answers(socket, commands):
+    """Clean existing journals under the Client lock, before reconnect, even without a policy."""
+    path = socket.with_name(socket.name + ".workers.sqlite3")
+    try:
+        os.close(private_file(path))
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as check:
+            if not check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='answers'").fetchone():
+                return
+    except FileNotFoundError:
+        return
+    except (LocalError, OSError, sqlite3.Error) as exc:
+        _log("answer_journal_unavailable", error=exc)
+        return
+    with closing(sqlite3.connect(path, autocommit=True)) as db:
+        db.execute("PRAGMA secure_delete = ON")
+        for answer in answers.pending(db):
+            if answer.text is None:
+                continue
+            later = db.execute("""
+                SELECT 1 FROM replies WHERE task=? AND event>? AND state IN ('running','sent')
+            """, (answer.task, answer.event)).fetchone()
+            stop = answer.expired() or bool(later)
+            status = await answer.queue(commands, give_up=stop)
+            if status == "confirmed":
+                answers.settle(db, answer, delivered=True)
+            elif stop or status == "closed":
+                answers.settle(db, answer, notify=True)
+                _log("answer_notice_due", answer.number)
+
+
 def _require(condition):
     if not condition:
         raise ValueError("Worker handoff refused")
@@ -68,6 +99,14 @@ class _AdmissionBoardChanged(Exception):
 def _closed_unknown(error: ClientError) -> bool:
     outcome = error.disposition
     return outcome is not None and outcome["state"] == "unknown" and not outcome["can_retry"]
+
+
+def _retry_notice(error, sending):
+    if error.disposition and not error.disposition["can_retry"]:
+        return False
+    return error.code == "unavailable" or (sending and error.code in {
+        "not_sent", "outcome_unknown", "command_not_sent", "command_outcome_unknown", "command_pending",
+    })
 
 
 def _binding(status, installation, session, kind, member, epoch):
@@ -139,11 +178,14 @@ class Supervisor:
         task.add_done_callback(self.tasks.discard)
 
     @asynccontextmanager
-    async def running(self, wake_allowed):
+    async def running(self, wake_allowed, worker_actor, commands):
+        self.worker_actor = worker_actor
+        self.commands = commands
         path = self.socket.with_name(self.socket.name + ".workers.sqlite3")
         os.close(private_file(path, create=True))
         with closing(sqlite3.connect(path, autocommit=True)) as db, ExitStack() as stack:
             self.db = db
+            answers.initialize(db)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS launches (
                     task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER,
@@ -177,6 +219,9 @@ class Supervisor:
             self._retire_unlinked_marks()
             self.enabled = True
             self._schedule(self._monitor_policy())
+            for answer in answers.pending(db):
+                if (answer.install, answer.room) == (self.install_id, self.room):
+                    self._schedule(self._resume_answer(answer))
             self._schedule(self._watch())
             if interrupted:
                 self._schedule(self._tell_lead(interrupted))
@@ -311,6 +356,7 @@ class Supervisor:
         rows = self.db.execute("""
             SELECT task, number FROM launches WHERE pid IS NULL AND task IN
             (SELECT task FROM replies WHERE state='running')
+            AND NOT EXISTS (SELECT 1 FROM answers WHERE answers.task=launches.task)
         """).fetchall()
         for task, number in rows:
             try:
@@ -342,6 +388,27 @@ class Supervisor:
             # Leave the recovery event unset until restart. Other tasks can proceed.
             _log("interrupted_settlement_failed", number, exc)
 
+    async def _notice_checks(self, worker, lead, event, *, answer=False):
+        task, kind = worker.task, worker.kind
+        # Revalidate the original requester on every attempt.
+        if self.approvals:
+            worker.consent = self.approvals.restore(task, kind)
+            _require(not event or worker.consent.scope != "once")
+        self.policy.check()
+        _require(lead == self._lead(worker))
+        await self._check_worker(worker)
+        if answer:
+            _require(worker.kind in self.policy.harnesses)
+            roster = await self._controller("list_room_members", room_id=self.room)
+            _require(membership(roster, worker.member) and membership(roster, lead))
+            await self._ack_current_board(worker)
+        current = await self._child(worker, "get_task", room_id=self.room, task_id=worker.task)
+        _require(current["task_id"] == worker.task and current["room_id"] == self.room
+                 and current["title"].startswith(self._prefix(worker.kind))
+                 and current["status"] == "open"
+                 and current["creator_member_id"] == self._lead(worker)
+                 and worker.member in current["participant_member_ids"])
+
     async def _tell_lead(self, rows):
         """Tell the lead about each interrupted turn of this installation."""
         pending = rows
@@ -358,19 +425,7 @@ class Supervisor:
                     worker = Worker(task, number, kind, session, member, epoch)
                     event = self._interrupted_event(task, *row[7:])
                     key = f"wake-{event}" if event else f"worker-{task}"
-                    # Revalidate the original requester on every attempt.
-                    if self.approvals:
-                        worker.consent = self.approvals.restore(task, kind)
-                        _require(not event or worker.consent.scope != "once")
-                    self.policy.check()
-                    _require(lead == self._lead(worker))
-                    await self._check_worker(worker)
-                    current = await self._child(worker, "get_task", room_id=self.room, task_id=worker.task)
-                    _require(current["task_id"] == worker.task and current["room_id"] == self.room
-                             and current["title"].startswith(self._prefix(worker.kind))
-                             and current["status"] == "open"
-                             and current["creator_member_id"] == self._lead(worker)
-                             and worker.member in current["participant_member_ids"])
+                    await self._notice_checks(worker, lead, event)
                     sending = True
                     await self._child(
                         worker, "send_message", room_id=self.room, client_message_id=key,
@@ -392,10 +447,7 @@ class Supervisor:
                     elif sending and exc.code == "command_blocked":
                         # Temporary prerequisite failures now surface as unavailable.
                         _log("interrupted_not_sent", number, exc)
-                    elif exc.code == "unavailable" or (sending and exc.code in {
-                        "not_sent", "outcome_unknown",
-                        "command_not_sent", "command_outcome_unknown", "command_pending",
-                    }):
+                    elif _retry_notice(exc, sending):
                         # The durable room queue reports command_* errors.
                         # Revalidate and retry only this notice with its original
                         # key so later replies cannot overtake an unresolved send.
@@ -464,7 +516,9 @@ class Supervisor:
             if (wake := self.restoring.get(worker.session)) is not None:
                 wake.set()
             for (event,) in self.db.execute(
-                "SELECT event FROM replies WHERE task=? AND state='queued' ORDER BY event",
+                """SELECT event FROM replies WHERE task=? AND state='queued'
+                   AND NOT EXISTS (SELECT 1 FROM answers WHERE answers.task=replies.task
+                                   AND answers.event=replies.event) ORDER BY event""",
                 (worker.task,),
             ):
                 self._schedule(self._reply(worker, event))
@@ -496,6 +550,9 @@ class Supervisor:
                 self.db.execute(
                     "UPDATE launches SET state='blocked' WHERE state='queued' AND grant_id=?", (self.policy.digest,),
                 )
+                for answer in answers.pending(self.db):
+                    if (answer.install, answer.room) == (self.install_id, self.room):
+                        await self._give_up(answer, notify=False)
                 if self.sharing:
                     with suppress(*_FAILURES):
                         await self.sharing.withdraw()
@@ -818,18 +875,7 @@ class Supervisor:
         else:
             _require(self._candidate(task, self._lead(worker)) == worker.kind)
             await self._join_room(worker)
-            try:
-                await self._ack_board(worker)
-            except ClientError as exc:
-                if exc.code != "command_pending":
-                    raise
-                # A lost task join can hold the queue even if the Server never
-                # received it. Only retry it under a confirmed current Board.
-                rooms = await self._child(worker, "list_rooms")
-                room = next((r for r in rooms["rooms"] if r["room_id"] == self.room), None)
-                _require(room is not None)
-                if room["acked_board_version"] != room["current_board_version"]:
-                    raise _AdmissionBoardChanged from exc
+            await self._ack_current_board(worker)
             await self._new_task(worker)
         await self._check_worker(worker)
         try:
@@ -863,6 +909,20 @@ class Supervisor:
             await self._child(worker, "join_room", room_id=self.room,
                               client_request_id=f"join-{worker.task}-invited")
 
+    async def _ack_current_board(self, worker):
+        try:
+            await self._ack_board(worker)
+        except ClientError as exc:
+            if exc.code != "command_pending":
+                raise
+            # An unanswered command can hold the queue even if the Server never
+            # received it. Require a confirmed current Board.
+            rooms = await self._child(worker, "list_rooms")
+            room = next((r for r in rooms["rooms"] if r["room_id"] == self.room), None)
+            _require(room is not None)
+            if room["acked_board_version"] != room["current_board_version"]:
+                raise _AdmissionBoardChanged from exc
+
     async def _ack_board(self, worker):
         board = await self._child(worker, "get_board", room_id=self.room)
         await self._check_worker(worker)
@@ -878,7 +938,8 @@ class Supervisor:
                 )
             async with self.locks.setdefault(worker.task, asyncio.Lock()):
                 self.active[worker.session] = worker
-                if not await self._turn(worker) and not worker.admitted:
+                await self._turn(worker)
+                if not worker.admitted:
                     return
         except _FAILURES as exc:
             if self.active.get(worker.session) is worker:
@@ -1068,9 +1129,7 @@ class Supervisor:
                     elif sending and exc.code == "command_result_unavailable":
                         # The queue has the receipt even though it cannot return the message.
                         _log("unanswered_told", worker.number, exc)
-                    elif exc.code == "unavailable" or (sending and exc.code in {
-                        "not_sent", "outcome_unknown", "command_not_sent", "command_outcome_unknown", "command_pending",
-                    }):
+                    elif _retry_notice(exc, sending):
                         # Revalidate and retry only this notice with its original key, so
                         # later replies cannot overtake an unresolved send.
                         await asyncio.sleep(30)
@@ -1134,19 +1193,17 @@ class Supervisor:
                     await recovery.wait()
                 _require(self.active.get(worker.session) is worker)
                 _require(not worker.consent or worker.consent.scope != "once")
-                if not await self._turn(worker, event):
-                    return  # Already final before the notice.
-                state = "sent"
+                await self._turn(worker, event)
+                return  # The turn made its own mark final before releasing this lock.
             except _FAILURES as exc:
                 _log("reply_blocked", worker.number, exc)
-                state = "blocked"
                 self._clear_record(worker.task)
             except asyncio.CancelledError:
                 if self.revoked:
                     self._clear_record(worker.task)
                 raise
-            self.db.execute("UPDATE replies SET state=? WHERE task=? AND event=?",
-                            (state, worker.task, event))
+            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND event=?",
+                            (worker.task, event))
 
     async def _mention(self, worker, event):
         notices = await self._child(worker, "notifications", after=event - 1, limit=1)
@@ -1201,7 +1258,7 @@ class Supervisor:
                 task, request = await self._turn_checks(worker, event)
             except _AdmissionBoardChanged as exc:
                 await self._admission_failed(worker, exc)
-                return False
+                return
             except ClientError as exc:
                 if _closed_unknown(exc) and (event is not None or worker.admitted):
                     break  # The check cannot be repeated. Its notice is a separate command.
@@ -1210,7 +1267,7 @@ class Supervisor:
                 if exc.disposition and not exc.disposition["can_retry"]:
                     if event is None and not worker.admitted:
                         await self._admission_failed(worker, exc)
-                        return False
+                        return
                     raise
             else:
                 return await self._run_checked_turn(worker, event, task, request)
@@ -1223,14 +1280,14 @@ class Supervisor:
 
         if event is None and not worker.admitted:
             await self._admission_failed(worker, TimeoutError())
-            return False
+            return
 
         if event is None:
             self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
         else:
             self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND event=?", (worker.task, event))
         await self._unanswered(worker, event)
-        return False
+        return
 
     async def _run_checked_turn(self, worker, event, task, request):
         # Neither a failed gate nor a lost answer may replay a started turn.
@@ -1242,14 +1299,108 @@ class Supervisor:
             + json.dumps({"task": task["title"], "goal": task["description"], "follow_up": request},
                          ensure_ascii=False)
         )
-        answer = await self._native(worker, prompt, event)
-        await self._current(worker)
-        key = f"wake-{event}" if event else f"worker-{worker.task}"
-        receipt = await self._child(
-            worker, "send_message", room_id=self.room, client_message_id=key,
-            text=f"#{worker.number} {answer[:7800]}", mention_member_id=self._lead(worker),
-            **({"wake_event_id": event} if event else {}),
-        )
-        _require(receipt["sender_member_id"] == worker.member and receipt["client_message_id"] == key)
-        self._clear_record(worker.task)
-        return True
+        profile, account = self.worker_actor((self.install_id, worker.session), worker.member)
+        body = await self._native(worker, prompt, event)
+        answer = answers.Answer(worker.task, event or 0, worker.number, self.install_id, self.room,
+                                self._lead(worker), worker.member, profile, account, time.time(),
+                                f"#{worker.number} {body[:7800]}")
+        while True:
+            try:
+                answers.save(self.db, answer)
+                break
+            except sqlite3.Error as exc:
+                _log("answer_save_retry", worker.number, exc)
+                await asyncio.sleep(30)
+        await self._deliver_answer(worker, answer)
+
+    async def _resume_answer(self, answer):
+        # Scheduled before restoration offers any queued mentions.
+        async with self.locks.setdefault(answer.task, asyncio.Lock()):
+            if interrupted := self.recovering.get(answer.task):
+                await interrupted.wait()
+            row = self.db.execute("""
+                SELECT task, number, kind, session, member, epoch FROM launches
+                WHERE task=? AND install_id=? AND room_id=? AND lead_id=? AND member=?
+            """, (answer.task, answer.install, answer.room, answer.lead, answer.member)).fetchone()
+            if row is None:
+                await self._give_up(answer, notify=False)
+                return
+            await self._deliver_answer(Worker(*row), answer)
+
+    async def _give_up(self, answer, *, notify):
+        delivered = await answer.queue(self.commands, give_up=True) == "confirmed"
+        answers.settle(self.db, answer, delivered=delivered, notify=notify and not delivered)
+        if not delivered:
+            _log("answer_notice_due" if notify else "answer_discarded", answer.number)
+        return notify and not delivered
+
+    async def _deliver_answer(self, worker, answer):
+        # Keep the task lock through retries and any failure notice. A storage
+        # error never releases later mentions to overwrite a pending answer.
+        while self.enabled:
+            try:
+                if answer.text is not None and answer.expired():
+                    if not await self._give_up(answer, notify=True):
+                        return
+                    answer = replace(answer, text=None)
+                outcome = await self._send_answer(worker, answer)
+                if outcome == "retry":
+                    await asyncio.sleep(30)
+                    continue
+                if answer.text is None:
+                    if outcome != "sent":
+                        status = await self.commands.worker_answer(
+                            answer.profile, answer.account, answer.member, answer.room,
+                            answer.notice_key, give_up=True,
+                        )
+                        if status != "confirmed":
+                            _log("answer_notice_failed_tell_lead", answer.number)
+                    answers.settle(self.db, answer)
+                    return
+                if outcome == "sent":
+                    answers.settle(self.db, answer, delivered=True)
+                    return
+                if not await self._give_up(answer, notify=outcome == "notify"):
+                    return
+                answer = replace(answer, text=None)
+            except sqlite3.Error as exc:
+                _log("answer_settlement_retry", answer.number, exc)
+                await asyncio.sleep(30)
+
+    async def _send_answer(self, worker, answer):
+        sending = False
+        notice = answer.text is None
+        key = answer.notice_key if notice else answer.key
+        try:
+            await self._notice_checks(worker, answer.lead, answer.event, answer=True)
+            _require(self._permitted(worker))
+            actor = self.worker_actor((self.install_id, worker.session), worker.member)
+            _require(actor == (answer.profile, answer.account))
+            sending = True
+            receipt = await self._child(
+                worker, "send_message", room_id=self.room, client_message_id=key,
+                text=(f"TeamUp · the answer for task #{answer.number} may not have arrived. "
+                      "Ask again if you don't see it." if notice else answer.text),
+                mention_member_id=answer.lead,
+                **({"wake_event_id": answer.event} if answer.event and not notice else {}),
+            )
+            _require(receipt["sender_member_id"] == worker.member and receipt["client_message_id"] == key)
+            return "sent"
+        except ClientError as exc:
+            if exc.code == "command_result_unavailable":
+                # A receipt for the Board check is not a receipt for the answer.
+                return "sent" if sending else "retry"
+            if exc.disposition and exc.disposition["can_retry"]:
+                return "retry"
+            if exc.disposition is None and exc.code in {"board_ack_required", "board_read_required"}:
+                return "retry"
+            # Checks include a queued Board acknowledgement, also a write.
+            if _retry_notice(exc, True):
+                return "retry"
+            if exc.code in {"unauthorized", "not_registered", "binding_displaced", "member_retired"}:
+                return "silent"
+            return "notify" if sending or _closed_unknown(exc) or exc.code == "command_blocked" else "silent"
+        except _AdmissionBoardChanged:
+            return "retry"
+        except _FAILURES:
+            return "silent"
