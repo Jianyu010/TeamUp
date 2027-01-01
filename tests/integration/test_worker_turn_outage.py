@@ -526,7 +526,7 @@ def test_a_mention_that_waited_behind_a_turn_survives_an_outage_past_its_end(lab
         wait_until(lambda: key_of(lab, second) in sent(lab, task), 40)
         assert "SECOND" in sent(lab, task)[key_of(lab, second)]["text"]
         assert turns(dsh) == before + 2, "a turn started twice"
-        assert list(marks(lab, task).values()) == ["blocked", "sent"]
+        wait_until(lambda: list(marks(lab, task).values()) == ["blocked", "sent"])
         assert key_of(lab, first) not in sent(lab, task)
         everything = from_workers(lab)
     with client(lab, "again", impatient=True):

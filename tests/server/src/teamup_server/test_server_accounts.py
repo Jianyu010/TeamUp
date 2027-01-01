@@ -114,6 +114,7 @@ def enter_password(
             stdin=slave,
             stdout=slave,
             stderr=slave,
+            start_new_session=True,  # Never ask at the terminal that runs the tests.
         ) as process:
             os.close(slave)
             slave = None

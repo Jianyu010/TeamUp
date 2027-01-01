@@ -22,7 +22,7 @@ bundle_dir="$dsh_home/teamup-wake-bundles"
 mkdir -p "$bundle_dir"
 npm pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination "$bundle_dir"
 dsh="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.2.tgz"
+"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.4.tgz"
 ```
 
 ### Windows PowerShell
@@ -33,7 +33,7 @@ $bundleDir = Join-Path $dshHome 'teamup-wake-bundles'
 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 npm.cmd pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination $bundleDir
 $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd'
-& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.2.tgz')
+& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.4.tgz')
 ```
 
 ## 填写插件的连接
