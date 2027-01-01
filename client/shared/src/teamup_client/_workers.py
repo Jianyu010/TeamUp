@@ -57,18 +57,23 @@ def _log(state, number=None, error=None):
     print(json.dumps(entry), file=sys.stderr, flush=True)
 
 
-async def clean_answers(socket, commands):
-    """Clean existing journals under the Client lock, before reconnect, even without a policy."""
+def _locked(error):
+    # Extended SQLite result codes retain the primary code in the low byte.
+    return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+async def clean_answers(socket, commands, *, defer_locked=False) -> bool:
+    """Clean under the Client lock before reconnect. Return True only for a deferred lock retry."""
     path = socket.with_name(socket.name + ".workers.sqlite3")
     try:
         try:
             os.close(private_file(path))
         except FileNotFoundError:
-            return
+            return False
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as check:
             if not check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='answers'").fetchone():
-                return
-        with closing(sqlite3.connect(path, autocommit=True)) as db:
+                return False
+        with closing(sqlite3.connect(path, autocommit=True, timeout=0 if defer_locked else 5)) as db:
             db.execute("PRAGMA secure_delete = ON")
             for answer in answers.pending(db):
                 if answer.text is None:
@@ -84,7 +89,10 @@ async def clean_answers(socket, commands):
                     answers.settle(db, answer, notify=True)
                     _log("answer_notice_due", answer.number)
     except (LocalError, OSError, sqlite3.Error) as exc:
+        if defer_locked and _locked(exc):
+            return True
         _log("answer_journal_unavailable", error=exc)
+    return False
 
 
 def _require(condition):
@@ -153,6 +161,7 @@ class Supervisor:
         self.locks = {}
         self.recovering = {}
         self.restoring = {}
+        self.opened = asyncio.Event()
         self.restore_started = None
         self.restore_failed = False
         self.restored_once = False
@@ -178,12 +187,48 @@ class Supervisor:
         task.add_done_callback(self.tasks.discard)
 
     @asynccontextmanager
-    async def running(self, wake_allowed, worker_actor, commands):
+    async def running(self, wake_allowed, worker_actor, commands, *, deferred=False):
         self.worker_actor = worker_actor
         self.commands = commands
+        self.wake_allowed = wake_allowed
+        with ExitStack() as stack:
+            if deferred or not self._open(stack):
+                _log("journal_locked")
+                self._schedule(self._retry_open(stack))
+            self._schedule(self._watch())
+            try:
+                yield
+            finally:
+                self.enabled = False
+                for task in self.tasks:
+                    task.cancel()
+                await asyncio.gather(*self.tasks, return_exceptions=True)
+                if self.revoked:
+                    # A legacy group that failed to stop still needs its proof.
+                    self.db.execute(
+                        "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
+                        "WHERE grant_id=? AND pid IS NOT NULL "
+                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
+                        (self.policy.digest,),
+                    )
+
+    async def _retry_open(self, stack):
+        while True:
+            await asyncio.sleep(2)
+            if await clean_answers(self.socket, self.commands, defer_locked=True):
+                continue
+            try:
+                if self._open(stack):
+                    return
+            except (LocalError, OSError, sqlite3.Error, ValueError) as exc:
+                _log("journal_unavailable", error=exc)
+                return
+
+    def _open(self, stack):
         path = self.socket.with_name(self.socket.name + ".workers.sqlite3")
         os.close(private_file(path, create=True))
-        with closing(sqlite3.connect(path, autocommit=True)) as db, ExitStack() as stack:
+        try:
+            db = stack.enter_context(closing(sqlite3.connect(path, autocommit=True, timeout=0)))
             self.db = db
             answers.initialize(db)
             db.executescript("""
@@ -204,7 +249,6 @@ class Supervisor:
             ):
                 if column not in columns:  # a journal written by an older Client
                     db.execute(f"ALTER TABLE launches ADD COLUMN {column} {kind}")
-            self.wake_allowed = wake_allowed
             if self.policy.ask or self.policy.on_join:
                 self.approvals = Approvals(self.policy, db)
                 if self.policy.on_join:
@@ -217,29 +261,23 @@ class Supervisor:
             # notice is waiting for the Server. Unrelated tasks stay independent.
             self.recovering = {row[0]: asyncio.Event() for row in interrupted}
             self._retire_unlinked_marks()
-            self.enabled = True
-            self._schedule(self._monitor_policy())
-            for answer in answers.pending(db):
-                if (answer.install, answer.room) == (self.install_id, self.room):
-                    self._schedule(self._resume_answer(answer))
-            self._schedule(self._watch())
-            if interrupted:
-                self._schedule(self._tell_lead(interrupted))
-            try:
-                yield
-            finally:
-                self.enabled = False
-                for task in self.tasks:
-                    task.cancel()
-                await asyncio.gather(*self.tasks, return_exceptions=True)
-                if self.revoked:
-                    # A legacy group that failed to stop still needs its proof.
-                    self.db.execute(
-                        "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
-                        "WHERE grant_id=? AND pid IS NOT NULL "
-                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
-                        (self.policy.digest,),
-                    )
+            pending = answers.pending(db)
+            db.execute("PRAGMA busy_timeout = 5000")
+        except (sqlite3.Error, LocalError, OSError, ValueError) as exc:
+            stack.close()
+            if _locked(exc):
+                return False
+            raise
+
+        self.opened.set()
+        self.enabled = True
+        self._schedule(self._monitor_policy())
+        for answer in pending:
+            if (answer.install, answer.room) == (self.install_id, self.room):
+                self._schedule(self._resume_answer(answer))
+        if interrupted:
+            self._schedule(self._tell_lead(interrupted))
+        return True
 
     def _reserve(self, task, kind, consent=None):
         self.policy.check()
@@ -561,7 +599,22 @@ class Supervisor:
             await asyncio.sleep(1)
 
     async def _watch(self):
+        # Establish the usual history boundary even if the journal is busy.
+        # Do not advance past it until restoration and authority checks succeed.
         cursor = 0
+        scanned = False
+        while not self.opened.is_set():
+            try:
+                page = await self._controller("list_tasks", room_id=self.room, after=cursor, limit=100)
+                for task in page["tasks"]:
+                    _require(task["task_number"] > cursor)
+                    cursor = task["task_number"]
+                if not page.get("next_after"):
+                    scanned = True
+                    await self.opened.wait()
+            except _FAILURES:
+                await asyncio.sleep(2)
+
         ready = False
         last_error = None
         while self.enabled:
@@ -577,9 +630,12 @@ class Supervisor:
                     page = await self._controller("list_tasks", room_id=self.room, after=cursor, limit=100)
                     for task in page["tasks"]:
                         _require(task["task_number"] > cursor)
-                        if ready and self.sharing:
+                        if not ready and not scanned:
+                            cursor = task["task_number"]
+                            continue
+                        if self.sharing:
                             await self._offered_task(task)
-                        elif ready and (kind := self._candidate(task)):
+                        elif kind := self._candidate(task):
                             if self.approvals:
                                 try:
                                     roster = await self._check_authority(requester=task["creator_member_id"])
@@ -714,6 +770,8 @@ class Supervisor:
             return roster
 
     async def review(self, identity, session, method, params):
+        if not self.opened.is_set():
+            raise ClientError("unavailable", "Worker journal is temporarily unavailable")
         try:
             if method == "publish_worker_offer":
                 local = self.policy.controller
@@ -1038,6 +1096,7 @@ class Supervisor:
         waiting, and none of its time passes, until the Server answers about that
         binding again.
         """
+        await self.opened.wait()
         wake = self.restoring.setdefault(session, asyncio.Event())
         waited, reachable, probe = 0.0, True, 0.0
         while self.enabled:
