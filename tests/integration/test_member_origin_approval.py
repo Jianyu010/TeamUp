@@ -37,6 +37,7 @@ from test_loop import (
     wait_for_start,
 )
 from test_worker_client_loss import client, held, lab  # noqa: F401 - lab is a fixture
+from test_worker_notice_recovery import _listen
 
 from tests._env import minimal_env, short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
@@ -105,6 +106,17 @@ class _Relay(BaseHTTPRequestHandler):
 class _RelayServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
+
+    def server_bind(self):
+        """The listening socket of a port that something has just let go (#1085).
+
+        A free port of this range is also given to outgoing connections, so the bind waits for
+        one that is taken for a moment. A port that stays taken is still an error.
+        """
+        self.socket.close()
+        self.socket = _listen(self.server_address[1])
+        self.server_address = self.socket.getsockname()
+        self.server_port = self.server_address[1]
 
 
 @contextmanager
@@ -680,18 +692,20 @@ def test_every_other_error_stays_an_error(desk, status, code):
 @pytest.fixture
 def worker_desk(lab):  # noqa: F811
     """The lab's Server moves to another port, and the relay takes its place."""
+    # The other port is picked while this one is still taken, and the relay takes this one as
+    # soon as the Server has let it go (#1085).
+    port = available_port()
     lab.server.terminate()
     lab.server.wait(timeout=10)
-    port = available_port()
-    with process("teamup_server.main", "server/src", ["--db", lab.db, "--port", port],
-                 lab.root / "moved.log") as server:
+    with relayed(port, lab.port) as relay, process(
+        "teamup_server.main", "server/src", ["--db", lab.db, "--port", port], lab.root / "moved.log"
+    ) as server:
         wait_for_start(lambda: tcp_is_ready(port), server)
-        with relayed(port, lab.port) as relay:
-            config = json.loads(lab.dev.config_path.read_text())
-            configure(lab.dev, installs=[*config["installs"], install("ordinary")])
-            desk = Desk(lab.dev, relay, port)
-            desk.lab = lab
-            yield desk
+        config = json.loads(lab.dev.config_path.read_text())
+        configure(lab.dev, installs=[*config["installs"], install("ordinary")])
+        desk = Desk(lab.dev, relay, port)
+        desk.lab = lab
+        yield desk
 
 
 @posix_workers

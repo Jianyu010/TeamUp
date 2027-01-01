@@ -38,7 +38,7 @@ from test_loop import (
 )
 from test_worker_client_loss import journal, mention, messages, turns, wait_until
 from test_worker_client_loss import lab as _lab  # noqa: F401 - the fixture behind lab
-from test_worker_notice_recovery import _IMPATIENT, launched, marks, sent
+from test_worker_notice_recovery import _IMPATIENT, _listen, launched, marks, sent
 
 from tests._env import minimal_env
 from tests._old_release import V0_5_3, client_paths, unpack
@@ -193,7 +193,9 @@ class Relay:
         self.up()
 
     def up(self):
-        self.http = ThreadingHTTPServer(("127.0.0.1", self.port), _Handler)
+        self.http = ThreadingHTTPServer(("127.0.0.1", self.port), _Handler, bind_and_activate=False)
+        self.http.socket.close()
+        self.http.socket = _listen(self.port)
         self.http.daemon_threads, self.http.block_on_close, self.http.relay = True, False, self
         Thread(target=self.http.serve_forever, args=(0.02,), daemon=True).start()
 
@@ -290,17 +292,21 @@ def lab(request):
 
 @pytest.fixture
 def relay(lab):
+    # The other port is picked while this one is still taken, and the relay takes this one as
+    # soon as the Server has let it go (#1085).
+    port = available_port()
     lab.server.terminate()
     lab.server.wait(timeout=5)
-    port = available_port()
-    server = Server(lab, port)
     config = json.loads(lab.dev.config_path.read_text())
     line = Relay(lab.port, port, config["bindings"][0]["member_token"])
+    server = None
     try:
+        server = Server(lab, port)
         yield line
     finally:
         line.down()
-        server.stop()
+        if server:
+            server.stop()
 
 
 # --- The two sides of the Server without the Client ----------------------------------------------
