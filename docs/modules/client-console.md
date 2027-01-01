@@ -591,6 +591,17 @@ Task cards and history show role names from the current authorized room roster. 
 
 Task actions use `POST /api/tasks/{task_id}/{join|progress|finish}?session=ID&room=UUID` with the launch credential and exact loopback Origin. Progress carries JSON `client_progress_id` and `note`. Join carries an empty body. Finish carries an empty body, or the JSON finish fields described in [Finishing with an outcome](#finishing-with-an-outcome). The Client checks that the selected session is approved before dispatching the request. Locally rejecting a session prevents later dispatches and hides an in-flight result. The Server remains authoritative for an operation it has already received. When the workspace draws membership links, it uses each session's authorized open-task pages to mark its own active participation. An unavailable, slow, or incomplete task observation leaves its link neutral. The console bounds the number of open-task pages it reads for each activity link and uses the time left after the directory read. The workspace publishes its room and session inventory even when task observation misses its local deadline. Provider errors are returned using their task error codes. The browser can only call these named actions.
 
+**The progress key.** For a progress note the bridge keeps one `client_progress_id` per room, task and note text, so that a repeat of the same note is the same request and the Server cannot record it twice; another note text is a new intent with a key of its own. The key goes when the Server records the note. After a failed request the queue's word decides:
+
+| What the queue says about the failed progress request | Key |
+| --- | --- |
+| state `confirmed` | goes |
+| `can_retry: false` in any other state (a terminal `unknown` among them) | goes |
+| `can_retry: true`, in `never_sent`, `temporary`, `unknown` or a reviewable `refused` | stays |
+| no disposition at all | stays |
+
+A reviewable refusal keeps its key because it is resubmitted with the same key and a new operation ID ([Server refusals and retries](room-sync.md#server-refusals-and-retries)). A key that goes while a repeat of the same report is still possible sends a new `client_progress_id` for a note the Server may already have recorded, and the report appears twice. A final answer sends nothing by itself and locks nothing: a person who presses again sends a new request with a new key.
+
 ### Finishing with an outcome
 
 A task card lets its owner record how a task ended, and lets a room's leader close a task that nobody is continuing ([Room tasks v1](room-tasks.md#task-outcomes), [#581](https://github.com/Jianyu010/TeamUp/issues/581)). The Server decides every request; the Console only chooses which controls to draw.
