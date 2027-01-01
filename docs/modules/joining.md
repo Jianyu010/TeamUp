@@ -22,6 +22,7 @@ The Client lets a session in by itself when all of these hold:
 **Worker installations.** Condition 3 reads the Client's own memory of installations that had workers, and the current policy. A worker journal that can't be read doesn't stop ordinary chats: the key of a worker installation never leaves the Client, and joining writes no [proof](member-origin.md#the-rules).
 
 - If the Client's own memory or the current policy names the installation as a worker installation, the caller waits with `session_pending`, whether or not the worker journal can be read.
+- If the Client cannot read its own memory of worker installations and the policy does not identify the installation as reserved, it records a new chat as pending and returns `session_pending` with the local approval command. The owner can approve it without a proof. Approved chats keep working. Once the memory is readable, an eligible waiting chat joins on its next call. A rejected chat stays out.
 - If only the unreadable journal could show that, the caller joins like an ordinary chat, without a proof. As long as the history can't be read, a yes for the app gives it no proof either, and the Client sends [no kind](member-origin.md#the-rules).
 
 The reason: an unreadable journal must not lock the person's ordinary chats out, and a session that joins this way gets no right to give orders.
@@ -251,6 +252,7 @@ The command does this, in this order:
 | J17 | A session that joined by itself, then an older Client with the same data | The session works. A new one waits. After the update it joins | fails |
 | J18 | The registration hook runs in the chosen folder | The chat is a member without a question. Outside the folder nothing happens | fails |
 | J20 | A Codex call carries `subagent_kind`, then the same call omits it | Refuse a new or waiting helper with `invalid_request` and the helper next step, without recording a session. The unmarked chat joins. Approved helpers keep working, rejected ones stay out and unreadable metadata keeps its existing handling | fails |
+| J21 | The Client cannot read its own memory of worker installations | Record a new chat as pending and return the approval command. Approval gives no proof. Existing chats work. After recovery an ordinary waiting chat joins on its next call and a rejected one stays out | fails |
 
 ### Rights, list and removal
 
@@ -315,7 +317,7 @@ Each step is one pull request with its tests. It also updates the older contract
 
 | Step | What | Cases |
 | --- | --- | --- |
-| 1 | **Joining without a question** in the Client, with the time and the folder for the list, the warning about `auto_approve: false`, and the texts for `session_pending`, a removed chat, `not_registered` and not being signed in. On `teamup_register` without a reachable Server, J16 ends with `Next step: wait one minute, then call teamup_register again. Repeating it is safe.` The release notes say that `auto_approve: false` no longer holds back new chats, and how to remove one | J1–J20, R1–R4, R7–R9 |
+| 1 | **Joining without a question** in the Client, with the time and the folder for the list, the warning about `auto_approve: false`, and the texts for `session_pending`, a removed chat, `not_registered` and not being signed in. On `teamup_register` without a reachable Server, J16 ends with `Next step: wait one minute, then call teamup_register again. Repeating it is safe.` The release notes say that `auto_approve: false` no longer holds back new chats, and how to remove one | J1–J21, R1–R4, R7–R9 |
 | 2 | **Remove** and **New** in Workspace | R5, R6 |
 | 3 | The remaining answers of the Client and `teamup-mcp`, with real paths | N1–N7 |
 | 4 | The answers of the DSH plugin | D4, D5, R10 |
