@@ -1698,10 +1698,22 @@ class BindingManager:
         )
 
     def _refresh_dsh_state(self, kind) -> None:
-        """Re-read the DSH state configuration the connect writer owns."""
+        """Re-read the DSH state configuration the connect writer owns.
+
+        A path that cannot be saved never fails the call that asked for it:
+        the last known path stays, and the next connect or register tries again.
+        """
         if kind != "dsh" or self._dsh_connect is None:
             return
-        read, value = self._dsh_connect()
+        try:
+            read, value = self._dsh_connect()
+        except (ConfigError, OSError) as error:
+            logging.getLogger(__name__).warning(
+                "The DSH wake state path could not be saved (%s); the last known path "
+                "stays and the next connect or register tries again.",
+                type(error).__name__,
+            )
+            return
         if read:
             self._dsh_state = value
 
