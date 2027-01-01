@@ -1371,14 +1371,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-st-joining.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-joining.jsonl \
-            tests/integration/test_joining_*.py tests/integration/test_message_controls.py tests/integration/test_worker_*.py 2>&1 | tee results/windows-st-joining.log
+            tests/integration/test_joining_* tests/integration/test_message_controls.py tests/integration/test_worker_* 2>&1 | tee results/windows-st-joining.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st-joining.excluded.jsonl tests/integration/test_joining_*.py tests/integration/test_message_controls.py tests/integration/test_worker_*.py 2>&1 | tee results/windows-st-joining.excluded.log
+            --out results/windows-st-joining.excluded.jsonl tests/integration/test_joining_* tests/integration/test_message_controls.py tests/integration/test_worker_* 2>&1 | tee results/windows-st-joining.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
