@@ -150,19 +150,31 @@ def other(lab):  # noqa: F811
         yield chat
 
 
+def assert_said_once(lines):
+    """The clean-up of old answers may add its own line, once (#1079)."""
+    own = [line for line in lines if line[0] != "answer_journal_unavailable"]
+    assert len(own) == 1, lines
+    assert len(lines) <= 2, lines
+
+
+def reach_other_chat(lab, other):  # noqa: F811
+    """It registers, gets a mention in its app and answers."""
+    member = other("register", name="Reviewer", description="Reviews changes.")["member_id"]
+    room = lab.call("get_board")["room_id"]
+    other("join_room", room_id=room)
+    other("ack_board", room_id=room, version=other("get_board", room_id=room)["version"])
+    wait_for(lambda: other("binding_status")["wake_readiness"]["state"] == "ready",
+             "the other chat is not ready", 20)
+    mention(lab, member, "one")
+    wait_for(lambda: any("follow-up marker" in text for text in other.texts()),
+             "the mention did not reach the other chat", 30)
+    other("send_message", room_id=room, client_message_id="answer", text="Done.")
+    assert "Done." in spoken_by_others(lab)
+
+
 def test_another_chat_gets_its_mention_while_the_journal_is_locked(lab, other):  # noqa: F811
     with locked(lab), client_without_journal(lab):
-        member = other("register", name="Reviewer", description="Reviews changes.")["member_id"]
-        room = lab.call("get_board")["room_id"]
-        other("join_room", room_id=room)
-        other("ack_board", room_id=room, version=other("get_board", room_id=room)["version"])
-        wait_for(lambda: other("binding_status")["wake_readiness"]["state"] == "ready",
-                 "the other chat is not ready", 20)
-        mention(lab, member, "one")
-        wait_for(lambda: any("follow-up marker" in text for text in other.texts()),
-                 "the mention did not reach the other chat", 30)
-        other("send_message", room_id=room, client_message_id="answer", text="Done.")
-        assert "Done." in spoken_by_others(lab)
+        reach_other_chat(lab, other)
         assert not is_ready(lab)
 
 
@@ -184,10 +196,7 @@ def test_the_client_says_once_that_it_has_no_workers(lab):  # noqa: F811
         wait_for(lambda: said(lab, "locked"), "no line says that the journal can't be opened", 15)
         time.sleep(LOCKED_FOR)
         lines = said(lab, "locked")
-    # The clean-up of old answers reports its own failure since #1079, also without the option.
-    own = [line for line in lines if line[0] != "answer_journal_unavailable"]
-    assert len(own) == 1, lines
-    assert len(lines) <= 2, lines
+    assert_said_once(lines)
     log = (lab.root / "locked.log").read_text()
     for private in (lab.root, lab.dev.binding_key, "database is locked", "Traceback"):
         assert str(private) not in log
@@ -313,6 +322,48 @@ def test_a_damaged_journal_still_stops_the_start(lab):  # noqa: F811
     )
     assert done.returncode not in (0, None)
     assert journal_path(lab).read_bytes() == before
+
+
+def put_in_place(lab, contents):  # noqa: F811
+    """Another file takes the journal's place in one step, without the lock of the old one."""
+    new = journal_path(lab).with_name("replacement")
+    new.touch(mode=0o600)
+    new.write_bytes(contents)
+    new.replace(journal_path(lab))
+
+
+def test_workers_return_when_a_journal_that_was_damaged_after_the_lock_is_repaired(lab, other):  # noqa: F811
+    """The Client runs already, so it goes on without workers and keeps trying."""
+    home, damaged = lab.root / "dsh", b"not a database, " * 512
+    with worker_client(lab, "before"):
+        task = answered(lab, home, "dsh")
+        worker = launched(lab, task)["member"]
+        ran, said_before = turns(home), spoken_by_others(lab)
+    good = journal_path(lab).read_bytes()
+    with client_without_journal_until(lab) as unlock:
+        mention(lab, worker, "while-locked")
+        assert_no_worker_ran(lab, home, ran)
+        lines = said(lab, "locked")
+        put_in_place(lab, damaged)
+        unlock()
+        wait_for(lambda: len(said(lab, "locked")) > len(lines), "no line names the damaged journal", 15)
+
+        # Several more tries, and another chat that works meanwhile.
+        reach_other_chat(lab, other)
+        assert_no_worker_ran(lab, home, ran, LOCKED_FOR)
+        assert_said_once(said(lab, "locked")[len(lines):])
+        assert journal_path(lab).read_bytes() == damaged, "the Client changed the damaged file"
+        assert spoken_by_others(lab) == [*said_before, "Done."], "the mention was refused"
+
+        put_in_place(lab, good)
+        wait_for(lambda: any("SECOND" in text for text in spoken_by_others(lab)),
+                 "the waiting mention got no answer after the repair", 45)
+        time.sleep(3)
+        assert len(answers := spoken_by_others(lab)[len(said_before) + 1:]) == 1, answers
+        assert turns(home) == ran + 1
+    log = (lab.root / "locked.log").read_text()
+    for private in (lab.root, lab.dev.binding_key, "not a database", "Traceback"):
+        assert str(private) not in log
 
 
 def test_the_lock_of_these_tests_is_the_reported_one(lab):  # noqa: F811
