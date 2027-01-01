@@ -134,6 +134,7 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
         )
         assert notified["kind"] == "dm" and notified["sender_member_id"] == owner_id
         [message] = (await tool(lead, "read_dm", dm_id=dm))["messages"]
+        assert message.pop("same_account") is False and "same_account" not in delivered
         assert message == {key: delivered[key] for key in message}
         assert {"invitation_id", "expires_at", "status"} <= set(delivered)
         assert room in message["text"] and child["name"] in message["text"]

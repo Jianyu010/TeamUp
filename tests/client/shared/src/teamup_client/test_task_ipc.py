@@ -789,3 +789,53 @@ def test_room_command_error_keeps_an_allowed_reason():
     )
     error = _send_status_error(response, member_auth=True)
     assert (error.code, error.reason) == ("conflict", "stale_epoch")
+
+
+# --- #1001, step 1: the hint follows the disposition the Client reports ------------------------------
+
+
+def disposition(state, reason=None, *, holds_slot=False, can_retry=True):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(state=state, reason=reason, holds_slot=holds_slot, can_retry=can_retry)
+
+
+def test_a_board_changed_hint_sends_the_member_to_the_board_not_to_the_queue():
+    """With the reason board_changed the member reads and acknowledges the Board and repeats
+    the exact same call; nothing about a held room queue, and no advice to reword the close."""
+    from teamup_mcp.main import outcome_support_hint
+
+    close = {"room_id": ROOM, "task_id": TASK, "outcome": "stale", "outcome_reason": "Owner left", "expected_version": 2}
+    hint = outcome_support_hint("teamup_finish_task", close, "command_outcome_unknown", disposition("unknown", "board_changed", holds_slot=False))
+    assert "acknowledge the Board" in hint and "read the Board" in hint
+    assert "same call" in hint or "exactly the same arguments" in hint
+    assert "queue" not in hint and "reworded" not in hint
+    for name in ("teamup_send_message", "teamup_create_task", "teamup_join_task"):
+        assert "acknowledge the Board" in outcome_support_hint(name, {"room_id": ROOM}, "command_outcome_unknown", disposition("unknown", "board_changed"))
+
+
+def test_a_held_slot_with_another_reason_keeps_todays_hint():
+    """With another reason and a held slot, today's text stays: the same call again first."""
+    from teamup_mcp.main import outcome_support_hint
+
+    close = {"room_id": ROOM, "task_id": TASK, "outcome": "stale", "outcome_reason": "Owner left", "expected_version": 2}
+    for reason in (None, "server_restored", "rate_limited"):
+        hint = outcome_support_hint("teamup_finish_task", close, "command_outcome_unknown", disposition("unknown", reason, holds_slot=True))
+        assert "Retry this close with exactly the same arguments before you post" in hint, reason
+    # Without the new details, from an older Client: today's text.
+    assert "Retry this close with exactly the same arguments before you post" in outcome_support_hint("teamup_finish_task", close, "command_outcome_unknown")
+
+
+def test_a_used_up_key_is_said_to_need_a_new_key_and_repeats_nothing_of_the_message():
+    """After a definitive refusal of a keyed message the hint says that this key is used up
+    and a new message needs a new key. It carries no reference, key or text of the message."""
+    from teamup_mcp.main import outcome_support_hint
+
+    message = {"room_id": ROOM, "client_message_id": "wake-421", "text": "the private draft", "reply_to_message_id": 77}
+    for code in ("conflict", "forbidden"):
+        hint = outcome_support_hint("teamup_send_message", message, code, disposition("refused", "forbidden" if code == "forbidden" else None, holds_slot=False, can_retry=False))
+        assert "used up" in hint and "new key" in hint, hint
+        assert "wake-421" not in hint and "private draft" not in hint and "77" not in hint
+    # An unknown message is not a used-up key: nothing about a new key.
+    hint = outcome_support_hint("teamup_send_message", message, "command_outcome_unknown", disposition("unknown", "board_changed"))
+    assert "used up" not in hint

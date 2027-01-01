@@ -137,9 +137,16 @@ class _Relay(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
 
+class _RelayServer(ThreadingHTTPServer):
+    """The relay's listener: a Client start opens many connections at once, and the default
+    backlog of 5 loses the excess."""
+
+    request_queue_size = 128
+
+
 @contextmanager
 def _relay(kind, drop):
-    with ThreadingHTTPServer(("127.0.0.1", 0), _Relay) as relay:
+    with _RelayServer(("127.0.0.1", 0), _Relay) as relay:
         relay.daemon_threads = False
         relay.kind = kind
         relay.posts = []

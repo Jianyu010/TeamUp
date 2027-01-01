@@ -18,6 +18,7 @@ DOCS = (
     "docs/modules/client-server-v1.md",
     "docs/modules/account-login-v1.md",
     "docs/modules/member-lifecycle.md",
+    "docs/modules/member-origin.md",
     "docs/modules/room-tasks.md",
     "docs/modules/room-archive.md",
     "docs/modules/direct-messages.md",

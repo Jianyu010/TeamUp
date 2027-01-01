@@ -3,6 +3,8 @@ import asyncio
 import pytest
 from _stack import allow, deploy, tool
 
+from tests._same_account import answered_no
+
 
 async def wait_for_dm_notices(agent, message_id):
     async with asyncio.timeout(allow(20)):
@@ -76,7 +78,7 @@ async def run(alice, bob, carol):
             assert "text" not in notice
 
             history = await tool(agent, "read_dm", dm_id=dm_id)
-            assert history["messages"] == [first, reply]
+            assert history["messages"] == answered_no(first, reply)
 
         await tool(c, "read_dm", error="not_found", dm_id=dm_id)
         await tool(

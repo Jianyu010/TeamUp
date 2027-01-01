@@ -208,10 +208,11 @@ def _linked_room_fields(room: dict) -> dict:
 
 def _refusal(error: ClientError) -> dict:
     """A refused request, with the reason when the contract documents one."""
-    return {"state": error.code, **({"reason": error.reason} if error.reason else {})}
+    return {"state": error.code, **({"reason": error.reason} if error.reason else {}),
+            **({"disposition": error.disposition} if error.disposition else {})}
 
 
-_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
+_REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "held", "failing", "polling")
 
 
 def _valid_reachability(value: object) -> bool:
@@ -1278,7 +1279,7 @@ class ConsoleReader:
         for session in workspace["sessions"]:
             if session["state"] == "ready" and earlier and earlier(session["id"]):
                 session = {**session, "earlier_chat_blocked": True}
-            if session["state"] == "ready" and session["harness"] == "codex":
+            if session["state"] == "ready" and session["harness"] in ("codex", "dsh"):
                 session = dict(session)
                 if self._wake_unconfirmed(session["id"]):
                     session["wake_unconfirmed"] = True
@@ -1449,7 +1450,7 @@ class ConsoleReader:
                     identity, path, draft, command=("publish_board", {"room_id": room_id})
                 )
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         return {"state": "ready", "board": board}
 
     async def focused_room_read(
@@ -1511,7 +1512,7 @@ class ConsoleReader:
                 ),
             )
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         return {"state": "ready", **result}
 
     async def accept_room_invitation(
@@ -1525,7 +1526,7 @@ class ConsoleReader:
                 command=("join_room", {"room_id": room_id}),
             )
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         return {"state": "ready", **result}
 
     async def list_my_invitations(self, identity: str) -> dict:
@@ -2537,7 +2538,7 @@ class ConsoleReader:
                 command=command,
             )
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         finally:
             # Even a rejected write (such as a conflict) shows the projection may be behind.
             if self._room_sync is not None:

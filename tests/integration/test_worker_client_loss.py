@@ -265,6 +265,9 @@ def test_restart_preserves_budget_and_does_not_replay(lab, phase):
         lab.create("dsh")
         log = lab.root / "after.log"
         wait_until(lambda: '"duplicate_or_quota"' in log.read_text())
+        # The new task and the interrupted turn are handled side by side, in any order.
+        outcome = {"probe": '"interrupted_without_member"', "answered": ""}.get(phase, '"interrupted_told"')
+        wait_until(lambda: outcome in log.read_text())
         assert turns(home) == expected
         row = lab.call("get_task", task_id=task["task_id"])
         assert row["status"] == "open"
@@ -272,7 +275,12 @@ def test_restart_preserves_budget_and_does_not_replay(lab, phase):
             assert not messages(lab)
             assert_redacted(log, lab, home)
         elif phase == "answered":
-            assert [m["message_id"] for m in messages(lab)] == [original["message_id"]]
+            # A notice would go out before the next answer.
+            mention(lab, original["sender_member_id"], "next")
+            wait_until(lambda: any("SECOND" in m["text"] for m in messages(lab)))
+            first, question, answer = messages(lab)
+            assert first == original and question["sender_member_id"] == lab.leader
+            assert "SECOND" in answer["text"] and turns(home) == expected + 1
         else:
             worker, = row["participant_member_ids"]
             results = [m for m in messages(lab) if m["sender_member_id"] == worker and "FIRST" not in m["text"]]
@@ -388,7 +396,7 @@ def pause(pid, group, started):
         time.sleep(.01)
 def instrument(path, *args, **kwargs):
     db = connect(path, *args, **kwargs)
-    if str(path).endswith(".workers.sqlite3"):
+    if str(path).partition("?")[0].endswith(".workers.sqlite3"):  # A path, or a URI with its mode.
         db.create_function("pause_identity", 3, pause)
     return db
 sqlite3.connect = instrument
@@ -415,9 +423,21 @@ def verify_keeper(lab, proc, keeper):
     assert "teamup_harnesses.keeper" in process_field(lab, keeper, "command")
 
 
+def assert_gate_waits(lab, home, pid):
+    """The CLI replaces the gate in the same process, so the command tells which of them runs."""
+    assert "--gate" in process_field(lab, pid, "command"), "the CLI runs before the journal write"
+    assert turns(home) == 0 and not (home / "started").exists(), "the CLI ran before the journal write"
+
+
 @pytest.mark.parametrize("case", ["client", "keeper", "write_error", "go"])
 def test_no_cli_before_identity_commit(lab, case):
     home = lab.root / "dsh"
+    # The prompt comes late while the Client is busy, so the CLI marks its start before it reads.
+    program = lab.root / "harness"
+    source = program.read_text()
+    assert source.count("prompt = sys.stdin.read()") == 1
+    program.write_text(source.replace(
+        "prompt = sys.stdin.read()", '(home / "started").touch()\nprompt = sys.stdin.read()'))
     (home / "hold").write_text("1")
     with client(lab, "gate", checkpoint=True) as proc:
         with journal(lab) as db:
@@ -435,7 +455,8 @@ def test_no_cli_before_identity_commit(lab, case):
             wait_until(lambda: (lab.root / "writing").exists())
             pid, group, started = json.loads((lab.root / "identity").read_text())
             assert pid == group == os.getpgid(pid) and started not in ("", "None")
-            assert turns(home) == 0
+            time.sleep(0.3)  # An early CLI gets time to show.
+            assert_gate_waits(lab, home, pid)
             keeper = int(process_field(lab, pid, "ppid"))
             verify_keeper(lab, proc, keeper)
             initial = process_field(lab, pid, "lstart")
@@ -459,7 +480,7 @@ def test_no_cli_before_identity_commit(lab, case):
                 return
             wait_until(lambda: process_field(lab, pid, "stat")[:1] in ("", "Z"),
                        deadline - time.monotonic())
-            assert turns(home) == 0
+            assert turns(home) == 0 and not (home / "started").exists(), "the CLI ran without a journal record"
             if case == "write_error":
                 log = lab.root / "gate.log"
                 wait_until(lambda: "blocked" in log.read_text() or "failed" in log.read_text())
@@ -516,7 +537,14 @@ def test_restart_stops_only_proven_groups(lab, case):
         assert alive(home / "cli") and alive(home / "child")
         with journal(lab) as db:
             if case == "old_policy":
+                # An entry of unknown origin: another grant, and no installation once the
+                # journal records one. It stays silent today and with a correct fix, and
+                # its proven group is still stopped.
+                columns = {row[1] for row in db.execute("PRAGMA table_info(launches)")}
                 db.execute("UPDATE launches SET grant_id='old-policy' WHERE task=?", (task["task_id"],))
+                if {"install_id", "room_id", "lead_id"} <= columns:
+                    db.execute("UPDATE launches SET install_id=NULL, room_id=NULL, lead_id=NULL "
+                               "WHERE task=?", (task["task_id"],))
             if case == "nonleader":
                 from teamup_harnesses.keeper import start_time
 
@@ -599,14 +627,18 @@ if mode == "high_limit":
     assert os.sysconf("SC_OPEN_MAX") >= limit
 
 cli = '''
-import os, signal, sys, time
+import os, signal, subprocess, sys, time
 from pathlib import Path
 Path("started").write_text(str(time.monotonic()))
 mode = sys.stdin.read()
 if mode == "pause":
     parent = os.getpid()
     if os.fork() == 0:
-        time.sleep(.4)
+        # A signal to go on that comes before the stop has no effect.
+        state = ["/bin/ps", "-o", "stat=", "-p", str(parent)]
+        while os.getppid() == parent and b"T" not in subprocess.check_output(state):
+            time.sleep(.01)
+        time.sleep(.4)  # how long the pause lasts
         if os.getppid() == parent:
             os.kill(parent, signal.SIGCONT)
         os._exit(0)

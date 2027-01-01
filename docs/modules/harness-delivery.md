@@ -2,6 +2,8 @@
 
 **Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code, Codex, Kimi, Antigravity Desktop, DeepSeek Harness Desktop, and ZCode Desktop adapters are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Codex correlates queued messages and turns by event identifier. Per-minute rate limiting remains pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
 
+The wake texts for a message from another session of the owner's account are specified in [Same-account orders](same-account-orders.md).
+
 ## Goal
 
 When A mentions B and B's owner permits wake, B's specific session receives the request within seconds and handles it like a cross-session message. The Client stores one local notice per event. After a transfer, it can wake the successor again for an unhandled event. If wake permission is missing, the session is offline, or the delivery outcome is unknown, the agent can check `teamup_notifications`. The Client configuration controls desktop alerts, which default to off on macOS.
@@ -84,9 +86,10 @@ Desktop alerts and session requests share the Client's room-name lookup. If the 
 
 The native Client and the macOS and WSL packages use the same Client entry point and adapter registry. An adapter can have platform-specific discovery. The Wake core chooses behavior by driver capability.
 
-The Client authorizes and dispatches notices through the driver for the selected lease. The notice store owns local delivery records. Server Collaboration owns wake reservations, binding epochs, and handling receipts. The adapter receives an explicit harness address, an optional local attachment token, and rendered TeamUp text. It can submit that text and attest to what its harness accepted or observed.
+The Client authorizes and dispatches notices through the driver for the selected lease. The notice store owns local delivery records. Server Collaboration owns wake reservations, binding epochs, and handling receipts. The adapter receives an explicit harness address, an optional local attachment token, and rendered TeamUp text. It can submit that text and attest to what its harness accepted or observed. An adapter may also say whether it can wake an address at that moment, for the status alone.
 
 - Every driver submits through `driver(address, token, text)`. It returns `True` for a handoff, `False` for a definitive failure, or `None` when the effect is unknown. A handoff and even an observed turn leave mention handling open until the member completes the event or sends the corresponding reply.
+- Optional `unusable_reason(address)` reads the driver's own state and never the network. It returns `None` when a wake to that address can be submitted now, or a short reason when it cannot. The DSH adapter answers `state` while the selected state file is missing, unreadable, invalid or names a process that is gone. The tracked DSH queue driver also answers `state` when the file no longer advertises `tracked-queue-v1`. The legacy DSH driver does not require this capability. The adapter answers `app` from the moment the app refuses a connection to the address in that file, or answers `not_found` for that address, until the app answers for it again, the file names another process, address or token, or the Client asks `forget_refusal(address)` for that chat; it keeps that refusal in memory only. The Client asks it when that chat connects or registers again with its session reference, and on no other tool call. The Client reports `no_driver` while a reason stands and `ready` again as soon as it is `None`, without a restart. A reason changes the status only: delivery is unchanged, so a mention that is waiting keeps waiting and is delivered when the driver can wake the address again.
 - A tracked queue driver also submits with a stable marker and observes or retracts the exact external input. The core preserves the single-item gate while a tracked outcome is unresolved.
 - Optional `inspect_queue(address)` reads the entire queue without changing, removing, resuming or submitting anything. Only a complete read returns `empty` (no items) or `pending` (one or more). Return `unknown` for a missing or unsupported method, an unroutable chat, malformed data, a failed or partial read (even after seeing items), or reaching either limit of 5 seconds total or 1,024 items. The Client maps `unknown` to `queue_unknown` and refuses release. Only a fresh `empty` result under the dispatch lock permits release. Existing `untracked_queue_empty` callers and behavior stay unchanged.
 - Optional `inspect_turn(address, marker, submission_id)` is a read-only check for owner release. Never resume, change, remove or submit work. Read full turns newest first, matching the user input by its exact TeamUp client ID. A queue receipt alone cannot identify a turn. Leave ordinary observation and settlement unchanged.
@@ -113,7 +116,7 @@ A successful socket write or queue submission records a harness handoff. A match
 
 ## Test isolation
 
-Test fixtures must never reach a live harness destination. A fixture starts every process with the explicit, minimal environment from `tests/_env.py`: an allowlist of the ambient environment plus explicit extras, and an isolated `HOME` by default. It never passes the ambient environment, so no harness session identity, wake state path, Client socket or binding key is inherited. Every MCP process gets an explicit identity: a scripted peer passes `--identity-source standalone`, a Claude fixture passes `--identity-source claude-code` with its own socket, and DSH, Kimi and Antigravity, which have no dedicated source, receive their identity variable as the only identity variable in that environment. Every test Client configuration is written through the same module, which disables the discoverable drivers (`codex_command`, `kimi_state`, `antigravity_command`, `dsh_state`, `zcode_state`) and asserts the driver kinds the Client constructs. The `claude-code` driver is always constructed; it is bounded by the address a session attaches with, which is a fixture socket under these rules. Production discovery for the DSH Driver is pinned rather than repeated: an installation that omits `dsh_state` resolves the state path once and pins it in `dsh_state_pinned`, with `dsh_pin_migrated` recording that the one-time migration ran, and later starts and deliveries never consult `DSH_HOME` or `~/.dsh`. An empty `dsh_state` still disables the DSH Driver and clears any pin in the same binding-connect writer. The state-file bearer and the unused DSH lease token are not an authorization boundary; same-OS-user access stays inside the trust boundary. See [MCP–Client v1](mcp-client-v1.md).
+Test fixtures must never reach a live harness destination. A fixture starts every process with the explicit, minimal environment from `tests/_env.py`: an allowlist of the ambient environment plus explicit extras, and an isolated `HOME` by default. It never passes the ambient environment, so no harness session identity, wake state path, Client socket or binding key is inherited. Every MCP process gets an explicit identity: a scripted peer passes `--identity-source standalone`, a Claude fixture passes `--identity-source claude-code` with its own socket, and DSH, Kimi and Antigravity, which have no dedicated source, receive their identity variable as the only identity variable in that environment. Every test Client configuration is written through the same module, which disables the discoverable drivers (`codex_command`, `kimi_state`, `antigravity_command`, `dsh_state`, `zcode_state`) and asserts the driver kinds the Client constructs. The `claude-code` driver is always constructed; it is bounded by the address a session attaches with, which is a fixture socket under these rules. Production discovery for the DSH Driver is pinned rather than repeated: an installation that omits `dsh_state` resolves the state path once and pins it in `dsh_state_pinned`, with `dsh_pin_migrated` recording that the one-time migration ran, and later starts and deliveries never consult `DSH_HOME` or `~/.dsh`. Reading the selected state file for the status is not discovery and consults neither. An empty `dsh_state` still disables the DSH Driver and clears any pin in the same binding-connect writer. The state-file bearer and the unused DSH lease token are not an authorization boundary; same-OS-user access stays inside the trust boundary. See [MCP–Client v1](mcp-client-v1.md).
 
 `tests/contract/test_fixture_isolation.py` proves the rule with offline recorders that stand in for each sidecar, and `tests/test_boundaries.py` fails when a fixture passes the ambient environment to a process.
 
@@ -237,11 +240,15 @@ at its current revision. A slot from an earlier binding settles locally without 
 Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
 the omitted events. A queued, running or interrupted observation of an earlier manifest, an
 unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
-A failed turn needs the same second observation. It releases the slot only if the binding has
+A failed turn needs the same second observation. It releases the slot if the binding has
 changed, which returns every event to pending, or if every event in the earlier manifest it took is
 handled. In the second case it settles like a completed turn: that manifest is recorded as
 submitted, and the later confirmed and candidate events return to pending. The turn never contained
-those later events, so waiting for them to be handled would keep the thread blocked.
+those later events, so waiting for them to be handled would keep the thread blocked. With the
+shared rule of [MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026) the
+slot is also released when the turn ended and at least one event of the manifest it took is still
+open on the Server; the Client then queues one reconciliation notice for each open event, and the
+owner's release is not needed for that case.
 
 Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
 there. The next binding of that thread settles it under these rules.
@@ -296,12 +303,15 @@ turn, an empty queue, a timer nor a restart proves the turn ended. Automatic
 release would require a reliable signal and a separate contract.
 
 **Review the batch.** The Client setting **Allow owner release of interrupted
-Codex mentions** defaults to off. When enabled, only the authenticated human
-owner can use **Release chat without resending** in local Workspace.
-Limit this action to a blocked tracked Codex room mention batch under
-the current binding. A single tracked room mention counts as a batch of one for
-this procedure. Never expose release to an Agent, MCP or a Driver. Never resume,
-interrupt or submit work to probe the thread.
+mentions**, earlier **Allow owner release of interrupted Codex mentions**,
+defaults to off and covers a blocked tracked slot of Codex or DSH. When enabled,
+only the authenticated human owner can use **Release chat without resending** in
+local Workspace. Limit this action to a blocked tracked room mention batch of
+Codex or DSH under the current binding. A single tracked room mention counts as a
+batch of one for this procedure. Never expose release to an Agent, MCP or a
+Driver. Never resume, interrupt or submit work to probe the thread. An ended turn
+does not need this action: the Client releases the slot itself under the shared
+rule, and the action remains for an end that cannot be found.
 
 **Before moving a member**, warn the owner if the chat has a blocked slot.
 Explain that moving may leave the old chat blocked and offer release first when
@@ -319,9 +329,9 @@ Verify these three cases in isolation.
   the open confirmation and leave the old slot fenced. Only unhandled
   mentions remain eligible for normal successor recovery.
 
-**Check the queue.** If any item remains, Workspace shows that Codex still has
+**Check the queue.** If any item remains, Workspace shows that the harness still has
 queued work and disables release. Ask the owner to inspect the original chat in
-Codex. Wait for intended work to finish or manually remove only a queued item
+Codex or DSH Desktop. Wait for intended work to finish or manually remove only a queued item
 the owner recognizes and wants to cancel. If unsure, leave it alone and contact
 support. The Client never retracts an item through this action. An unreadable or
 incomplete queue also blocks release. After the queue clears, refresh the

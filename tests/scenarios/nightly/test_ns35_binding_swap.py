@@ -12,7 +12,11 @@ from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._shared_files import write_text
 from tests.scenarios._stack import allow, new_secret, wait_for, wake_prompts
-from tests.scenarios._wake import receiving_harness
+from tests.scenarios._wake import (
+    assert_check_first,
+    check_first_notices,
+    receiving_harness,
+)
 
 
 def mention_prompts(harness):
@@ -201,16 +205,24 @@ async def handoff(
     await claude("connect_wake")
     await asyncio.to_thread(
         wait_for,
-        lambda: len(mention_prompts(harness)) >= 5,
+        lambda: check_first_notices(harness) and len(mention_prompts(harness)) >= 4,
         new.proc,
         20,
         "all five Codex pings at the successor's Claude socket",
     )
+    # Codex was given only the first ping, and nobody can prove that it did nothing with it.
+    # The Server knows that the other four were never dispatched, so they are ordinary (#1076).
+    [check_first] = check_first_notices(harness)
+    assert_check_first(
+        check_first,
+        [{**first, "event_id": event_ids[0]}],
+        ending="It is unknown whether a turn took this mention.",
+        takeover=True,
+    )
     prompts = mention_prompts(harness)
-    assert len(prompts) == len(pings)
-    for index, (event, prompt) in enumerate(zip(event_ids, prompts, strict=True)):
-        assert f"Event: {event}," in prompt and pings[index]["text"] in prompt
-        assert ("Re-delivered after binding switch" in prompt) == (index == 0)
+    for event, sent, prompt in zip(event_ids[1:], pings[1:], prompts, strict=True):
+        assert f"Event: {event}," in prompt and sent["text"] in prompt
+        assert "Re-delivered after binding switch" not in prompt
         assert f'client_message_id "wake-{event}"' in prompt
 
     # A reply, a retry of the same reply, and an explicit no-reply completion.
@@ -323,3 +335,5 @@ async def handoff(
         "events"
     ] == []
     assert len(wakes()) == 2 and len(displacement_notices()) == 1
+    assert check_first_notices(harness) == [check_first]
+    assert mention_prompts(harness) == prompts

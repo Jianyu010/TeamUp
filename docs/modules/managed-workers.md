@@ -1,5 +1,7 @@
 # Worker launch on a local or remote Client
 
+The Server's record of how a member came in, which marks a background worker, is specified in [How a member came in](member-origin.md).
+
 This is the opt-in Client implementation for [#333](https://github.com/Jianyu010/TeamUp/issues/333).
 The owner runs a Client with a private policy. A designated member can then
 request one worker by creating an ordinary open task in the selected room.
@@ -80,8 +82,8 @@ cause an implicit switch to another tool, member or approval mode.
 ## Dispatch between Clients
 
 The lead and execution host may use different Clients on the same Server
-under one account on different physical devices. Each device runs one Client.
-The lead creates an ordinary unaddressed task
+under one account. This also covers two independent profiles on one
+machine. The lead creates an ordinary unaddressed task
 such as `[spawn:dsh@<receiver-member-uuid>] Review the parser`. A receiver
 is a room member on the **target** Client. Look up its exact member ID
 in the Server roster. Local titles without a target retain their meaning
@@ -89,8 +91,8 @@ only for a local grant. Targeted titles never fall back to a local launch.
 The native CLI, its workspace, credentials and session history stay on
 the target machine. Each Client communicates with the shared Server.
 
-The target owner can provision a dedicated static receiver in the device’s
-existing profile while its Client is stopped with `workers init-receiver`. With that profile running,
+The target owner can provision a dedicated static receiver on a stopped
+profile with `workers init-receiver`. With that profile running,
 `workers receive` registers the receiver, joins through ordinary admission
 and reads and acknowledges the Board. It reports the receiver ID even
 when it needs an invitation. This preparation confers no launch permission.
@@ -204,6 +206,39 @@ ignores older tasks, messages, Board instructions and other members' tasks.
 The Server's task creator, current binding and grant determine eligibility.
 A task cannot supply launch flags, an executable, native ID, workspace, grant
 or permission. The supervisor never changes the owner's installation defaults.
+
+### When the worker journal is locked at startup
+
+With `--worker-policy`, a SQLite busy or locked result while opening the
+journal delays workers only. The Client starts, writes one redacted line to
+stderr without paths or journal contents, and retries every two seconds.
+Rooms and other chats continue to work. Once the journal opens, the supervisor
+checks for leftover processes before it starts any worker or sends a saved
+answer. No Client restart is needed.
+
+The supervisor can read the end of the room's task history while it waits.
+As on a normal start, tasks through that initial scan are history. New launch
+requests after the scan wait for the journal and the usual permission checks.
+Worker mentions stay `waiting` without consuming their restore time. Interactive
+requests during the delay get the existing temporary `unavailable` error.
+
+While the worker history cannot be read, an approval with `owner_decision`
+returns `unavailable` and writes neither approval nor proof, `record_session_origin`
+and the list of origins return `unavailable` without contacting the Server, and
+the owner's `sessions` report carries `worker_history_unavailable: true`.
+Ordinary approvals, rooms and other chats continue, and the CLI still permits
+approval without proof.
+
+A damaged or unreadable journal that prevents initialization at the first
+attempt still stops a Client started with the option. A start that ends on a
+storage error other than a lock is unchanged: it ended this way before the
+claims and the lease replacement, and the person is told on stderr with the
+file's name and never its folder. If another storage error appears after a
+startup lock, the Client logs `journal_unavailable` once, leaves a damaged
+file unchanged and retries every 30 seconds with the same waiting rules
+until workers can resume without a restart.
+Without the option, a failed cleanup still logs one redacted diagnostic
+and the Client starts without workers.
 
 ## Workers inside the one normal Client (#993)
 
@@ -968,6 +1003,8 @@ Never launch a real worker for those steps or a second Client on the device.
   and use the standard event-specific reply key. Queue acceptance alone is
   distinct from a committed reply. A restart may resume a queued event only
   if dispatch to the model never started. A task remains open for the lead to review.
+  A mention that arrives before the worker is restored waits for it; see
+  [A mention that arrives before the worker is restored](#a-mention-that-arrives-before-the-worker-is-restored).
 - The supervisor rechecks the policy and bindings before acting. A lost
   binding, a closed task, an expired grant or an unexpected native ID stops
   further handoff. The operator can inspect redacted transitions on stderr.
@@ -1038,9 +1075,9 @@ the system gives numbers out again.
   permitted" to a signal. That is not a failure: the group is already empty.
 
 **The second check, when a Client starts again.** Before it accepts a new
-launch, a Client looks for a turn that an earlier run of the same installation
-left behind and stops it. This is a second safety net; the first one is the
-keeper.
+launch, the Client checks the profile’s journal for leftover process groups.
+It stops each group for which it has the proof below. The keeper provides
+the first line of protection.
 
 - The journal records, with the reserved task, the gate's process number, the
   number of its process group and its start time. They are the CLI's own,
@@ -1063,13 +1100,44 @@ keeper.
 - A turn that was interrupted is never run again, and it still counts against
   the launch budget.
 
+**Who may receive an interruption notice.** When reserving a task, the Client
+also saves three nullable text fields in the same `launches` row. It records
+the installation’s `harness_instance_id` in `install_id`, the room ID in
+`room_id` and the lead’s member ID in `lead_id` (the approved requester
+for a shared worker). The policy digest in `grant_id` still governs the
+launch budget.
+
+Before each send or retry, the installation, room and lead must all match
+the loaded policy, including the required consent for a shared worker.
+Only the loaded policy decides. A direct grant requires its lead to match
+`lead_id`, regardless of earlier consent or a quota change. For `ask` and
+`on_join`, consent must match the loaded digest. Even a quota change
+invalidates earlier consent. Without current consent the Client settles
+silently and writes one redacted line to stderr. The usual member and
+open-task checks still apply.
+If any ID is missing or differs, the Client sends nothing. It never infers
+the origin from a matching digest or fills in missing IDs from today’s policy.
+These checks govern only the notice. The process proof above applies to
+every entry, even when no notice is allowed.
+
+For an entry missing any of the three IDs, keep its record for the next
+start if stopping a proven group fails. Otherwise settle that entry locally
+after the process check. Clear the process record and reply link and mark its
+running replies `blocked` in one transaction. Write one redacted line to
+stderr. The launch still counts. A worker interrupted on a follow-up can answer new
+mentions after the usual checks. An interrupted first turn ends the worker. Keep a complete record for a different installation
+or room. In the same installation and room, a different lead means silent
+settlement. Complete records that reach the notice check follow normal
+settlement even if stopping the group failed.
+
 **What the lead sees.** A turn that was interrupted by the end of its Client
-sends no reply. The next Client of the same installation that finds the
+sends no reply. When the checks above pass, the next Client that finds the
 interrupted turn in its journal tells the lead in the room, as the worker's
 member: `TeamUp · the worker for task #N was interrupted when its Client
 stopped. This answer will not come.` The task stays open for the lead. The
 message names the task and nothing else: no path, no process number, no error
-text.
+text. Once the Client settles the interruption in the journal, starting it
+again sends no second notice.
 
 - *First turn, and the worker has its member:* the message goes out under the
   key the result would have had, `worker-<task>`, and mentions the lead, like a
@@ -1080,10 +1148,64 @@ text.
 - *No member yet,* for example during the identity probe: nobody can speak for
   the worker. Only a redacted line on stderr shows it.
 
-The same key also covers a Client that was killed after the answer was sent:
-if the Server already has a message under that key, nothing more is sent, and
-that is not an error. If the Server cannot be reached, the Client tries again
-later. The message goes out only if the usual checks still allow it: the
+**When the first turn ends with the Client ([#1095](https://github.com/Jianyu010/TeamUp/issues/1095)).**
+After checking for leftover processes, the supervisor never restores or repeats
+an ambiguous `starting` launch. A saved answer follows its own delivery rule.
+For a recorded first-turn process the interruption notice above is the only
+message. Without a process record the first answer may already be in the
+room. In that case the worker tells its lead once under `ended-<task>`:
+
+> TeamUp · the worker for task #N ended when its Client stopped. If its answer isn't above, it will not come. It can't answer further messages. Please create a new task.
+
+This separate message requires the same installation and policy, the worker's
+binding, current authority, and an open task with the worker as a participant.
+For a pre-keeper launch without origin fields, the exact grant and any required
+saved consent identify the requester, who must still be the task creator.
+This does not authorize an interruption notice for a process with missing
+origin fields. Without a member, only a redacted diagnostic is possible.
+
+After the notice is settled, the journal records the launch as `ended` and
+closes its queued and running replies in the same transaction. The task stays
+open and the launch still counts. The Client keeps the session only to mark
+waiting and later mentions `failed`, including after another restart. It never
+starts another turn or sends a separate refusal for those mentions.
+If permission is withdrawn or expires during the first turn, the supervisor
+records the launch as `ended` when it stops the worker and applies the same
+mention rule without sending a Client interruption notice.
+
+**Delivery limit.** A finished answer follows
+[its own rule](#a-finished-answer-is-delivered) and never leads to this notice.
+What remains is an answer that an older Client was sending without saving it.
+The Server may already have it, or the local queue may still hold the request
+without a receipt. A `conflict` on the same key does not distinguish those cases.
+The supervisor writes `interrupted_conflict` to stderr, sends nothing else
+and settles the interruption locally. The lead may receive neither the answer
+nor the notice. An unresolved request can block later messages from that
+worker in the same room even across reconnects. A new task with a different
+worker member has its own queue.
+A running mark without a process and without a saved answer comes from an older
+Client. It can precede launch or follow delivery, so at startup the Client retires these marks one task at a time, writes one
+neutral `running_without_process` line to stderr per task and sends no notice.
+
+An unexpected error while processing a notice leaves a redacted line on
+stderr. The supervisor settles that task and continues with the others.
+If it cannot record settlement, that task stays blocked until the next
+Client start. Other tasks still proceed.
+
+If the send cannot reach the Server or its outcome
+is unknown, the Client keeps the notice pending, rechecks authority and
+retries the same message under the same key. Later answers for that task
+wait for settlement. Retrying the notice never restarts the worker.
+With [step 1 of the room command contract](room-sync.md#durable-room-command-outcomes-1001),
+a failed prerequisite read before any possible send returns `unavailable`
+with state `temporary`. The queue keeps the notice and its place. The
+supervisor retries after rechecking authority, even after five such failures,
+without waiting for reconnect. An outage never counts toward the old
+five-block limit. Only a final block returns `command_blocked`. The
+supervisor stops retrying that notice, records a redacted reason and
+settles the task. The released slot allows later answers to proceed.
+
+The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
 and leaves a redacted line on stderr.
 
@@ -1093,7 +1215,7 @@ and leaves a redacted line on stderr.
   new session, stays outside this rule, as above.
 - A Client that is killed after the journal entry and before the CLI starts
   leaves at most the gate program, which ends by itself within 2 seconds. The
-  next Client finds the entry and tells the lead.
+  next Client finds the entry and checks whether it may notify the lead.
 - A Client and its keeper that are killed at the same moment after "go" leave
   the group running until a Client starts again, which then has a record to
   check. The 2 seconds do not hold there.
@@ -1105,23 +1227,351 @@ and leaves a redacted line on stderr.
 
 **Older journals and Clients, and going back.**
 
-| Journal written by | Client running | What happens |
-| --- | --- | --- |
-| an older Client | an older Client | as today: no keeper and no second check |
-| an older Client | a new Client | nothing to stop, because no record exists; the keeper and the interruption message work |
-| a new Client | an older Client | the older Client ignores the new record and stops no process |
-| a new Client | a new Client | the full rule |
+A new Client adds the three nullable identity columns to an existing journal.
+Earlier rows keep nulls. Older Clients can read the journal and ignore these
+columns. Rows they insert also have nulls.
 
-An older Server is unaffected: the rule is local to the Client. Going back is
-a Client downgrade. Nothing is stored outside the journal, no setting switches
-the rule off, and no existing behavior changes.
+| Journal entry | What happens on restart |
+| --- | --- |
+| Before the keeper, without a process record | There is no group to check. An unfinished first launch with a member gets the separate end message above when authorized. There is no process interruption notice. |
+| Process recorded with any ID missing | Check the process and settle silently as above, even under the same policy. |
+| All three IDs recorded | A new Client applies the rules above. An older Client follows its existing rules for process records and notices. |
 
-**Names for the code and the tests.** The journal's `launches` table gains three
-nullable columns, `pid`, `pgid` and `started`, written with the reserved task
-before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
+An older Server is unaffected. Downgrading the Client requires no journal
+conversion.
+
+**Names for the code and the tests.** The journal records `install_id`, `room_id`
+and `lead_id` at reservation and `pid`, `pgid` and `started` before "go".
+All six columns in `launches` are nullable. The keeper is a new module, `teamup_harnesses.keeper`, started by
 `teamup_harnesses.workers.run_turn` as `python -m teamup_harnesses.keeper`; the
 gate is the same module started with `--gate`. An older Client ignores the added
-columns, as the table above says.
+columns if it predates the keeper.
+
+The nullable `launches.reply_event` links a mention to the recorded process
+number and start time. An older entry missing any origin ID is settled
+without a notice after the process check, subject to the stop failure rule above.
+
+| Journal on return | Recovery |
+| --- | --- |
+| Process and link match | Report the linked answer. Retire other running marks with a redacted diagnostic. A Client from before #970 can leave such marks without recording a new process. |
+| Another process replaced the linked one | Disregard the stale answer. Report the sole remaining running answer, if any. Never guess among multiple answers. |
+| Process without a link | Use a single running reply, or the initial turn of a starting worker with no running replies. Retire ambiguous marks with a redacted diagnostic. |
+| No process | Retire stale running marks per task as described under Delivery limit. |
+
+The Client skips malformed records individually and logs a redacted
+diagnostic. A failed signal is never reported as a successful stop.
+
+### A finished answer is delivered
+
+A finished answer was lost if the Client ended while sending it, the
+connection broke, or the Server was away or the Board changed just as the turn
+ended ([#1003](https://github.com/Jianyu010/TeamUp/issues/1003)). Now the
+Client saves the answer first and repeats the same message until it is settled.
+The turn itself never runs again.
+
+**Save.** When a turn has its answer, one journal write saves the exact message
+with the lead and the time, clears the process record and, for a first turn,
+marks the worker `active`. Nothing is sent before that write. From then on the
+turn is finished: no interruption notice goes out for it. If the write fails,
+for example because the disk is full, the Client keeps the answer in memory and
+repeats the write every 30 seconds while it runs. Later mentions for this worker
+wait. Only if the Client ends before the write succeeds does the turn count as
+interrupted. The journal holds one saved answer per task. A later turn of the
+same task does not start until the first answer is settled, so two answers of
+one task are never in the journal at the same time.
+
+**Restart.** When the journal opens, even after a lock clears, the Client
+claims all validated worker sessions before it judges a saved answer or its
+failure notice. In the same step, the Client replaces any fallback lease
+loaded for a claimed session with the managed worker lease and removes the
+saved fallback. The saved leases are replaced all together or not at all: a
+step that fails leaves them as they were. Until the journal identifies which
+sessions belong to the supervisor, mentions for that installation stay
+`waiting` and cannot go to a fallback driver. Other installations continue
+as usual.
+
+Each worker can send without waiting for another worker's
+network checks. A session that is still being restored has not refused the
+answer. Only confirmed delivery or a final reason listed under *Give up*
+ends recovery.
+
+**Send.** Before every attempt the Client checks the policy and any required
+consent, the bindings, the worker's and the lead's membership and the open
+task, and acknowledges the current Board. Installation, room and lead must
+match as for an interruption notice. Then it sends the saved message
+under the usual key, `worker-<task>` or `wake-<event>`. If a check or the send
+gets no answer, or the outcome is unknown, the Client repeats all of it after 30
+seconds, also after a restart. The queue and the Server recognize the repeated
+request, so the lead gets the answer once. Later mentions for this worker wait
+until the answer is settled. Other workers continue.
+
+**Settle.** When the answer is confirmed, one write marks the turn as answered
+and deletes the text.
+
+**Give up.** The Client stops, deletes the text at once and writes one redacted
+line to stderr in these cases:
+
+| Reason | What the lead sees |
+| --- | --- |
+| The permission is withdrawn, the task is closed or the lead has left | Nothing |
+| The Server refuses the answer for good, the queue reports `can_retry: false` without a confirmation, seven days have passed since the turn ended, or an older Client ran a later turn for this worker | One message that mentions the lead: `TeamUp · the answer for task #N may not have arrived. Ask again if you don't see it.` |
+
+The message has its own key, `answer-<task>` for a first turn or
+`answer-<event>` for a mention, and follows the checks and retries of the
+interruption notice. If it cannot be delivered either, one redacted line on
+stderr names the task number, and the owner has to tell the lead. The worker can
+still answer later mentions.
+
+The queue gives the answer up first. Only then does one journal write delete the
+text and note, without it, that the message is due. If the queue reports that the
+answer was confirmed, the turn is settled instead and no message is due. If the
+Client ends in between, the next start finds the answer still in the journal,
+gives it up again and gets the same result. The note needs no time limit. A
+restart neither loses nor repeats the message.
+
+**Where the text is.** The answer lies in a table of its own in the worker
+journal, `<socket>.workers.sqlite3`, and while it is being sent also in the
+[room command queue](room-sync.md#giving-up-a-workers-answer-1003). Both files
+are private to the local account and overwrite deleted text (`secure_delete`).
+Another program with that account's rights can read them, including a worker
+([#1008](https://github.com/Jianyu010/TeamUp/issues/1008)). The text never
+appears in a log, on stderr or in a status. The lead's local notification store
+keeps a preview of the posted message, up to its first 140 characters, in
+`<socket>.notices.sqlite3` for as long as that notice exists; that file is
+private to the local account too and does not overwrite deleted text.
+
+- Every start of a Client with this rule deletes, in both files, the text of
+  settled answers and of answers older than seven days, with or without
+  `--worker-policy`. Without the option, an answer that is too old is given up
+  in the same order: the message stays due, and one line on stderr says so. The
+  next start with the option checks as usual and sends it. If the task is closed
+  by then, nothing is sent.
+- If a storage error interrupts startup cleanup, the Client stops that cleanup
+  pass, writes one redacted diagnostic to stderr and continues starting, with
+  or without `--worker-policy`. The error never counts as delivery. The journal
+  keeps unfinished entries for cleanup at the next start.
+- A Client started without `--worker-policy` has no permission to send. It
+  leaves younger answers in the journal for a later start with the option.
+- If no such Client starts again, nobody deletes the text. Copies of the profile
+  and the worker app's own history are not covered.
+
+**Older journals and going back.** At its first start with
+`--worker-policy`, a new Client adds the table to an existing journal, whatever
+its age. Without the option it leaves a journal that has no such table unchanged. An older Client ignores the table: it neither sends
+nor deletes the saved answer, and it treats a copy in the queue by its own rules.
+When a new Client returns, it continues with the saved answer as above, whatever
+mark the older Client left on that turn.
+
+**Limit.** An answer that is in the queue and was never sent can go out when the
+Client reconnects, before the supervisor has checked the permission again. The
+Server still checks the member.
+
+| Situation | What must be seen |
+| --- | --- |
+| The Client is killed while it sends an answer the Server never received | After the restart the lead has the answer once and no interruption notice. The next mention is answered. |
+| The same, but the Server had received it | Still exactly one answer and no notice. The next mention is answered. |
+| The connection breaks during the send and the Client keeps running | The lead gets the answer once, without a restart. |
+| The Server is away, or the Board changes, just as the turn ends | The lead gets the answer once. The turn ran once. |
+| Two restarts during an outage | One answer after the Server returns. A later mention waits and is then answered. |
+| The Client is killed before the answer is saved | The interruption notice as today, and no answer. |
+| The journal cannot be written when the turn ends, and can be again later | Nothing is sent before the write succeeds. Then the lead gets the answer once and no interruption notice. A later mention waits and is then answered. |
+| Before the next attempt the permission is withdrawn, the task is closed or the lead leaves | Nothing is sent, except under the limit above. The text is gone from both files and stderr has one line. |
+| The Client is killed while it gives an answer up, after the queue and before the journal write | After the restart the Client never sends the answer, and the lead gets the message above once. The lead may already have the answer if it reached the Server without a confirmation. If the Client has the confirmation, there is no message. |
+| The Server refuses for good, the queue cannot repeat the send, or seven days have passed | The lead gets the message above once, also across a restart. The text is gone from both files. The next mention is answered. |
+| The Client starts once without `--worker-policy` | Nothing is sent, except under the limit above. A younger answer is kept and delivered once at the next start with the option. |
+| The Client starts without `--worker-policy` after the seven days, and later with the option | At the first start the text is deleted from both files, nothing is sent and stderr has one line. At the later start the lead gets the message above once, or nothing if the task is closed by then. |
+| A journal from v0.5.3 is updated, a Client is killed while sending, v0.5.3 opens the files, and the new Client returns | The table exists, and v0.5.3 starts normally. The answer arrives once. If v0.5.3 ran a later turn, the lead gets the message above instead. |
+
+### A mention that arrives before the worker is restored
+
+The Client delivers waiting mentions as soon as it connects, while the
+supervisor is still taking its workers back. In
+[#1041](https://github.com/Jianyu010/TeamUp/issues/1041) a mention that came
+first found no active worker, was refused and was recorded as `failed`. That
+state is final, so nothing tried again when the worker was back a moment later.
+Only background workers are affected; a chat a person opened keeps its existing
+states.
+
+**Not restored yet is not a refusal.** While the journal still holds the worker
+and the Client has not finished its attempt to take it back, the mention waits.
+The Client records it as `waiting`, never as `failed`, and offers it again as
+soon as the worker is restored. It is then delivered once, and the mentions for
+one worker are delivered in the order they arrived. A waiting mention keeps its
+place among that worker's mentions, holds no dispatch slot and no room-command
+slot, and never holds up a mention for another session.
+
+**A real refusal stays final.** A mention is refused as today when there is no
+permission, the follow-up limit is reached, the notice is of the wrong kind, or
+the journal records the worker as ended: the state is `failed`, nothing new goes
+to the lead, and the next mention is judged on its own. A real refusal is
+decided without waiting.
+
+**How long a mention waits.** The wait ends with the first of these.
+
+- The worker is restored: the mention starts it, once.
+- The mention is refused for a real reason: it is final, and nothing is sent to
+  the lead.
+- The worker's task has ended: the mention gets a final state.
+- The Client has given the worker up: the mention gets a final state. It gives
+  a worker up when the record is invalid, the policy no longer allows it, or
+  the controller's or the worker's binding, membership or account proof no
+  longer matches the record.
+- The wait has lasted 30 minutes: the mention gets a final state.
+
+The 30 minutes count only while this Client runs and is connected to the
+Server. A Client start begins them anew, and at a start the attempt to restore
+the worker comes first: a mention read before the worker is back waits for that
+attempt. Only the first restore call of a start is protected from the deadline,
+while it runs and until it has an outcome, and that call may run for at most
+five minutes. A first call that succeeds late, within those five minutes, still
+starts the mention once, without a notice. When the five minutes pass without an
+outcome, and after every temporary error, the protection ends: the connected
+time between the retries counts toward the 30 minutes, and the Client checks
+the limit before it starts the next retry. When the limit is reached, the
+mention gets its final state and one notice, if the policy, the member and the
+open task still allow it. Nothing starts for that mention later, even if the
+worker comes back, and mentions that arrive after that are judged on their own.
+A mention can wait through several Client runs, and each run gives it the full
+limit. A Client that is not running, or not connected, decides nothing and
+consumes none of the limit.
+
+**What the requesting lead sees.** While the mention waits, the lead sees
+nothing. When it is delivered, the lead finds the worker's answer under
+`wake-<event>` as today. When the wait ends with a final state, the Client tells
+the lead in the room, as the worker's member, under the same key and mentioning
+the lead like a result: `TeamUp · the worker for task #N will not answer this
+mention.` The message names the task and nothing else. It takes the answer's
+place, so the Server records the mention as handled and the mention can never
+start a turn later. A mention refused for a real reason while it waits gets no
+such message: the refusal stays silent, as today, and nothing goes to the lead.
+
+The notice follows the same delivery limit as the interruption notice. A send
+that cannot reach the Server, or whose outcome is unknown, is retried under the
+same key after rechecking authority; later answers for that task wait for
+settlement, and retrying never restarts the worker. A definitive block ends the
+retries, records a redacted reason and frees later answers for that task. No
+notice goes out under another key.
+
+The message goes out only if the usual checks still allow it: the policy, the
+member and the open task. If they do not, the Client sends nothing, leaves a
+redacted line on stderr and keeps the final state locally. A task that has ended
+is such a case. A refused notice is never replaced by a message under another
+key. The final state does not depend on the notice: a mention that got it is
+never offered again, whether or not the lead was told.
+
+**A mention the worker has already taken.** The journal's record for the task
+and event is the proof that the worker took a mention, and it is written before
+the turn starts. A mention with such a record never starts a second turn, and
+the Client never writes a second record for it. After a Client crash the record
+decides. A mention whose turn never started resumes once, as today. A mention
+whose turn was running when the Client ended stays interrupted, counts against
+the budget and is reported to the lead under `wake-<event>`. An answered
+mention is done.
+
+**When the Server is away as a turn begins ([#1057](https://github.com/Jianyu010/TeamUp/issues/1057)).**
+A worker can have taken a mention and still be waiting to start its turn.
+Before starting the CLI, the Client confirms the worker's permission, the
+open task and the mention with the Server. If a check gets no answer, the
+mention keeps its place as `queued`. This includes a binding the Client cannot
+confirm during an outage. On every retry the Client starts all checks again,
+including the policy, consent where required, bindings, room, lead, Board,
+task and original mention. No earlier answer authorizes the turn. Nothing
+starts until the whole check succeeds. Later mentions for this worker wait
+in order. Other workers continue.
+
+The same 30-minute limit above applies. The clock starts with the turn's own
+first check that gets no answer. Waiting behind another turn doesn't count.
+Only time connected to the Server counts. A missing answer while connected
+consumes that time. A disconnect
+pauses the clock. A retry does not reset it. At the limit the Client makes
+the turn final before attempting the same unanswered-mention notice under
+`wake-<event>`, with the same authority checks and delivery limits.
+If the queue reports an unknown outcome with `can_retry: false`, a pre-start
+check ends the turn immediately as at the limit (including an admitted first
+turn), and a notice with that outcome ends its retries and frees later turns.
+A real
+refusal, withdrawn permission, a finished task or an ended worker stops the
+wait immediately and silently. Client shutdown stops the wait immediately
+too. A new Client may resume a still-queued turn once after fresh checks,
+with the clock starting anew.
+
+**The first task turn ([#1062](https://github.com/Jianyu010/TeamUp/issues/1062)).**
+After session approval, the Client records the launch as `queued` and clears
+the probe's process record in one transaction. Registration, room join,
+reading and acknowledging the current Board, and task join are the first
+checks of this turn. They share its 30-minute clock. A new Client may resume
+this queued turn once under the same restart rule. An ambiguous `starting`
+row never suffices. Mentions wait behind the first turn, including after
+restart. Never repeat the probe or approval. Keep one worker, one member
+and one budget slot for the request.
+
+Recheck permission before each retry. Repeat the unanswered call itself
+with the same credential and keys, even when its effect is visible, to
+release its place in the [queue](room-sync.md). Never restore a removed
+member. A real refusal ends the launch immediately except for the existing
+authorized invitation path after a confirmed `forbidden` on room join.
+Its reason goes only to stderr.
+Silence cannot trigger an invitation.
+
+At the limit a worker is admitted only if every one of these calls has been
+answered: it has a member identity, belongs to the room, has acknowledged
+the current Board and participates in the task. An effect that is visible
+without its answer doesn't count.
+The task stays open. Record the outcome before reporting it.
+
+- **Admitted.** The launch becomes `active`. Subject to the usual checks,
+  the worker mentions the requesting lead under `worker-<task>` with
+  `TeamUp · the worker for task #N could not start its first turn.`
+  The first turn stays closed. Later mentions may start their own turns.
+- **Never admitted.** The launch ends permanently as `blocked`. Show the
+  owner the task number and a redacted reason on stderr. If authorized,
+  the original controller posts `TeamUp · the worker for task #N could not launch. No answer will come.`
+  once under `worker-<task>` and mentions the requesting lead unless it is
+  that lead. A lead's own post [wakes nobody](client-server-v1.md#transactions-and-errors).
+  In that case or if delivery cannot be confirmed, direct the owner to
+  tell the lead's session.
+
+If the Client's queue reports that an unanswered call can no longer be repeated, the launch ends at once like a worker that was never admitted.
+If the Board changes while a task join is unanswered, the controller reports
+the failed launch immediately under the same rule.
+
+**When retries stop.** The Client commits the gate's process identity
+and the turn's start together, before it sends "go". For a mention this
+transaction links the event and changes `replies` from `queued` to `running`.
+For the first task turn it changes the queued launch to the existing
+`starting` state with its process record. From that commit onward the turn
+can never start again, even if the Client stops before "go". The gate still
+waits at most two seconds. A failed or late save or a broken "go" pipe
+follows the launch failure rules above and never triggers a Server retry.
+A finished answer that cannot be sent follows
+[its own rule](#a-finished-answer-is-delivered).
+
+**After a Client crash.** A mention that was waiting is still waiting: the local
+state and the Server's unprocessed mention both survive, the next Client
+attempts to restore the worker before it offers the mention, and the 30 minutes
+begin anew. A mention the journal records is taken, as above.
+
+For a managed worker's mention the journal record comes first and the delivery
+state after it, and the attempt mark is not written for this kind of session. A
+Client that ends before the journal record leaves the mention `waiting`: the
+worker never got it, and it is offered again. A Client that ends after the
+journal record and before the delivery state leaves the mention `waiting` too,
+and it is offered again. The journal has one record for each task and event, so
+nothing starts twice, and the record decides the delivery state: a record that
+is queued, running or answered means the worker took the mention, and a record
+whose turn was interrupted leaves the mention final. What an older version left
+as `submitting` or `unknown` stays closed, as today, so nothing old starts by
+surprise.
+
+**Mentions an older version recorded as `failed`.** They stay `failed`. The
+update migrates nothing and a final state is never offered again, so nothing old
+starts by surprise. A mention an older version left undecided was not refused
+and follows this rule like any other waiting mention.
+
+**Older Clients.** The Server and journal schema are unchanged. Older Clients
+do not resume a first launch in the new `queued` state. An older
+Client keeps its behavior and can still refuse a mention that arrives before its
+worker is restored; it treats a `waiting` mention as it did before.
 
 ### Simple use cases
 
@@ -1132,28 +1582,94 @@ Each line says what must be seen. The tests come from these.
 | A turn ends normally, with an error, by cancellation or by timeout | as today: the group is stopped, the CLI is reaped, and the turn does not wait for a writer that left the group |
 | The Client is killed with `SIGKILL` while a turn runs | the whole process group of the CLI ends within 2 seconds, without starting the Client again |
 | The same, and the CLI has already ended while a child stays in its group | that child ends within 2 seconds as well |
-| The Client starts again after such a kill | no process of the old turn is left; the interrupted turn is not run again; the lead finds the interruption message in the room; the launch still counts against the budget |
+| The Client starts again after such a kill and the notice checks pass | no process of the old turn is left; the interrupted turn is not run again; the lead finds the interruption message in the room; the launch still counts against the budget |
 | A new Client finds a journal entry whose process number now belongs to another process | nothing is stopped; a redacted line is on stderr |
 | Several turns run at once and the Client is killed | every group ends within 2 seconds; no other turn's pipe keeps a keeper waiting |
 | A signal goes to the Client's whole process group | the keeper survives; the CLI's group ends within 2 seconds |
 | The gate becomes the CLI | the process number, the process group and the start time are the same before and after; the CLI holds only its stdin, stdout and stderr |
 | The keeper is killed before the record | the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; the turn is not run again by itself |
 | The Client is killed before the record | the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; the turn is not run again by itself |
-| The journal write fails | no "go" is given; the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; a redacted line is on stderr |
+| The journal write fails | The gate receives no "go" and ends by itself within 2 seconds. The CLI never runs. Nothing else is stopped. A redacted line appears on stderr. The lead receives neither a reply nor an interruption notice. The task stays open. |
+| The journal write succeeds after the gate’s 2 seconds have elapsed | The gate does not wait longer. The Client sends no "go" to an ended keeper. The CLI never runs. The turn fails with `Worker turn was not started` instead of `BrokenPipeError`. The Client clears the process record, counts the launch and writes one redacted line to stderr. That line contains the fixed text `Worker turn was not started` and no private details. If writing "go" fails because the gate has already ended, the same outcome and stderr text apply. As for a failed write, the lead receives neither a reply nor an interruption notice. The task stays open. |
 | The keeper is killed after the record | the turn ends as failed; the Client stops the CLI's group with the recorded proof, or the gate ends by itself if "go" had not been given |
 | A journal entry from an earlier policy, or from a launch that never became active | the same proof is required; nothing is stopped without it |
-| First turn interrupted, and the worker has its member | the lead finds a message under `worker-<task>` that mentions the lead |
-| A later turn interrupted while it answered a mention | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
+| An origin ID is missing and cleanup succeeds | Settle without a notice. The worker can answer a new authorized mention. |
+| An origin ID is missing and stopping a proven group fails | Keep the record for the next start. Send nothing. |
+| The loaded policy requires consent and only the quota changed | Settle without a notice and write one redacted line to stderr. |
+| First turn interrupted, and the notice checks pass | the lead finds a message under `worker-<task>` that mentions the lead |
+| A later turn interrupted while it answered a mention, and the notice checks pass | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
 | A turn interrupted before the worker has a member | nothing is sent; a redacted line is on stderr |
 | The Client was killed after the answer was sent | nothing more is sent, and that is not an error |
 | The Server cannot be reached when the message should go out | the Client tries again later |
-| A new journal read by an older Client | the older Client ignores the new record; nothing is stopped |
+| A new journal read by an older Client | the older Client ignores the added identity columns and can still read its usual fields |
 | A child that left the group on purpose | it keeps running, as today |
-| An older journal | nothing is stopped; everything else works as before |
+| A journal from before the keeper | there is no process record to act on |
 | The same situations on Linux | the same answers and the same 2 seconds |
+| A mention arrives while the Client is taking the worker back | the mention is not refused, and the worker's answer appears in the room once |
+| Two mentions arrive before the worker is restored | the older one is answered first and the newer one after it, each exactly once |
+| A mention waits for one worker while other sessions receive mentions | the other sessions' mentions are delivered without waiting for it |
+| A mention waits while the Server is away | it keeps waiting, and none of the 30 minutes pass while the Client is not connected |
+| The Client was stopped, a mention arrived, and the Client starts again | the Client attempts to restore the worker first, the mention is delivered once, and the 30 minutes begin anew |
+| The first restore call of a start succeeds late, within its own five minutes | the mention is delivered once and the lead finds no notice |
+| A real refusal is found while a mention waits: no permission, limit reached, wrong kind, worker ended | the mention is final, the lead receives no message, and the next mention is judged on its own |
+| Temporary errors repeat while the Client is connected until the 30 minutes are reached | the lead finds one message under `wake-<event>` that names the task and says the mention will not be answered, and nothing starts for that mention later |
+| The Client has given the worker up while the policy, the member and the open task still allow a message | the same message, and the mention is never offered again |
+| The worker's task has ended while a mention waits | nothing is sent to the room, the mention is final, and a redacted line is on stderr |
+| The policy or the member no longer allows the message | nothing is sent, the mention is final, and a redacted line is on stderr |
+| The final message cannot reach the Server, or its outcome is unknown | the Client rechecks authority and retries the same message under the same key; nothing goes out under another key; the mention stays final |
+| The final message is blocked for good | the Client stops retrying, writes a redacted reason to stderr and lets later answers for that task proceed; no alternate key and no worker restart |
+| The worker took a mention and the Client ends before the turn starts | the mention resumes once and is never run a second time |
+| The worker took a mention, its turn was running, the Client ends and the notice checks pass | The turn still counts against the budget. The Client never replays the mention. The lead finds the interruption message under `wake-<event>` |
+| The Client ends before the journal records the mention | the mention is still `waiting`, the worker never got it, and it is offered again |
+| The Client ends after the journal record and before the delivery state | the mention is still `waiting` and is offered again, and the journal's one record for the task and event means nothing starts twice |
+| A mention is offered again while the record's turn is running | the record decides: the mention counts as taken, and no second turn starts |
+| A mention an older version left as `submitting` or `unknown` | it stays closed, as today, and nothing old starts |
+| A mention an older version recorded as `failed` | it stays `failed` and nothing starts for it after the update |
+| A mention an older version left undecided | it waits like any other waiting mention and is delivered once when the worker is restored |
+| An older Client reads the state | it behaves as before and can still refuse a mention that arrives before its worker is restored |
 
 Use a trusted, dedicated workspace and OS account. Native tools run with the
 local user's rights and their own permission settings. A separate HOME is
 configuration isolation, not an OS sandbox. Model replies are shared with
 the entire selected room. Never enable this for a room or workspace whose
 contents the owner would not authorize the harness to process.
+
+### Restart examples for an interrupted turn
+
+- Only the quota of a direct grant changed. The same installation, room and lead still qualify,
+  the worker has its member and the task is open. The lead gets one notice.
+  After settlement, a further restart sends nothing.
+- The installation differs, or the same installation loads a different room
+  or lead. No notice goes to either room or lead. A proven group is still
+  stopped. An unproven group is left alone.
+- A Client reads an older entry without an installation ID. Even if the policy
+  digest matches, it settles the entry silently after successful cleanup.
+  After a downgrade the older Client can
+  still read the journal. On upgrade, entries inserted during the
+  downgrade lack IDs and follow the same silent settlement rule.
+
+### Examples of a turn waiting to start
+
+- The Server goes away during a single mention's checks or as the second
+  mention reaches the front. On return the worker answers each once, in order.
+  Another worker can answer throughout.
+- A retry finds a new lead, a closed task or withdrawn permission. The
+  old turn ends without a prompt or notice to either lead.
+- An hour offline uses none of the limit. Thirty connected minutes without
+  confirmation end the turn. If authorized, the lead gets one notice under
+  the answer's key. A later recovery cannot start that turn.
+- The Client stops after queueing the first turn or while a mention is queued. The next
+  Client rechecks and starts the waiting turn once. If the process record
+  already committed, it never starts the turn again.
+- A save finishes after the gate expires. The CLI never runs and the fixed
+  diagnostic is logged. No startup retry or extra notice follows.
+
+### Registration and admission examples
+
+- A public or invite-only room loses each reply in turn. Repeating the
+  original calls leaves one member, one worker and one answer.
+- A restart during registration or task join resumes the same queued turn.
+- A private room's first refusal is lost and the queue rules out retry.
+  The controller reports failure immediately. No invitation follows.
+- A removed member stays out even after an invitation. A finished task
+  ends the wait in silence.

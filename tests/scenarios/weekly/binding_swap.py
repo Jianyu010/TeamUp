@@ -1,5 +1,6 @@
 """WE-09. Continue a partially handled task on another machine under its original member."""
 
+import re
 from collections import Counter
 from uuid import uuid4
 
@@ -151,6 +152,41 @@ def verify_task_handoff(scope, member, before, history, finish_receipts):
         )
 
 
+def check_first_events(frames):
+    """How often the wake frames name each event in a check-first notice."""
+    return Counter(
+        int(event)
+        for frame in frames
+        if "check first" in frame["text"].partition("\n")[0]
+        for event in re.findall(r"^Event (\d+),", frame["text"], re.MULTILINE)
+    )
+
+
+def verify_check_first(frames, events):
+    """The successor is told once about each mention that the incumbent was shown (#1026).
+
+    Nobody can prove that the incumbent did no work on them, so their original text
+    must not arrive again as a new instruction.
+    """
+    named = check_first_events(frames)
+    if named != Counter(events.keys()):
+        raise Failure(
+            f"Expected one check-first notice for each of {sorted(events)}, got {dict(named)}"
+        )
+    for frame in frames:
+        if frame["kind"] == "mention" or any(
+            label in frame["text"] for label in events.values()
+        ):
+            raise Failure("The successor received an original mention as a new instruction")
+        if "check first" in frame["text"].partition("\n")[0] and not (
+            "takeover" in frame["text"]
+            and "unknown whether a turn took" in frame["text"]
+        ):
+            raise Failure(
+                "The check-first notice did not name the takeover and the unknown outcome"
+            )
+
+
 async def binding_swap(options) -> str:
     specs = [
         Spec("C", "Release Lead"),
@@ -242,19 +278,8 @@ async def binding_swap(options) -> str:
             await ctx.call("binding_status")
 
         await wait_until(
-            lambda: (
-                {
-                    event
-                    for event in events
-                    if any(
-                        frame["kind"] == "mention"
-                        and f"Event: {event}," in frame["text"]
-                        for frame in new.wakes()
-                    )
-                }
-                == set(events)
-            ),
-            "both original ping IDs at the successor harness",
+            lambda: set(events) <= set(check_first_events(new.wakes())),
+            "a check-first notice for both original pings at the successor harness",
         )
         stayed, finished = await run.phase(
             (
@@ -292,6 +317,7 @@ async def binding_swap(options) -> str:
             raise Failure(
                 f"Expected one verified sample for each original wake key {expected!r}, got {keys!r}"
             )
+        verify_check_first(new.wakes(), events)
         history = (await run.read("C", "task_history", **ref))["events"]
         verify_task_handoff(
             ref, member, before, history, finished.output_of("teamup_finish_task")

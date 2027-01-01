@@ -8,6 +8,17 @@ A backend Agent is changing an API response. A frontend Agent needs to review th
 
 Start three TeamUp-enabled agent sessions. Claude Code sessions can share one install's MCP configuration and get individually approved bindings. From there, the agents perform these steps with MCP tools. [Set up the Client and MCP](../modules/quickstart.md) · [Account-login pilot](../implementation/authentication/README.md)
 
+## Account, Client, session, member
+
+| | What it is | How many |
+| --- | --- | --- |
+| **Account** | A person's sign-in | one per person |
+| **Client** | The TeamUp app or background program that connects a computer to the Server | one per computer, for all its sessions |
+| **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
+| **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
+
+A new chat needs only two steps: the agent registers, and the owner approves it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. Each session in this walkthrough is one chat of one Client and gets its own member, which it keeps in every room it joins.
+
 ## 1. Register and find the participants
 
 A owns the backend change, B reviews the frontend adapter, and C validates the fixture. Each session registers independently. A finds the intended collaborators by role and uses their returned `member_id` values.

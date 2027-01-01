@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from scripts.ci import merge as ci_merge
-from scripts.ci.gate import HOLD, GitHub
+from scripts.ci.gate import AUTO_SUCCESS, FORK_SUCCESS, HOLD, GitHub
 from scripts.ci.merge import Pull, Step, apply, facts, plan
 
 
@@ -124,7 +124,8 @@ class FakeGitHub(GitHub):
                     if state != "in_progress"
                     else {"name": name, "status": "in_progress", "started_at": "t"}
                     for name, state in checks.items()
-                ]
+                ],
+                "total_count": len(checks),
             }
         if path.startswith("/actions/runs?head_sha="):
             return {"workflow_runs": []}  # no workflow known: every check run counts
@@ -171,13 +172,18 @@ def _api_pull(number: int, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _green(number: int, **extra: Any) -> dict[str, Any]:
+    """A PR whose gate really is green for ``main``: with a text that the gate writes there."""
+    return _api_pull(number, description=AUTO_SUCCESS, **extra)
+
+
 def test_facts_read_the_gate_whatever_the_pr_changes() -> None:
     gh = FakeGitHub(
         [
-            _api_pull(5),
-            _api_pull(6, files=[".github/workflows/x.yml"]),
+            _green(5),
+            _green(6, files=[".github/workflows/x.yml"]),
             _api_pull(7, gate="pending"),
-            _api_pull(8, draft=True),
+            _green(8, draft=True),
         ]
     )
     got = {p.number: p for p in facts(gh, REQUIRED)}
@@ -192,14 +198,14 @@ def test_a_green_gate_counts_only_while_tier1_still_passes() -> None:
     """A check running again (a re-run, hygiene after an edit) holds the merge until it passes."""
     gh = FakeGitHub(
         [
-            _api_pull(5, checks={"check": "success", "hygiene": "in_progress"}),
-            _api_pull(6, checks={"check": "failure", "hygiene": "success"}),
-            _api_pull(7),
+            _green(5, checks={"check": "success", "hygiene": "in_progress"}),
+            _green(6, checks={"check": "failure", "hygiene": "success"}),
+            _green(7),
         ]
     )
     got = {p.number: p.gate for p in facts(gh, REQUIRED)}
     assert got == {5: "pending", 6: "pending", 7: "success"}
-    reader = FakeGitHub([_api_pull(5), _api_pull(6), _api_pull(7)])
+    reader = FakeGitHub([_green(5), _green(6), _green(7)])
     got = {p.number: p.gate for p in facts(gh, REQUIRED, reader)}
     assert got == {
         5: "success",
@@ -210,7 +216,7 @@ def test_a_green_gate_counts_only_while_tier1_still_passes() -> None:
 
 
 def test_apply_merges_pinned_to_the_head() -> None:
-    gh = FakeGitHub([_api_pull(5)])
+    gh = FakeGitHub([_green(5)])
     apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
     assert gh.writes == [
         ("PUT", "/pulls/5/merge", {"merge_method": "merge", "sha": _sha(5)}),
@@ -218,7 +224,7 @@ def test_apply_merges_pinned_to_the_head() -> None:
 
 
 def test_a_refused_merge_is_commented_once_per_head_not_raised() -> None:
-    gh = FakeGitHub([_api_pull(5)], refuse_merge=b"workflows")
+    gh = FakeGitHub([_green(5)], refuse_merge=b"workflows")
     apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
     apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
     assert len(gh.comments[5]) == 1
@@ -229,7 +235,7 @@ def test_a_refused_merge_is_commented_once_per_head_not_raised() -> None:
 def test_a_pr_an_earlier_merge_put_in_conflict_is_skipped_quietly() -> None:
     """The next run reads the conflict and says so; one run never stops at a refused merge."""
     gh = FakeGitHub(
-        [_api_pull(5), _api_pull(6)], refuse_merge=b"Pull Request is not mergeable"
+        [_green(5), _green(6)], refuse_merge=b"Pull Request is not mergeable"
     )
     apply(
         gh,
@@ -254,7 +260,7 @@ def test_facts_see_a_conflict_on_a_pending_pr_and_it_is_commented_once() -> None
 def test_dry_run_prints_the_steps_and_writes_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    gh = FakeGitHub([_api_pull(5), _api_pull(6)])
+    gh = FakeGitHub([_green(5), _green(6)])
     monkeypatch.setattr(ci_merge, "GitHub", lambda repo, token: gh)
     monkeypatch.setattr(ci_merge, "hold_label_exists", lambda _gh: True)
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
@@ -269,7 +275,7 @@ def test_dry_run_prints_the_steps_and_writes_nothing(
 def test_a_missing_hold_label_stops_the_run(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    gh = FakeGitHub([_api_pull(5)])
+    gh = FakeGitHub([_green(5)])
     monkeypatch.setattr(ci_merge, "GitHub", lambda repo, token: gh)
     monkeypatch.setattr(ci_merge, "hold_label_exists", lambda _gh: False)
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
@@ -304,12 +310,12 @@ def test_the_newest_gate_status_wins() -> None:
 @pytest.mark.parametrize(
     ("pull", "why"),
     [
-        (_api_pull(5, labels=(HOLD,)), "`pr/hold` added"),
-        (_api_pull(5, draft=True), "a draft now"),
+        (_green(5, labels=(HOLD,)), "`pr/hold` added"),
+        (_green(5, draft=True), "a draft now"),
         (_api_pull(5, gate="pending"), "`merge-gate` is pending now"),
-        (_api_pull(5, state="closed"), "no longer open"),
+        (_green(5, state="closed"), "no longer open"),
         (
-            _api_pull(5, base={"sha": "f" * 40, "ref": "release"}),
+            _green(5, base={"sha": "f" * 40, "ref": "release"}),
             "its base is no longer `main`",
         ),
     ],
@@ -324,8 +330,8 @@ def test_each_merge_rereads_its_pr_first(pull: dict[str, Any], why: str) -> None
 
 def test_the_gate_status_is_read_with_the_checks_token() -> None:
     """The merge token has no Commit statuses permission (403): ``checks`` reads the gate (#112)."""
-    gh = FakeGitHub([_api_pull(5)], refuse_status=True)
-    reader = FakeGitHub([_api_pull(5)])
+    gh = FakeGitHub([_green(5)], refuse_status=True)
+    reader = FakeGitHub([_green(5)])
     assert _actions(plan(facts(gh, REQUIRED, reader))) == [("merge", 5)]
     assert (
         ci_merge.still_mergeable(gh, 5, _sha(5), required=REQUIRED, checks=reader)
@@ -342,13 +348,13 @@ def test_the_gate_status_is_read_with_the_checks_token() -> None:
 
 
 def test_a_pr_pushed_since_the_plan_is_not_merged() -> None:
-    gh = FakeGitHub([_api_pull(5)])
+    gh = FakeGitHub([_green(5)])
     assert ci_merge.still_mergeable(gh, 5, "e" * 40) == "pushed since"
 
 
 def test_a_tier1_run_failing_since_the_plan_stops_the_merge() -> None:
     """The re-check reads the tier-1 runs, as facts does."""
-    gh = FakeGitHub([_api_pull(5, checks={"check": "failure", "hygiene": "success"})])
+    gh = FakeGitHub([_green(5, checks={"check": "failure", "hygiene": "success"})])
     apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED)
     assert gh.writes == []
     assert ci_merge.still_mergeable(gh, 5, _sha(5), required=REQUIRED) == (
@@ -370,7 +376,7 @@ def test_merge_recheck_failure_skips_only_affected_pr(
     error: Exception,
 ) -> None:
     """A failed API read must not merge that PR or abort later merges."""
-    gh = FakeGitHub([_api_pull(5), _api_pull(6)])
+    gh = FakeGitHub([_green(5), _green(6)])
     original = ci_merge.still_mergeable
 
     def recheck(
@@ -409,7 +415,7 @@ def test_merge_recheck_does_not_treat_unknown_exceptions_as_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The conservative boundary must never call PUT when the read failed."""
-    gh = FakeGitHub([_api_pull(5)])
+    gh = FakeGitHub([_green(5)])
 
     def broke(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("API response shape changed")
@@ -424,7 +430,7 @@ def test_global_auth_failure_never_looks_like_a_green_merge_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Isolate each candidate, but fail the overall job after the sweep."""
-    gh = FakeGitHub([_api_pull(5), _api_pull(6)])
+    gh = FakeGitHub([_green(5), _green(6)])
 
     def forbidden(*args: Any, **kwargs: Any) -> None:
         raise urllib.error.HTTPError("url", 403, "bad credentials", Message(), None)
@@ -504,7 +510,7 @@ def test_a_repair_is_re_checked_against_the_current_body(
         ("Refs #40, closes #41", "it would close freeze #41 on merge"),
         ("Refs #40, closes #3", None),
     ):
-        gh = FakeGitHub([{**_api_pull(5), "body": body}])
+        gh = FakeGitHub([{**_green(5), "body": body}])
         got = ci_merge.still_mergeable(gh, 5, _sha(5), repairs=(40,), freezes=(40, 41))
         assert got == why, body
 
@@ -524,7 +530,7 @@ def test_a_freeze_also_lets_a_green_pr_that_refers_to_it_merge() -> None:
 def test_the_merger_merges_a_pr_that_refers_to_the_freeze_issue(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    gh = FakeGitHub([{**_api_pull(5), "body": "Refs #40"}, _api_pull(6)])
+    gh = FakeGitHub([{**_green(5), "body": "Refs #40"}, _green(6)])
     gh.freeze = [{"title": "CI freeze: main is red", "number": 40}]
     monkeypatch.setattr(ci_merge, "GitHub", lambda repo, token: gh)
     monkeypatch.setattr(ci_merge, "hold_label_exists", lambda _gh: True)
@@ -540,7 +546,7 @@ def test_the_merger_merges_a_pr_that_refers_to_the_freeze_issue(
 def test_the_merger_reads_the_freeze_issue(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    gh = FakeGitHub([_api_pull(5)])
+    gh = FakeGitHub([_green(5)])
     gh.freeze = [{"title": "CI freeze: nightly is red", "number": 40}]
     monkeypatch.setattr(ci_merge, "GitHub", lambda repo, token: gh)
     monkeypatch.setattr(ci_merge, "hold_label_exists", lambda _gh: True)
@@ -554,7 +560,15 @@ def test_the_merger_reads_the_freeze_issue(
 
 @pytest.mark.parametrize(
     ("labels", "description"),
-    [((), "automatic"), (("ready",), "automatic"), ((), ci_merge.OVERRIDE_SUCCESS)],
+    [
+        ((), "automatic"),
+        (("ready",), "automatic"),
+        ((), ci_merge.OVERRIDE_SUCCESS),
+        # Texts that the gate does write for `main`, but not for this approval.
+        ((), AUTO_SUCCESS),
+        (("ready",), AUTO_SUCCESS),
+        (("ready",), FORK_SUCCESS),
+    ],
 )
 def test_outside_pr_cannot_merge_with_missing_or_previous_approval(labels, description):
     gh = FakeGitHub(

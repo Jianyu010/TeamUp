@@ -37,6 +37,7 @@ from test_contract import (
 from test_direct_messages import dm_send, open_dm
 
 from tests._env import PROCESS_START_TIMEOUT
+from tests._same_account import answered_no
 
 OLD = "2020-01-01T00:00:00Z"
 OLD_FRACTIONAL = "2020-01-01T00:00:00.123456Z"
@@ -166,12 +167,12 @@ def test_expire_due_batches_compare_true_utc_and_keep_counters(tmp_path, monkeyp
 
     page = collaboration.history(token, room_id, 0, 50)
     assert page == {
-        "messages": [third],
+        "messages": answered_no(third),
         "expired_through_message_id": second["message_id"],
         "history_truncated": True,
     }
     # The watermark is per room: a never-pruned room keeps the legacy shape.
-    assert collaboration.history(token, other_id, 0, 50) == {"messages": [other]}
+    assert collaboration.history(token, other_id, 0, 50) == {"messages": answered_no(other)}
 
     # Unknown timestamps never expire.
     expire_in_sqlite(db_path, {third["message_id"]: None})
@@ -247,7 +248,7 @@ def test_retention_startup_pass_empties_expired_rooms(tmp_path):
         # A normal acknowledgment leaves the transcript intact.
         assert post(client, "target", f"/inbox/{acked_event}/ack").status_code == 200
         assert get(client, "sender", f"{room_path}/messages").json() == {
-            "messages": [first, second]
+            "messages": answered_no(first, second)
         }
         assert set(get(client, "sender", f"{room_path}/search?q=needle").json()) == {
             "matches"
@@ -369,7 +370,7 @@ def test_v3_upgrade_prunes_timestamps_and_keeps_null_times(tmp_path):
         wait_for(
             lambda: get(client, "old", f"{room_path}/messages").json()
             == {
-                "messages": [survivor],
+                "messages": answered_no(survivor),
                 "expired_through_message_id": 42,
                 "history_truncated": True,
             },
@@ -387,7 +388,7 @@ def test_v3_upgrade_prunes_timestamps_and_keeps_null_times(tmp_path):
         assert sent["message_id"] == 43
         assert_utc_timestamp(sent["created_at"])
         assert get(client, "old", f"{room_path}/messages").json() == {
-            "messages": [survivor],
+            "messages": answered_no(survivor),
             "expired_through_message_id": 42,
             "history_truncated": True,
         }
@@ -542,7 +543,7 @@ def test_retention_metadata_follows_policy_floor_and_pagination(tmp_path):
         wait_for(
             lambda: get(client, "sender", f"{retained}/messages").json()
             == {
-                "messages": [third],
+                "messages": answered_no(third),
                 "expired_through_message_id": watermark,
                 "history_truncated": True,
             },
@@ -557,7 +558,7 @@ def test_retention_metadata_follows_policy_floor_and_pagination(tmp_path):
         assert get(
             client, "sender", f"{retained}/messages?after={watermark}"
         ).json() == {
-            "messages": [third],
+            "messages": answered_no(third),
             "expired_through_message_id": watermark,
             "history_truncated": False,
         }
@@ -581,18 +582,18 @@ def test_retention_metadata_follows_policy_floor_and_pagination(tmp_path):
         assert get(
             client, "sender", f"{retained}/messages?limit=2&before={2**70}"
         ).json() == {
-            "messages": [third],
+            "messages": answered_no(third),
             "expired_through_message_id": watermark,
             "history_truncated": True,
         }
         # The since_joining floor merges above the expired join boundary.
         assert get(client, "target", f"{limited}/messages").json() == {
-            "messages": [kept],
+            "messages": answered_no(kept),
             "expired_through_message_id": lost["message_id"],
             "history_truncated": False,
         }
         assert get(client, "sender", f"{limited}/messages").json() == {
-            "messages": [kept],
+            "messages": answered_no(kept),
             "expired_through_message_id": lost["message_id"],
             "history_truncated": True,
         }
@@ -629,7 +630,7 @@ def test_retention_metadata_follows_policy_floor_and_pagination(tmp_path):
         }
         # A never-pruned room keeps the exact legacy wrappers.
         assert get(client, "sender", f"{never}/messages").json() == {
-            "messages": [fresh]
+            "messages": answered_no(fresh)
         }
         assert get(client, "sender", f"{never}/search?q=fresh").json() == {
             "matches": [
@@ -666,10 +667,10 @@ def test_legacy_retention_flags_preserve_both_chat_families(tmp_path):
     ) as (client, _):
         old = "2020-01-01T00:00:00Z"
         assert get(client, "sender", f"{room_path}/messages").json() == {
-            "messages": [{**room_message, "created_at": old}],
+            "messages": answered_no({**room_message, "created_at": old}),
         }
         assert get(client, "sender", f"/dms/{dm_id}/messages").json() == {
-            "messages": [{**dm_message, "created_at": old}],
+            "messages": answered_no({**dm_message, "created_at": old}),
         }
         assert get(client, "target", "/inbox").json()["events"][0]["event_id"] == room_event["event_id"]
 

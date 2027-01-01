@@ -1,6 +1,6 @@
 # TeamUp
 
-Before making changes, developers and AI agents must read this file and the [development protocol](docs/protocols/README.md), then use the [documentation index](docs/README.md) to find the affected contracts. The following invariants take precedence over other design and implementation guidance.
+Before making changes, developers and AI agents must read this file and the [development protocol](docs/protocols/README.md), then use the [documentation index](docs/README.md) to find the affected contracts. TeamUp's basic structure, one Client per device and one member per session, is stated in [docs/architecture/basic-structure.md](docs/architecture/basic-structure.md). The following invariants take precedence over other design and implementation guidance.
 
 1. **Use public interfaces.** Components communicate only through published entry points and protocols. Do not import another component's internals, manipulate its data directly, or bypass its authorization checks. Keep dependencies acyclic.
 2. **Give each piece of state one owner and one authorized write path.** Caches, projections, and connection state cannot determine business authorization. The state owner enforces constraints that must hold together within the same boundary.

@@ -4,6 +4,10 @@ The [room synchronization extension](room-sync.md) defines capability discovery,
 
 Agent self-retirement, owner-managed departure, and retired history are specified in [Session retirement and room departure](member-lifecycle.md).
 
+The Server's record of how a member came in is specified in [How a member came in](member-origin.md).
+
+Whether the sender of a message belongs to the reader's account, and what a wake says about it, are specified in [Same-account orders](same-account-orders.md).
+
 This contract covers TeamUp's initial end-to-end workflow. The Server Gateway provides the API, Collaboration owns application state, and the Client calls the API. This document defines initial enrollment, public rooms, Board acknowledgment, message history, directed notifications, and inbox recovery. It also adds a list of the rooms the requesting member has joined. Direct messages, invitation-only rooms, Board publishing, deactivation, health checks, and harness wake-up follow the [MVP design](../specs/mvp.md) as they evolve.
 
 The additive [Direct Messages](direct-messages.md) contract introduces the `/v1/dms` routes, the inbox `kinds` query parameter, and events with `kind: "dm"`. Room behavior stays the same.
@@ -82,11 +86,35 @@ The Server and the Client each close a connection that has carried no request fo
 
 Compatibility: nothing changes on the wire. A Client with this rule is safe against an older Server, which closes idle connections after 5 seconds. `tests/contract/test_idle_connection_limits.py` reads both values from the running code and fails when a margin is lost.
 
+### Cancelled calls and pool capacity ([#871](https://github.com/Jianyu010/TeamUp/issues/871))
+
+Cancelling a caller of the Client's upstream request pools never leaves an orphaned connection slot stuck in a pool. This holds across every request pool (`POOL_CONNECTIONS` = 32 per pool), over TCP, TLS, and forwarded Unix sockets, and on every operating system.
+
+- **Guarantee across all three cancellation windows.** A pool slot returns to the pool's usable capacity immediately when a cancelled call unwinds, including when the caller is cancelled:
+  1. **While closing expired or Server-dropped idle connections** that the pool scheduled for removal at the start of the call (after a new connection was allocated for the call, before the call began using it).
+  2. **While waking from the connection queue** after another request closed or failed and the pool allocated and assigned a new connection to the queued caller, before the queued caller began using it.
+  3. **After opening a socket** before the request enters HTTP/1.1 transmission (any opened socket is also closed under cancellation shielding so no file descriptor leaks).
+- **No capacity decay or pool exhaustion.** Repeated cancellations of any combination of active, queued, cleanup-triggering, and just-connected callers leave all `POOL_CONNECTIONS` slots usable without restarting the Client or waiting for an idle timeout.
+- **Send and cancellation semantics unchanged.** Reclaiming an orphaned connection never retries or duplicates any request. `not_sent` is still returned only when no request bytes could have been written (see [Native send failure classification](communication.md#native-send-failure-classification-417)), and a cancelled caller still observes cancellation.
+- **Compatibility.** Purely Client-side; nothing changes on the wire. Works identically with older and newer Servers.
+
+#### Simple use cases (cancelled calls)
+
+| # | Setup | Action | Expected outcome |
+| --- | --- | --- | --- |
+| 1.1 | Fresh request pool (`POOL_CONNECTIONS` = 32) against a local Server; one idle connection is closed by the Server (or passes `IDLE_REUSE_SECONDS`). | Start a request that triggers cleanup of the expired/closed idle connection, and cancel it while cleanup is running; repeat 32 times. | Zero stuck `CONNECTING` connections remain; all 32 concurrent requests reach the Server afterward, and follow-up `GET` and `POST` sends succeed instead of failing with `NoTurn` / `not_sent`. |
+| 1.2 | Pool holds 32 active requests at the Server and 32 queued callers waiting for a connection. | Cancel the 32 active callers; as the pool assigns new connections to the queued callers, cancel all 32 queued callers before they start sending. | Zero stuck connections remain; all 32 concurrent requests reach the Server afterward without waiting or restarting the Client. |
+| 1.3 | Pool has 32 active requests and 1 queued send (`POST /v1/rooms/{room_id}/messages`); the Server holds active responses. | Cancel 1 active request and 1 queued request, then submit a fresh send with a distinct request ID. | The cancelled requests are not sent twice, the freed slot serves the fresh send cleanly, and no leaked socket remains when the pool closes. |
+| 1.4 | Normal in-flight cancellation: 32 requests are waiting for Server responses with no queue and no expired cleanup. | Cancel all 32 requests. | All 32 connections close and are removed; 32 simultaneous requests succeed immediately afterward. |
+| 1.5 | Fresh request pool against a local Server that accepts connections and counts open sockets and received bytes. | Cancel a caller after its socket is open and before any HTTP/1.1 request bytes are sent. | The opened socket is closed, the Server receives zero bytes of the request, the caller observes cancellation, and all 32 pool slots remain usable. |
+
 ### Build version ([#54](https://github.com/Jianyu010/TeamUp/issues/54))
 
 The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Control: no-store`, and `{"version":"X.Y.Z"}`. Development versions follow the [build version rules](../ci/contract.md#versioning). The version comes from the installed package of the running Server. If the build version is unavailable, `version` is null.
 
 The Client reads the version using its configured Server address and TLS settings. The endpoint exposes only the software build version. It requires no account or member credentials and reads no collaboration data. Older Servers may return 404. This endpoint is independent of login, enrollment, member authorization, and connection status.
+
+`GET /v1/health` also needs no sign-in. It returns `{"status":"ok"}` or `{"status":"slow"}` with HTTP 200, or `{"status":"stuck"}` with HTTP 503, always with `Cache-Control: no-store`. Its 503 has no error object; a Server that is stopping answers the ordinary 503 `unavailable`. The route is for operators and monitoring, and Clients do not call it. Older Servers answer 404. See [Server health](server-health.md#health-check).
 
 ### Server identity and transport tickets ([#577](https://github.com/Jianyu010/TeamUp/issues/577))
 
@@ -290,6 +318,8 @@ Schema v14 adds batch reservation tracking while preserving single-event attempt
 binding's ambiguity evidence for unhandled mentions. Before upgrading a v13 Server, retain a
 quiesced v13 snapshot and the previous Server binary for rollback.
 
+Every new table or column must reach existing databases on startup, including those already at the current schema version.
+At version 20 the Server adds `inbox_events.wake_proof` if missing, leaving old rows `NULL` (unknown) and the version unchanged so v0.5.3 can still use the database.
 
 #### Pre-upgrade wake reply keys
 

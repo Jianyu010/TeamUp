@@ -108,6 +108,7 @@ _SERVER_SEND_REJECTIONS = frozenset({
     "invalid_mention",
     "invalid_peer",
     "invalid_request",
+    "invitation_token_retired",
     "member_identity_changed",
     "member_retired",
     "membership_changed",
@@ -143,12 +144,11 @@ def _send_status_error(response, *, member_auth):
                 "not_registered", "This binding has not registered with TeamUp"
             )
         return outcome_unknown()
+    reason = refusal_reason(error.get("reason"))
+    if reason == "stale_board_version" and (status != 409 or code != "conflict"):
+        reason = None
     return ClientError(
-        code,
-        ERROR_MESSAGES.get(code, "Server rejected the request"),
-        reason=refusal_reason(
-            error.get("reason") if isinstance(error, dict) else None
-        ),
+        code, ERROR_MESSAGES.get(code, "Server rejected the request"), reason=reason
     )
 
 
@@ -326,12 +326,30 @@ class _Connection(httpcore.AsyncHTTPConnection):
     def __init__(self, *, check=None, **options):
         self._network = _Network(check)
         self._to_close = False
+        self._abandoned = False
         super().__init__(network_backend=self._network, **options)
+
+    def is_closed(self):
+        return self._abandoned or super().is_closed()
 
     def has_expired(self):
         # The pool closes every connection for which this is true.
         self._to_close = self._to_close or super().has_expired()
         return self._to_close
+
+    def _reclaim_orphan(self):
+        """Reclaim a connection no longer assigned to any request (#871)."""
+        if self._connection is None and self._network.stream is None:
+            self._abandoned = True
+        else:
+            self._to_close = True
+
+    async def aclose(self):
+        self._abandoned = True
+        if self._connection is not None:
+            await super().aclose()
+        elif self._network.stream is not None:
+            await self._network.stream.aclose()
 
     async def handle_async_request(self, request):
         if self.has_expired():
@@ -377,6 +395,26 @@ class _Pool(httpcore.AsyncConnectionPool):
 
     def create_connection(self, origin):
         return _Connection(origin=origin, **self._connection_options)
+
+    def _assign_requests_to_connections(self):
+        # httpcore 1.0.9 leaves a newly created connection in self._connections if its
+        # assigned caller is cancelled before entering handle_async_request (or before
+        # AsyncHTTP11Connection moves out of NEW). Reclaim any unclosed, non-idle
+        # connection that no active or queued request owns (#871).
+        assigned = {
+            request.connection
+            for request in self._requests
+            if request.connection is not None
+        }
+        for connection in self._connections:
+            if (
+                isinstance(connection, _Connection)
+                and not connection.is_closed()
+                and not connection.is_idle()
+                and connection not in assigned
+            ):
+                connection._reclaim_orphan()
+        return super()._assign_requests_to_connections()
 
 
 @contextmanager
@@ -733,7 +771,10 @@ class Upstream:
         if response.status_code != 200:
             if send:
                 raise _send_status_error(response, member_auth=member_auth)
-            raise _status_error(response, member_auth=member_auth)
+            error = _status_error(response, member_auth=member_auth)
+            if method == "POST" and path == "/account/members":
+                error.http_status = response.status_code
+            raise error
         try:
             result = decode_json(response.content)
         except (ValueError, RecursionError):

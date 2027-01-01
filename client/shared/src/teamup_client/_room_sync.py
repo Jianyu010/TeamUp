@@ -742,7 +742,7 @@ class RoomSync:
             and pending.request is not None
             and pending.request["kind"] not in {"join_room", "leave_room"}
         ):
-            self._store.block_command(pending.operation_id, redact=True)
+            self._store.block_command(pending.operation_id, redact=True, reason="membership_changed")
 
     def access_error(
         self,
@@ -763,6 +763,7 @@ class RoomSync:
                 self._store.invalidate_commands(
                     *_identity(access.binding),
                     room_id=access.room_id,
+                    reason="membership_changed" if error.code == "membership_changed" else "access_lost",
                     membership_id=membership_id
                     if error.code == "membership_changed"
                     else None,
@@ -813,6 +814,15 @@ class RoomSync:
             or not is_integer(version, 1)
         ):
             raise unavailable()
+        # Only invalidate the operation selected before the read. A delayed
+        # refresh must not touch new work from a different generation.
+        pending = access.pending
+        if pending and pending.request:
+            if pending.generation != generation:
+                self._store.block_command(pending.operation_id, redact=True, reason="server_restored")
+            elif (pending.membership_id and pending.membership_id != membership
+                  and pending.request["kind"] not in {"join_room", "accept_invitation", "leave_room"}):
+                self._store.block_command(pending.operation_id, redact=True, reason="membership_changed")
         if not is_integer(selected.get("acked_board_version"), version, version):
             raise ClientError(
                 "board_ack_required",
@@ -826,8 +836,8 @@ class RoomSync:
             profile, account, member, room, keep=scope
         ):
             if (
-                previous.server_generation == generation
-                and previous.membership_id != membership
+                previous.server_generation != generation
+                or previous.membership_id != membership
             ):
                 self._store.invalidate_commands(
                     profile,
@@ -835,6 +845,8 @@ class RoomSync:
                     member,
                     room_id=room,
                     membership_id=previous.membership_id,
+                    generation=previous.server_generation,
+                    reason="server_restored" if previous.server_generation != generation else "membership_changed",
                 )
         self._validated[key] = RoomHistoryScope(scope, view.revision, version, access.binding)
         self._task_writes_seen[key] = task_writes

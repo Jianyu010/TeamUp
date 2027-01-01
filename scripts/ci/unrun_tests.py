@@ -496,6 +496,14 @@ def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
         if runner is None:
             continue
         before = words[:runner]
+        # The Linux nightly supervisor runs the command after -- unchanged.
+        # Recognize only this invocation, never an arbitrary Python module.
+        if before == [
+            "python3", "-E", "-s", "-m", "scripts.ci.limited_step",
+            "--limit", "2040", "--out", "results/nightly/step.json", "--",
+            "uv", "run", "--no-sync",
+        ]:
+            before = before[-3:]
         if "install" in before:
             continue
         if any(word not in LAUNCHERS and not word.startswith("-") for word in before):

@@ -10,6 +10,7 @@ Read [AGENTS.md](../AGENTS.md) and the [development protocol](protocols/README.m
 | --- | --- |
 | [Development protocol](protocols/README.md) | Repository-wide development rules, contract changes, and acceptance evidence |
 | [Architecture](architecture/README.md) | System and subsystem boundaries, deployment and component diagrams, development layout, and technology stack |
+| [Basic structure](architecture/basic-structure.md) | The seven structural rules of TeamUp, who enforces each one, and what is not enforced yet |
 | [Module contracts](modules/README.md) | Component interfaces, interaction sequences, and harness integration checks |
 | [Server backup and recovery](modules/server-backup.md) | Operational snapshots, permissions, and restore verification |
 | [Implementation](implementation/authentication/README.md) | Implementation sequences for sign-in, agent registration, SSE, and account deactivation |
