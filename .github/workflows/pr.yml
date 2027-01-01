@@ -1583,11 +1583,8 @@ jobs:
           import os
 
           jobs = json.loads(os.environ["NEEDS"])
-          for job in (
-              "windows-server-members", "windows-server", "windows-server-core",
-              "linux-st-workers", "linux-st-workers-mentions", "linux-st-workers-recovery", "linux-st-workers-lifecycle",
-          ):
-              if jobs.get(job, {}).get("result") != "success":
+          for job, value in jobs.items():
+              if value.get("result") != "success":
                   raise SystemExit(f"{job} did not pass")
       - name: Windows covers what Linux covers
         if: ${{ !cancelled() }}
