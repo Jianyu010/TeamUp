@@ -9,8 +9,13 @@ The three stops end the Client's own process at a chosen step of a worker's star
 the Server answered the registration, right after the journal saved the member and its epoch, and
 right after the owner's set_wake returned. Where the permission is set before the save, the second
 stop ends the Client after both steps and the third between them. Where the save comes first, the
-second ends it between the save and the permission. The case of the set_wake that fails once
-stages a saved member without the permission while the Client keeps running.
+second ends it between the save and the permission.
+
+The other two cases refuse the worker's permission with a trigger in the Client's own notice
+store. One lets the Client run on, so that the supervisor asks again. The other ends the Client
+while the journal holds the member and the permission is missing, which is the state the repair
+can be in; a Client that sets the permission before it saves cannot reach that state, and the
+case is skipped there.
 """
 
 import asyncio
@@ -29,7 +34,7 @@ import pytest
 from teamup_client._config import owner_key
 from teamup_client.ipc import call
 from test_loop import client_is_ready, wait_for_start
-from test_member_origin_approval import _Relay, posix_workers, worker_desk  # noqa: F401 - the fixture
+from test_member_origin_approval import posix_workers
 from test_worker_client_loss import (
     client,
     held,
@@ -44,10 +49,6 @@ from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 lab = _lab_fixture
-
-ENROLL = ("POST", "/v1/account/members")
-HOOK = {"lab": None, "enrolled": None, "failed_once": None}
-_forward = _Relay._forward
 
 _STOPS = '''
 import importlib.abc
@@ -171,10 +172,22 @@ def notices_path(lab):
 
 
 def launch(lab):
-    """(session, member, epoch, room, state) of the one launch, as the Client's journal has it."""
+    """The one launch of the journal: its session, member, epoch, room and state."""
     found = _rows(journal_path(lab), "SELECT session, member, epoch, room_id, state FROM launches")
     assert len(found) == 1, found
-    return found[0]
+    return SimpleNamespace(session=found[0][0], member=found[0][1], epoch=found[0][2],
+                           room=found[0][3], state=found[0][4])
+
+
+def wait_for_launch(lab):
+    """The supervisor's journal holds the one launch with its session."""
+    wait_until(lambda: len(_rows(journal_path(lab), "SELECT 1 FROM launches WHERE session IS NOT NULL")) == 1, 30)
+    return launch(lab)
+
+
+def saved(lab):
+    """Whether the journal holds the member and its epoch."""
+    return bool(_rows(journal_path(lab), "SELECT 1 FROM launches WHERE member IS NOT NULL AND epoch IS NOT NULL"))
 
 
 def members_of(lab, session):
@@ -189,11 +202,8 @@ def members_of(lab, session):
 
 def permitted(lab):
     """Whether the Client's own store holds the worker's permission: the lead is its sender."""
-    try:
-        return bool(_rows(notices_path(lab), "SELECT 1 FROM member_wake_permissions WHERE instr(senders, ?) > 0",
-                          (lab.leader,)))
-    except sqlite3.Error:
-        return False
+    return bool(_rows(notices_path(lab), "SELECT 1 FROM member_wake_permissions WHERE instr(senders, ?) > 0",
+                      (lab.leader,)))
 
 
 def permission(lab):
@@ -229,28 +239,16 @@ def allow_the_permission(lab):
         db.commit()
 
 
-def _hooked(self):
-    if HOOK["lab"] is not None and (self.command, self.path.partition("?")[0]) == ENROLL:
-        # The Server registers the worker now: from here on its permission fails.
-        lab, HOOK["lab"], HOOK["enrolled"] = HOOK["lab"], None, time.monotonic()
-        refuse_the_permission(lab)
-    return _forward(self)
-
-
-# The class binds its methods to the function at creation, so each one is replaced.
-for _name in ("do_GET", "do_POST", "do_PATCH", "do_PUT", "do_DELETE"):
-    setattr(_Relay, _name, _hooked)
-
-
 def assert_one_member_with_the_permission_and_a_first_turn(lab):
     home = lab.root / "dsh"
     wait_until(lambda: any("FIRST" in m["text"] for m in messages(lab)))
-    wait_until(lambda: launch(lab)[4] == "active")  # the launch is settled after its turn
-    session, member, epoch, room, state = launch(lab)
-    assert len(members_of(lab, session)) == 1, "the worker has not exactly one member"
-    assert permission(lab) == ([room], [lab.leader]), "the wake permission is not there"
+    wait_until(lambda: launch(lab).state == "active")  # the launch is settled after its turn
+    started = launch(lab)
+    assert len(members_of(lab, started.session)) == 1, "the worker has not exactly one member"
+    assert permission(lab) == ([started.room], [lab.leader]), "the wake permission is not there"
     assert turns(home) == 2, "the first turn did not run"
-    assert epoch is not None and state == "active", "the journal does not hold the started worker"
+    assert started.epoch is not None and started.state == "active", "the journal does not hold the started worker"
+    assert sum("FIRST" in m["text"] for m in messages(lab)) == 1, "the first turn ran more than once"
 
 
 @posix_workers
@@ -262,12 +260,12 @@ def test_a_client_that_ends_during_the_start_leaves_one_member_and_runs_the_firs
         lab.create("dsh")
         assert proc.wait(timeout=30) == -signal.SIGKILL, "the Client was not ended at its point"
         # Where the Client ended: the Server has the member in every case.
-        session, member, epoch, room, state = launch(lab)
-        assert len(members_of(lab, session)) == 1, "the Server did not register the member"
+        started = launch(lab)
+        assert len(members_of(lab, started.session)) == 1, "the Server did not register the member"
         if point == "after register":
-            assert member is None and not permitted(lab), "the Client ended after more than the register"
+            assert started.member is None and not permitted(lab), "the Client ended after more than the register"
         elif point == "after saving":
-            assert member is not None and epoch is not None, "the Client ended before the save"
+            assert started.member is not None and started.epoch is not None, "the Client ended before the save"
         else:
             assert permitted(lab), "the Client ended before set_wake"
     with client(lab, "after"):
@@ -275,32 +273,77 @@ def test_a_client_that_ends_during_the_start_leaves_one_member_and_runs_the_firs
 
 
 @posix_workers
-def test_a_set_wake_that_fails_once_ends_with_one_member_and_runs_the_first_turn(worker_desk):  # noqa: F811
+def test_a_client_that_ends_after_the_save_and_before_the_permission_runs_the_first_turn_once(lab):
+    """The state of the repair: the journal holds the member and its epoch, and the permission is
+    missing. The next Client sets it and runs the first turn once.
+
+    A Client that sets the permission before it saves cannot reach that state: the case is skipped
+    there, and the three stops above cover such a Client.
+    """
+    home = lab.root / "dsh"
+    (home / "hold").write_text("0")
+    with client(lab, "before") as proc:
+        refuse_the_permission(lab)
+        lab.create("dsh")
+        session = wait_for_launch(lab).session
+        registered_at, refused = None, True
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if saved(lab) and not permitted(lab):
+                break
+            if saved(lab) and permitted(lab):
+                allow_the_permission(lab)
+                pytest.skip("this Client sets the permission before it saves: the state of this case cannot be reached")
+            if launch(lab).state == "active" and not saved(lab):
+                # The worker started while its member was refused and never saved.
+                allow_the_permission(lab)
+                pytest.skip("this Client starts the worker without saving its member while the permission is "
+                            "refused: it sets the permission before it saves, so the state of this case cannot "
+                            "be reached")
+            if registered_at is None and members_of(lab, session):
+                registered_at = time.monotonic()
+            if refused and registered_at is not None and time.monotonic() - registered_at > 1.2:
+                # The first attempt was refused and the supervisor asks again two seconds after
+                # its failure: from here on the permission is written, if this Client saves after it.
+                allow_the_permission(lab)
+                refused = False
+            time.sleep(0.01)
+        else:
+            allow_the_permission(lab)
+            pytest.fail("the journal never held the member")
+        proc.kill()
+        assert proc.wait(timeout=30) == -signal.SIGKILL
+        assert not permitted(lab), "the permission was written before the Client ended"
+    allow_the_permission(lab)
+    with client(lab, "after"):
+        assert_one_member_with_the_permission_and_a_first_turn(lab)
+
+
+@posix_workers
+def test_a_set_wake_that_fails_once_ends_with_one_member_and_runs_the_first_turn(lab):
     """The Client keeps running. The first write of the worker's permission fails; the supervisor
     asks again, and the worker starts with exactly one member."""
-    lab = worker_desk.lab
     home = lab.root / "dsh"
     (home / "hold").write_text("0")
     with client(lab, "before"):
-        HOOK["lab"], HOOK["enrolled"] = lab, None
+        refuse_the_permission(lab)
         lab.create("dsh")
-        wait_until(lambda: HOOK["enrolled"] is not None, 30)
+        session = wait_for_launch(lab).session
+        wait_until(lambda: members_of(lab, session), 30)
         # The first attempt follows the registration at once, and the supervisor waits two seconds
         # before it asks again: the refusal ends between the two.
-        while time.monotonic() - HOOK["enrolled"] < 1.5:
-            time.sleep(0.05)
-        HOOK["failed_once"] = not permitted(lab)
+        time.sleep(1.2)
+        failed_once = not permitted(lab)
         allow_the_permission(lab)
-        assert HOOK["failed_once"], "the staging did not fail the first set_wake"
+        assert failed_once, "the staging did not fail the first set_wake"
         assert_one_member_with_the_permission_and_a_first_turn(lab)
 
 
 @posix_workers
 @pytest.mark.parametrize("turn", ["has ended", "is running"])
-def test_a_worker_whose_first_turn_started_keeps_a_permission_the_owner_changed(worker_desk, turn):  # noqa: F811
+def test_a_worker_whose_first_turn_started_keeps_a_permission_the_owner_changed(lab, turn):
     """The guard: the owner takes the worker's wake permission away after the first turn started,
     and the next Client does not give it back."""
-    lab = worker_desk.lab
     home = lab.root / "dsh"
     (home / "hold").write_text("0" if turn == "has ended" else "2")
     with client(lab, "before") as proc:
@@ -309,11 +352,11 @@ def test_a_worker_whose_first_turn_started_keeps_a_permission_the_owner_changed(
             wait_until(lambda: any("FIRST" in m["text"] for m in messages(lab)))
         else:
             held(home)
-        session, member, epoch, room, state = launch(lab)
-        assert permission(lab) == ([room], [lab.leader]), "the worker started without its permission"
-        owner_call(lab, "set_wake", harness_instance_id="workers", session_key=session, rooms=[], senders=[])
+        started = launch(lab)
+        assert permission(lab) == ([started.room], [lab.leader]), "the worker started without its permission"
+        owner_call(lab, "set_wake", harness_instance_id="workers", session_key=started.session, rooms=[], senders=[])
         assert permission(lab) == ([], []), "the owner's change did not arrive"
         kill_client(proc, [home])
     with client(lab, "after"):
         assert permission(lab) == ([], []), "the next Client gave the permission back"
-        assert launch(lab)[1] == member, "the journal names another member"
+        assert launch(lab).member == started.member, "the journal names another member"
