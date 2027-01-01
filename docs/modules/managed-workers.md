@@ -504,9 +504,16 @@ line to stderr in these cases:
 
 The message has its own key, `answer-<task>` for a first turn or
 `answer-<event>` for a mention, and follows the checks and retries of the
-interruption notice. The journal remembers, without the answer's text, that the
-message is due, so a restart neither loses nor repeats it. The worker can still
-answer later mentions.
+interruption notice. If it cannot be delivered either, one redacted line on
+stderr names the task number, and the owner has to tell the lead. The worker can
+still answer later mentions.
+
+The queue gives the answer up first. Only then does one journal write delete the
+text and note, without it, that the message is due. If the queue reports that the
+answer was confirmed, the turn is settled instead and no message is due. If the
+Client ends in between, the next start finds the answer still in the journal,
+gives it up again and gets the same result. The note needs no time limit. A
+restart neither loses nor repeats the message.
 
 **Where the text is.** The answer lies in a table of its own in the worker
 journal, `<socket>.workers.sqlite3`, and while it is being sent also in the
@@ -518,7 +525,10 @@ appears in a log, on stderr or in a status.
 
 - Every start of a Client with this rule deletes, in both files, the text of
   settled answers and of answers older than seven days, with or without
-  `--worker-policy`.
+  `--worker-policy`. Without the option, an answer that is too old is given up
+  in the same order: the message stays due, and one line on stderr says so. The
+  next start with the option checks as usual and sends it. If the task is closed
+  by then, nothing is sent.
 - A Client started without `--worker-policy` has no permission to send. It
   leaves younger answers in the journal for a later start with the option.
 - If no such Client starts again, nobody deletes the text. Copies of the profile
@@ -543,9 +553,11 @@ Server still checks the member.
 | Two restarts during an outage | One answer after the Server returns. A later mention waits and is then answered. |
 | The Client is killed before the answer is saved | The interruption notice as today, and no answer. |
 | The journal cannot be written when the turn ends, and can be again later | Nothing is sent before the write succeeds. Then the lead gets the answer once and no interruption notice. A later mention waits and is then answered. |
-| Before the next attempt the permission is withdrawn, the task is closed or the lead leaves | Nothing is sent. The text is gone from both files and stderr has one line. |
+| Before the next attempt the permission is withdrawn, the task is closed or the lead leaves | Nothing is sent, except under the limit above. The text is gone from both files and stderr has one line. |
+| The Client is killed while it gives an answer up, after the queue and before the journal write | After the restart the lead gets the message above once, and never the answer as well. If the Server had confirmed the answer, there is no message. |
 | The Server refuses for good, the queue cannot repeat the send, or seven days have passed | The lead gets the message above once, also across a restart. The text is gone from both files. The next mention is answered. |
-| The Client starts once without `--worker-policy` | Nothing is sent. A younger answer is kept and delivered once at the next start with the option. An answer older than seven days is deleted. |
+| The Client starts once without `--worker-policy` | Nothing is sent, except under the limit above. A younger answer is kept and delivered once at the next start with the option. |
+| The Client starts without `--worker-policy` after the seven days, and later with the option | At the first start the text is deleted from both files, nothing is sent and stderr has one line. At the later start the lead gets the message above once, or nothing if the task is closed by then. |
 | A journal from v0.5.3 is updated, a Client is killed while sending, v0.5.3 opens the files, and the new Client returns | The table exists, and v0.5.3 starts normally. The answer arrives once. If v0.5.3 ran a later turn, the lead gets the message above instead. |
 
 ### A mention that arrives before the worker is restored

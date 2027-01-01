@@ -146,7 +146,7 @@ For a worker's answer the supervisor acknowledges the current Board before every
 
 ### Giving up a worker's answer (#1003)
 
-The queue offers the supervisor one internal call, which no session tool or Server operation exposes. It names one message by its member, room and key, and it affects nothing else. The queue deletes the text of that message, frees its place and never sends it again. The key stays used. It waits for a send that is under way. If the message is confirmed by then, the call changes nothing and reports the confirmation, so the answer counts as delivered. Otherwise a message that may have been sent stays `unknown` and one that was never sent becomes `refused`, both with `can_retry: false`. A key the queue does not know is no error. The call also works without a connection and without a worker policy, because deleting private text needs no permission to send.
+The queue offers the supervisor one internal call, which no session tool or Server operation exposes. It names one message by its member, room and key, and it affects nothing else. The queue deletes the text of that message, frees its place and never sends it again. The key stays used. It waits for a send that is under way. If the message is confirmed by then, the call changes nothing and reports the confirmation, so the answer counts as delivered. Otherwise a message that may have been sent stays `unknown` and one that was never sent becomes `refused`, both with `can_retry: false`. A key the queue does not know is no error, and a repeated call gives the same result. The call also works without a connection and without a worker policy, because deleting private text needs no permission to send.
 
 ### One reason for each invalidation
 
