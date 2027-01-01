@@ -151,7 +151,7 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | Case | Code | The last line |
 | --- | --- | --- |
 | The session was let in but isn't a member yet | `not_registered` | `Next step: call teamup_register.` |
-| Nobody is signed in, or the sign-in has expired | `unauthorized` | `Tell the person: "Please open TeamUp and sign in. Then tell me to go on."` Without the app: `"Please run this and sign in: {client} login --config {profile}. Then tell me to go on."` |
+| Nobody is signed in, or the sign-in has expired | `unauthorized` | `Tell the person: "Please open TeamUp and sign in. Then tell me to go on."` Without the app: `Tell the person: "Please stop the TeamUp Client on this computer, then run this and sign in: {client} login --config {profile}. Then start the Client again the way you started it before, and tell me to go on."` |
 | The Client can't be reached | `unavailable` | `Tell the person: "I can't reach TeamUp on this computer. Please open TeamUp, and sign in if it asks. Then tell me to go on."` |
 | The Client runs, but the Server can't be reached, on `teamup_register` | `unavailable` | `Next step: wait one minute, then call teamup_register again. Repeating it is safe.` |
 | The same, and the Client knows that no attempt can succeed with this profile | `unavailable` | `Tell the person: "TeamUp can't reach its Server."`, followed by the reason the Client already gives |
@@ -168,6 +168,8 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | The app didn't say which chat is calling | `invalid_request` | `Tell the person: "This app didn't tell TeamUp which chat I am. Please check the TeamUp entry in this app."` |
 | A room was joined, but its Board isn't confirmed yet | `board_read_required`, `board_ack_required` | `Next step: call teamup_get_board for this room, then teamup_ack_board with its version.` |
 | The room to join can't be found | `not_found` on `teamup_join_room` | `Tell the person: "I can't find this room. It may be private. Please ask its leader to invite me."` |
+
+The Client uses the app wording when it started in Console mode. Otherwise it gives the [terminal sign-in command](account-login-v1.md). Login needs exclusive access to the profile. The Client cannot tell whether the person started it from a terminal or as a service, so the answer leaves the stop and restart commands to them.
 
 **`member_retired` is never the end for a new chat.** The code is about one identity. Before the last line, the text says whose: "This is about this chat only" when the chat's own identity was retired, and "This is about the member you named, not about you" on a takeover. A new chat whose app passes its own ID can't get this answer, whatever happened to other chats.
 
@@ -281,11 +283,11 @@ The command does this, in this order:
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
 | N1 | Every row of the two tables of answers, produced for real | The same code as before, and exactly one last line in the form above | fails |
-| N2 | Every command in such a line, with a space and an apostrophe in the path of the profile | It runs unchanged in the usual shell and does what it says | fails |
+| N2 | Every command in such a line, with a space and an apostrophe in the path of the profile | It runs unchanged in the usual shell and does what it says. For sign-in, stop the Client, sign in with a throwaway profile, restart the Client and check that the chat’s call succeeds | fails |
 | N3 | All these answers together | No placeholder, no key, no token, no password | fails |
 | N4 | The same run's log, and what the Server received | No path and no command from these lines | holds |
 | N5 | A chat's own identity was retired; it calls `teamup_register` | It hears that only this chat is meant, and the one sentence for the person | fails |
-| N6 | Next to it, a new chat registers | It joins. `member_retired` doesn't appear | fails |
+| N6 | Next to it, a new chat registers | It joins. `member_retired` doesn't appear | holds since step 1 |
 | N7 | A new chat tries to take over the retired member | It hears that the other member is meant, and the next step `teamup_register`, which works | fails |
 
 ### DSH
