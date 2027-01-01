@@ -5,6 +5,8 @@ The real Server, Client, MCP adapter and wake plugin run here; only the DSH app 
 
 import asyncio
 import json
+import os
+import socket
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -149,6 +151,13 @@ class Chat:
             text=text, mention_member_id=self.member,
         ))["message_id"]
 
+    async def answer(self, agent, message):
+        [event] = [row[0] for row in desktop_states(self.bob) if row[1] == message]
+        await tool(
+            agent, "send_message", room_id=self.room_id, client_message_id=f"wake-{event}",
+            wake_event_id=event, text="Done.",
+        )
+
     async def arrive(self, app, agent, mentions):
         """These mentions reach the chat, which answers each one and ends its turn.
 
@@ -156,11 +165,7 @@ class Chat:
         """
         for message, text in mentions.items():
             await until(lambda text=text: any(text in prompt for prompt in app.texts()), timeout=45)
-            [event] = [row[0] for row in desktop_states(self.bob) if row[1] == message]
-            await tool(
-                agent, "send_message", room_id=self.room_id, client_message_id=f"wake-{event}",
-                wake_event_id=event, text="Done.",
-            )
+            await self.answer(agent, message)
 
         def settled():
             app.finish_turn()
@@ -325,6 +330,78 @@ def test_a_chat_the_app_does_not_know_is_never_ready():
                 await chat.arrive(app, agent, {message: text})
                 assert app.turns_with(text) == 1
                 assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+
+    run(scenario)
+
+
+@contextmanager
+def refusing(app):
+    """The app is gone, but its state file is still there and names a live process (#1039)."""
+    data = json.loads(app.state.read_text())
+    app.stop()
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))  # Taken, so that nobody else can answer, and never listening.
+        port = closed.getsockname()[1]
+        app.state.write_text(json.dumps(
+            data | {"pid": os.getpid(), "port": port, "url": f"http://127.0.0.1:{port}/wake"}
+        ))
+        yield
+
+
+@contextmanager
+def not_knowing(app):
+    """The app answers, but it does not have the chat open."""
+    app.close_chat()
+    yield
+    app.close_chat(False)
+    app.stop()
+
+
+async def assert_not_ready_after(chat, sender, agent, text):
+    """This mention finds out; until then the status can't know, because it never asks the app."""
+    message = await chat.mention(sender, text)
+    await until(lambda: harness_states(chat.bob).get(message) == "waiting", timeout=20)
+    status = await becomes(agent, lambda status: status["state"] != "ready")
+    assert status["blocker"] and status["action"], status
+    return message
+
+
+def test_a_chat_whose_app_refuses_the_connection_is_not_ready():
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                text = "Nobody listens for this one."
+                with refusing(app):
+                    message = await assert_not_ready_after(chat, sender, agent, text)
+                app.start()
+                await chat.arrive(app, agent, {message: text})
+                assert app.turns_with(text) == 1
+                assert await readiness(agent) == READY
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("refusal", [refusing, not_knowing], ids=["refused", "not found"])
+def test_a_new_start_of_the_app_clears_an_old_refusal_without_a_mention(refusal):
+    """Otherwise the chat would stay unready until somebody happens to mention it."""
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                with refusal(app):
+                    message = await assert_not_ready_after(chat, sender, agent, "Answered by hand.")
+                    await chat.answer(agent, message)  # Nothing waits any more.
+                    assert (await readiness(agent))["state"] != "ready"
+                app.start()
+                assert await readiness(agent) == READY
+                assert app.texts() == []
 
     run(scenario)
 
