@@ -327,6 +327,8 @@ def test_a_command_that_cannot_start_is_named_as_a_start_failure(tmp_path):
     missing = tmp_path / "no-such-command"
     step = Step(tmp_path, [str(missing), "an-argument"], limit=60)
     assert step.returncode != 0, step.log
+    # The command was never started, so the speed tests stay skipped (Loop Lab msg-75077).
+    assert not step.may_measure, "a start failure permits the speed tests"
     assert "scenarios-cleanup" not in {row["id"] for row in step.rows}, step.rows
     named = [row for row in step.rows if row["status"] == "error" and _names(row, "start")]
     assert named, step.rows
@@ -359,6 +361,9 @@ def test_a_wait_that_fails_still_ends_every_process_the_step_started(tmp_path, p
         step = Step(tmp_path, command, limit=60, launcher=("-c", code))
         assert pid_file.exists(), step.log
         assert not _alive(int(pid_file.read_text())), "a process the step started runs on after the wait failed"
+        # The command was started and no process is left; the waiting fault keeps the step red.
+        assert step.may_measure, "a proven cleanup after a failed wait is not reported"
+        assert step.returncode != 0, "a failed wait is not red"
         assert "scenarios-cleanup" not in {row["id"] for row in step.rows}, step.rows
         named = [row for row in step.rows if row["status"] == "error" and _names(row, "wait")]
         assert named, step.rows
