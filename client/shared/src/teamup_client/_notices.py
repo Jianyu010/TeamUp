@@ -2225,6 +2225,35 @@ class NoticeStore:
             "member_description": label[1] if label else None,
         }
 
+    def admission_seen(self, identity):
+        """Whether the person has seen this chat in My sessions; None if it didn't join by itself.
+
+        No list shows this mark: a Workspace row shows `new` instead (joining.md).
+        """
+        seen = self._db.execute(
+            "SELECT seen FROM session_admissions WHERE harness_instance_id=? AND session_key=?",
+            identity,
+        ).fetchone()
+        return bool(seen[0]) if seen else None
+
+    def mark_admissions_seen(self, identities):
+        """The person saw these chats in My sessions. Only what they were shown is marked."""
+        with self._db:
+            self._db.executemany(
+                "UPDATE session_admissions SET seen = 1 "
+                "WHERE harness_instance_id = ? AND session_key = ? AND seen = 0",
+                list(identities),
+            )
+
+    def admissions(self):
+        """The identities of the chats that joined by themselves."""
+        return {
+            (install, key)
+            for install, key in self._db.execute(
+                "SELECT harness_instance_id, session_key FROM session_admissions"
+            )
+        }
+
     def set_session_harness(self, harness_instance_id, session_key, harness):
         with self._db:
             self._db.execute(

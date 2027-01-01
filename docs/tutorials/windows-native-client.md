@@ -165,7 +165,11 @@ A second chat uses the same Client, the same `client.json` and the same sign-in 
 1. Open a new chat in the same harness, with the same TeamUp MCP entry as the first chat. With the normal way ([3.1](#31-the-normal-way-one-installation-key-per-harness)) the harness passes the new chat's own session ID.
 2. Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member.
 
-New chats join even with `auto_approve: false`. If you enabled the registration hook, chats in the selected folder register at startup. List sessions with `teamup-client sessions --config PATH`. To remove a chat, run `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` using your profile path and both IDs from the list.
+New chats join even with `auto_approve: false`. If you enabled the registration hook, chats in the selected folder register at startup.
+
+**My sessions** in **Workspace** lists every chat that was let in. For one that joined by itself it shows that and when, the app, the member's name and responsibility once it has registered, and the folder or that the folder is not known. Chats that joined since you last opened the list are on top and marked **New**, and their number stands beside **Workspace** in the menu. Opening the list clears the number.
+
+To remove a chat, choose **Remove** on its row and answer the question, or run `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` using your profile path and both IDs from `teamup-client sessions --config PATH`. The chat's access ends at once and its member is released, and stays available to the account. A removed chat stays out until you bring it back with `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID`. A new chat of the same app joins as usual.
 
 Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
 

@@ -1147,10 +1147,10 @@ class ConsoleSession:
                 self._writes.add(task)
                 try:
                     result = await task
-                    if reader is self.reader and result.get("state") == "ready":
+                    if reader is self.reader and result.get("state") in {"ready", "rejected"}:
                         if path in {
                             "/api/room-board", "/api/room-archive", "/api/room-members/remove",
-                            "/api/sessions/leave", "/api/sessions/retire",
+                            "/api/sessions/leave", "/api/sessions/retire", "/api/sessions/remove",
                         }:
                             params = parse_qs(query)
                             room = params.get("room", [None])[0]
@@ -1669,7 +1669,7 @@ class Handler(BaseHTTPRequestHandler):
             self._disables_wake = not body["enabled"]
             return self._reader.wake_settings(body["enabled"])
 
-        if path in {"/api/sessions/leave", "/api/sessions/retire"}:
+        if path in {"/api/sessions/leave", "/api/sessions/retire", "/api/sessions/remove"}:
             params = self._params(query)
             required = {"session", "room"} if path.endswith("/leave") else {"session"}
             optional = {"membership_id"} if path.endswith("/leave") else set()
@@ -1685,7 +1685,21 @@ class Handler(BaseHTTPRequestHandler):
             if membership_id is not None and not self._hex_id(membership_id, 32):
                 raise ValueError
             self._action_body(required=False)
+            if path.endswith("/remove"):
+                return self._reader.session_remove(params["session"])
             return self._reader.session_action(params["session"], room_id, membership_id)
+
+        if path == "/api/sessions/seen":
+            if query:
+                raise ValueError
+            body = self._action_body(required=True)
+            if (
+                set(body) != {"sessions"}
+                or not isinstance(body["sessions"], list)
+                or not all(isinstance(item, str) for item in body["sessions"])
+            ):
+                raise ValueError
+            return self._reader.sessions_seen(body["sessions"])
 
         if path == "/api/room-archive":
             params = self._params(query)
@@ -2089,6 +2103,22 @@ class Handler(BaseHTTPRequestHandler):
             raise TypeError
         return data
 
+    def _already_removed(self, identity):
+        """Whether the record of this session is `rejected`.
+
+        The one state in which Remove answers before the expected member is checked
+        (joining.md). A session that is gone from the list for any other reason, such
+        as another chat that took its member over, is checked as before.
+        """
+        lifecycle = self._reader._lifecycle
+        if lifecycle is None:
+            return False
+        return any(
+            row["state"] == "rejected"
+            and lifecycle.bindings.console_id((row["harness_instance_id"], row["session_key"])) == identity
+            for row in lifecycle.lifecycle.session_report()
+        )
+
     def _run(self, operation, *, write=False, desktop=False, after_response=None):
         member = self.headers.get("X-TeamUp-Expected-Member")
         if member is not None:
@@ -2122,6 +2152,10 @@ class Handler(BaseHTTPRequestHandler):
                                 operation.close()
                                 return {"state": "member_identity_changed"}
                             scope = (identity, *pending_binding)
+                    elif path == "/api/sessions/remove" and session is None and self._already_removed(identity):
+                        # Already removed: the route answers 200 before any member is
+                        # checked (joining.md).
+                        return await operation
                     else:
                         if session is None or session.member_id != member:
                             operation.close()
@@ -2135,7 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
                                 entries = self._reader._lifecycle.console_retired_sessions()
                                 if not any(entry["id"] == identity and entry["member_id"] == member for entry in entries):
                                     return {"state": "member_identity_changed"}
-                        elif urlsplit(self.path).path != "/api/sessions/retire":
+                        elif path not in {"/api/sessions/retire", "/api/sessions/remove"}:
                             self._reader._current(identity)
                         return result
                     finally:
@@ -2172,6 +2206,7 @@ class Handler(BaseHTTPRequestHandler):
             status = (
                 {
                     "ready": 200,
+                    "rejected": 200,
                     "offline": 409,
                     "sign_in_required": 409,
                     "unauthorized": 401,
