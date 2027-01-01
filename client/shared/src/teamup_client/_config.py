@@ -92,6 +92,7 @@ class Install:
     binding_key: str = field(repr=False)
     harness_instance_id: str
     auto_approve: bool = False
+    explicit_false: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,7 @@ class ClientConfig:
     expected_server: ExpectedServer | None = None
     # The transport before a connection change. It has no login and no bindings.
     previous: "ClientConfig | None" = None
+    profile_path: Path | None = field(default=None, compare=False, repr=False)
 
     @property
     def remember_scope(self) -> str | None:
@@ -478,7 +480,7 @@ def _parse(path, data, *, load_trust=True):
             and type(item.get("auto_approve", False)) is bool
         ):
             raise ConfigError("Invalid install")
-        install = Install(**item)
+        install = Install(**item, explicit_false=item.get("auto_approve") is False)
         if (
             install.binding_key in secrets
             or any(install.harness_instance_id == harness for harness, _ in sessions)
@@ -581,6 +583,7 @@ def _parse(path, data, *, load_trust=True):
         workspace_scope=workspace_scope,
         expected_server=expected_server,
         previous=previous,
+        profile_path=Path(path).absolute(),
     )
 
 

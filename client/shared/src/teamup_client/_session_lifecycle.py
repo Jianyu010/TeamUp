@@ -473,6 +473,7 @@ class SessionLifecycle:
                     "session_key": identity[1],
                     "harness": session.kind if session is not None else harnesses.get(identity),
                     "static": self.bindings.is_static(identity),
+                    **self._notices.admission_report(identity, session),
                     "state": state,
                     "attached": (
                         session.kind if lease and lease.kind == "managed-worker" and session

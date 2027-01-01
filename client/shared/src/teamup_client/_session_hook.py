@@ -112,6 +112,9 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
             "name": f"{name} {suffix}",
             "description": f"Available for TeamUp collaboration from a local {name} session.",
         }
+    session = {"kind": kind, "id": session_id}
+    if method == "register_session":
+        session["folder"] = paths[0] if native else event["cwd"]
     with suppress(ClientError, TimeoutError):
         async with asyncio.timeout(5):
             await call(
@@ -119,7 +122,7 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
                 install.binding_key,
                 method,
                 params,
-                session={"kind": kind, "id": session_id},
+                session=session,
             )
 
 

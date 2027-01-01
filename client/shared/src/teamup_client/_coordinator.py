@@ -315,6 +315,22 @@ class Coordinator:
     # Calls ------------------------------------------------------------------
 
     async def execute(self, key, method, params, session_ref=None):
+        try:
+            return await self._execute(key, method, params, session_ref)
+        except ClientError as exc:
+            if exc.code == "not_registered":
+                raise ClientError(
+                    exc.code, "This chat has no member.\nNext step: call teamup_register.",
+                    reason=exc.reason, disposition=exc.disposition,
+                ) from None
+            if method == "register" and exc.code == "unavailable" and getattr(exc, "server_retryable", False):
+                raise ClientError(
+                    exc.code, f"{exc.message}\nNext step: wait one minute, then call teamup_register again. "
+                    "Repeating it is safe.",
+                ) from None
+            raise
+
+    async def _execute(self, key, method, params, session_ref):
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
@@ -395,6 +411,8 @@ class Coordinator:
                 return await self.lifecycle.retire(session)
             await self.lifecycle.sync_retirement(session)
             raise self.bindings.retired_error()
+        if session_ref and "folder" in session_ref and method != "register_session":
+            raise ClientError("invalid_request", "Only a registration hook reports a folder")
         session = await self.bindings.resolve(identity, install, session_ref)
         if method == "retire_identity":
             return await self.lifecycle.retire(session)
