@@ -78,7 +78,7 @@ async def clean_answers(socket, commands):
             later = db.execute("""
                 SELECT 1 FROM replies WHERE task=? AND event>? AND state IN ('running','sent')
             """, (answer.task, answer.event)).fetchone()
-            stop = answer.expired() or bool(later)
+            stop = answer.expired(db) or bool(later)
             status = await answer.queue(commands, give_up=stop)
             if status == "confirmed":
                 answers.settle(db, answer, delivered=True)
@@ -1339,7 +1339,7 @@ class Supervisor:
         # error never releases later mentions to overwrite a pending answer.
         while self.enabled:
             try:
-                if answer.text is not None and answer.expired():
+                if answer.text is not None and answer.expired(self.db):
                     if not await self._give_up(answer, notify=True):
                         return
                     answer = replace(answer, text=None)

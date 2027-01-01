@@ -29,8 +29,9 @@ class Answer:
     def notice_key(self):
         return f"answer-{self.event or self.task}"
 
-    def expired(self):
-        return time.time() >= self.finished + LIFETIME
+    def expired(self, db):
+        finished, = db.execute("SELECT finished FROM answers WHERE task=?", (self.task,)).fetchone()
+        return time.time() >= finished + LIFETIME
 
     async def queue(self, commands, *, give_up=False):
         return await commands.worker_answer(
