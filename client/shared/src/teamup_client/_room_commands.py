@@ -370,6 +370,11 @@ class RoomCommands[ActiveBinding: Binding]:
                 error.disposition = None
             elif error.disposition is None:
                 _describe(error)
+            elif (method == "ack_board" and error.code == "command_result_unavailable"
+                  and error.disposition["state"] == "confirmed"
+                  and error.disposition["reason"] != "confirmed"):
+                raise ClientError(error.code, "The previous acknowledgement no longer applies. Read the Board and acknowledge it again.",
+                                  reason=error.reason, disposition=error.disposition) from None
             elif (method == "ack_board" and error.code == "command_outcome_unknown"
                   and error.disposition["state"] == "unknown" and not error.disposition["can_retry"]):
                 raise ClientError(error.code, "The acknowledgement outcome is unknown. Read the Board and acknowledge it again.",
@@ -743,7 +748,10 @@ class RoomCommands[ActiveBinding: Binding]:
         """
         if self._binding_current(binding):
             return
-        _, command = self._stored_command(scope, kind, fields, retry_key, intent)
+        if kind == "acknowledge_board":
+            command = self._store.find_command(scope, kind, retry_key, intent, include_closed=True)
+        else:
+            _, command = self._stored_command(scope, kind, fields, retry_key, intent)
         if command is not None and command.intent == intent and command.receipt is not None:
             raise _result_unavailable()
         raise ClientError("not_found", "Local session is unavailable")

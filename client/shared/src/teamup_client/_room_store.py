@@ -157,7 +157,7 @@ class RoomStore:
         self._db = db
 
     def find_command(
-        self, scope: CommandScope, kind: str, retry_key: str | None, intent: str
+        self, scope: CommandScope, kind: str, retry_key: str | None, intent: str, *, include_closed: bool = False,
     ) -> StoredCommand | None:
         selector = (
             ("retry_key = ?", (retry_key,))
@@ -168,9 +168,9 @@ class RoomStore:
             )
         )
         where = f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}"
-        if kind == "acknowledge_board" and retry_key is None:
-            # Only a closed unknown acknowledgement can give way to a fresh one.
-            where += " AND NOT (blocked = 1 AND attempts > 0 AND receipt IS NULL)"
+        if kind == "acknowledge_board" and retry_key is None and not include_closed:
+            # Keep a confirmed acknowledgement until its result is released or blocked.
+            where += " AND NOT (blocked = 1 AND attempts > 0)"
         return self._get_command(where, (scope.actor, kind, *selector[1]))
 
     def reviewable_draft(
@@ -272,6 +272,15 @@ class RoomStore:
                     "membership_changed" if blocked else None,
                 ),
             )
+            if inserted.rowcount == 1 and body["kind"] == "acknowledge_board" and retry_key is None:
+                # Only the replacement can answer a later binding check. Preserve old receipts.
+                self._db.execute(
+                    """UPDATE room_commands SET released = 1
+                       WHERE actor = ? AND room_id = ? AND kind = 'acknowledge_board' AND intent = ?
+                       AND retry_key IS NULL AND released = 0 AND blocked = 1 AND attempts > 0
+                       AND rejection IS NULL AND operation_id != ?""",
+                    (scope.actor, scope.room_id, intent, operation_id),
+                )
             if inserted.rowcount == 1 and predecessor is not None:
                 self._db.execute(
                     """
