@@ -868,6 +868,15 @@ async def unread_hint(
 
 HIDDEN_ROOM_TOOLS = ("teamup_room_visible_to", "teamup_grant_room_visibility")
 
+# The calls that reserve their caller key in the room queue.
+KEY_FIELDS = {
+    "teamup_send_message": "client_message_id",
+    "teamup_create_task": "client_task_id",
+    "teamup_report_progress": "client_progress_id",
+    "teamup_join_room": "client_request_id",
+    "teamup_leave_room": "client_request_id",
+}
+
 
 def hidden_room_support_hint(name, arguments, code, message):
     """Say what an invalid_request may mean when the local Client predates hidden rooms.
@@ -924,13 +933,7 @@ def outcome_support_hint(name, arguments, code, disposition=None):
                 return ""  # The Client already explains how to acknowledge the Board again.
             return " Delivery remains unknown. Recovery has ended. Do not resend."
         # Only these calls reserve their caller key in the room queue.
-        key_field = {
-            "teamup_send_message": "client_message_id",
-            "teamup_create_task": "client_task_id",
-            "teamup_report_progress": "client_progress_id",
-            "teamup_join_room": "client_request_id",
-            "teamup_leave_room": "client_request_id",
-        }.get(name)
+        key_field = KEY_FIELDS.get(name)
         if (key_field and arguments.get(key_field) and state == "refused"
                 and can_retry is False and reason != "key_mismatch"):
             subject = "message" if name == "teamup_send_message" else "request"
@@ -997,6 +1000,37 @@ def outcome_support_hint(name, arguments, code, disposition=None):
             "expected_version."
         )
     return ""
+
+
+DISPOSITION_UNKNOWN = "The state of this call is not known here. Check before you repeat it."
+
+
+def disposition_sentence(name, arguments, code, message, disposition):
+    """Say the disposition in fixed words for a chat that reads only the error text.
+
+    The state is always named and the reason stays in ``_meta``. A sentence about repeating
+    follows only where the rest of the text would otherwise leave it out or contradict the
+    Client's own words, so that the text never says two different things.
+    """
+    state, reason, retry = disposition["state"], disposition["reason"], disposition["can_retry"]
+    text = f"State: {state}."
+    if state == "refused" and retry is False and reason != "key_mismatch":
+        # The hint after this sentence says the key is used up when the call brought one.
+        key_field = KEY_FIELDS.get(name)
+        if not (isinstance(arguments, dict) and key_field and arguments.get(key_field)):
+            return text + " Do not repeat this call."
+    elif retry is True and state in ("refused", "temporary"):
+        if code in ("board_ack_required", "board_read_required", "command_pending"):
+            # The Client's text names the Board or the earlier command that has to go first.
+            closing = (
+                name == "teamup_finish_task" and isinstance(arguments, dict)
+                and arguments.get("outcome") in ("stale", "superseded")
+            )
+            if not closing:
+                return text + " You may repeat this same call after that."
+        if code == "unavailable" and "Retry the same request" not in message:
+            return text + " You may repeat this same call later."
+    return text
 
 
 def create_mcp(
@@ -1273,10 +1307,20 @@ def create_mcp(
                         "Start a new chat."
                     )
             if error.disposition:
-                public = {k: v for k, v in error.disposition.items() if k != "operation_ref"}
-                detail += " " + json.dumps(public, sort_keys=True)
-                if name == "teamup_send_message" and "operation_ref" in error.disposition:
+                detail += " " + disposition_sentence(
+                    name, arguments, error.code, error.message, error.disposition
+                )
+                if (
+                    name == "teamup_send_message"
+                    and error.disposition.get("state") == "unknown"
+                    and "operation_ref" in error.disposition
+                ):
+                    # The reference itself never reaches the text (#1101); the chat is told where
+                    # to look. Only for `unknown`: another state already gives one advice.
                     detail += " Check teamup_message_status before deciding whether to retry."
+            elif error.disposition_reported:
+                # A newer Client sent a state or reason this version does not know.
+                detail += " " + DISPOSITION_UNKNOWN
             detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
             return CallToolResult(

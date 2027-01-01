@@ -1,8 +1,9 @@
-"""The split of ``3 · Windows ST`` into two jobs that run at once (#1031).
+"""The split of ``3 · Windows ST`` into three jobs that run at once (#1031, #1118).
 
-``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``, and
-``windows-st`` the rest of it and ``tests/plugin/mcp``. What a job runs is read from its command,
-and a new file has to be in exactly one of the two, whichever it is.
+``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``,
+``windows-st-chats`` the files about the mark of the owner's own chats, and ``windows-st`` the rest
+of it and ``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
+in exactly one of them, whichever it is.
 """
 
 from __future__ import annotations
@@ -20,8 +21,8 @@ from test_system_jobs import ROOT, _expanded, _jobs, _key, _needs, _problems
 from scripts.ci import unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
-REST, IDENTITY = "windows-st", "windows-st-identity"
-PARTS = (REST, IDENTITY)
+REST, IDENTITY, CHATS = "windows-st", "windows-st-identity", "windows-st-chats"
+PARTS = (REST, IDENTITY, CHATS)
 # What the one job ran before the split, as its command named it.
 BEFORE = ("tests/integration", "tests/plugin/mcp")
 
@@ -40,12 +41,15 @@ def _files() -> set[str]:
 NEW = {
     "tests/integration/test_new.py", "tests/integration/new_test.py", "tests/integration/new/test_new.py",
     "tests/integration/test_dsh.py", "tests/integration/test_member_new.py",
-    *(f"tests/integration/{name}{end}" for name in ("test_dsh_new", "test_member_origin_new")
+    *(f"tests/integration/{name}{end}" for name in ("test_dsh_new", "test_member_origin_new", "test_own_chat_mark_new")
       for end in (".py", "/test_new.py", "/new_test.py", "/new/test_new.py", "/test_dsh_new.py")),
     "tests/integration/new/test_dsh_new.py", "tests/integration/new/test_member_origin_new.py",
     "tests/integration/new/test_dsh_new/test_new.py", "tests/plugin/mcp/test_new.py",
     "tests/plugin/mcp/new/test_new.py", "tests/plugin/mcp/test_dsh_new.py",
     "tests/plugin/mcp/test_member_origin_new/test_new.py",
+    # Names like the ones the chats job takes, and the same name in other folders.
+    "tests/integration/test_own_chat_new.py", "tests/integration/new/test_own_chat_mark.py",
+    "tests/integration/new/test_own_chat_mark_new/test_new.py", "tests/plugin/mcp/test_own_chat_mark.py",
 }
 
 
@@ -78,13 +82,20 @@ def test_the_identity_job_runs_the_dsh_and_member_origin_files():
         assert _part(IDENTITY).covers(file) is planned, file
 
 
-def test_the_two_jobs_run_nothing_that_the_former_job_did_not_run():
+def test_the_chats_job_runs_exactly_the_files_about_the_mark_of_own_chats():
+    """They take 12 to 13 minutes, more than the other files leave free in their job (#1118)."""
+    planned = {file for file in _files() if file.startswith("tests/integration/test_own_chat_mark")}
+    assert len(planned) >= 3, planned
+    assert {file for file in _files() if _part(CHATS).covers(file)} == planned
+
+
+def test_the_jobs_run_nothing_that_the_former_job_did_not_run():
     others = set(unrun_tests.test_files(ROOT)) - _files()
     for name in PARTS:
         assert [file for file in sorted(others) if _part(name).covers(file)] == [], name
 
 
-def test_pytest_itself_collects_every_test_in_exactly_one_of_the_two_jobs():
+def test_pytest_itself_collects_every_test_in_exactly_one_of_the_jobs():
     """The checks above read the command; a hook in a conftest can undo its --ignore-glob."""
     def collect(arguments: tuple[str, ...]) -> list[str]:
         # A file that this platform cannot import is missing from the whole and the parts alike.
@@ -103,9 +114,9 @@ def test_pytest_itself_collects_every_test_in_exactly_one_of_the_two_jobs():
          *_expanded(run.paths))
         for run in map(_part, PARTS)
     ]
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(len(commands) + 1) as pool:
         whole, *parts = pool.map(collect, [BEFORE, *commands])
-    # Sorted lists, not sets: a test that both jobs run is an error too.
+    # Sorted lists, not sets: a test that two jobs run is an error too.
     assert sorted(node for part in parts for node in part) == sorted(whole)
 
 
@@ -147,21 +158,25 @@ def test_a_listed_exclusion_in_any_file_runs_in_the_job_that_leaves_it_out():
         assert len(found) == 1, (file, found)
 
 
-def test_the_two_jobs_run_at_once():
+def test_the_jobs_run_at_once():
     for name in PARTS:
         _part(name)
-        assert not set(_needs(_jobs()[name])) & set(PARTS), f"{name} waits for the other part"
+        assert not set(_needs(_jobs()[name])) & set(PARTS), f"{name} waits for another part"
 
 
-def test_the_summary_job_needs_both_parts_and_is_green_when_every_job_passed():
-    assert set(PARTS) <= set(_needs(_jobs()["system-test-results"]))
+# The chat tests of both platforms are in the summary (#1118).
+SUMMARIZED = (*PARTS, "linux-st-chats")
+
+
+def test_the_summary_job_needs_every_part_and_is_green_when_every_job_passed():
+    assert set(SUMMARIZED) <= set(_needs(_jobs()["system-test-results"]))
     assert _problems({}) == []
 
 
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", None],
                          ids=["failed", "cancelled", "skipped", "missing"])
-@pytest.mark.parametrize("name", PARTS)
+@pytest.mark.parametrize("name", SUMMARIZED)
 def test_the_summary_job_is_red_when_a_part_did_not_pass(name, result, event):
     """A skipped or missing check has no verdict of its own, so an earlier pass would stand in for it."""
     label = _key(_jobs()["system-test-results"], "name")
