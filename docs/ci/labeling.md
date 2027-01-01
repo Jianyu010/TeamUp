@@ -195,6 +195,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-st-failed` | `3 · Windows ST` |
 | `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
 | `gate/windows-st-chats-failed` | `3 · Windows ST · Chats` |
+| `gate/windows-st-joining-failed` | `3 · Windows ST · Joining` |
 | `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
@@ -291,6 +292,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-st-failed | E99695 | Windows system tests failed |
 | gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
 | gate/windows-st-chats-failed | E99695 | Windows chat mark integration tests failed |
+| gate/windows-st-joining-failed | E99695 | Windows joining and worker integration tests failed |
 | gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
