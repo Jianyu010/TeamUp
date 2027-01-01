@@ -889,6 +889,63 @@ def test_run_excluded_skips_ids_this_platform_never_collects(tmp_path, monkeypat
     assert pytest_outcomes.read([out]) == {real: "pass"}
 
 
+WINDOWS_COMMAND_LIMIT = 32_767  # characters, for the program and all its arguments
+
+
+def test_a_list_longer_than_a_windows_command_reaches_pytest(tmp_path, monkeypatch):
+    """Windows ends the step before pytest starts when the command is too long (#1103)."""
+    commands = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, command, *args, **options):
+            commands.append(subprocess.list2cmdline(map(str, command)))
+            super().__init__(command, *args, **options)
+
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    body = """
+    import pytest
+    @pytest.mark.parametrize("value", [f"{'long' * 15}-{number}" for number in range(400)])
+    def test_a(value): pass
+    def test_not_listed(): pass
+    """
+    names = [f"test_a[{'long' * 15}-{number}]" for number in range(400)]
+    nodes = {f"{LISTED}::{name}" for name in names}
+    assert sum(map(len, nodes)) > WINDOWS_COMMAND_LIMIT
+    assert _excluded(tmp_path, monkeypatch, body, *names) == 0
+    assert pytest_outcomes.read([tmp_path / "x.jsonl"]) == dict.fromkeys(nodes, "pass")
+    assert len(commands) == 2  # the collection and the tests
+    assert max(map(len, commands)) < WINDOWS_COMMAND_LIMIT / 4, "the command grows with the list"
+
+
+def test_listed_ids_run_exactly_as_they_are_written(tmp_path, monkeypatch):
+    body = """
+    import pytest
+    @pytest.mark.parametrize("value", [
+        "two  words", " outer ", "[x]", "it's", 'say "hi"', "back\\\\slash", "a::b", "a,b", "#1", "@file",
+        "-k none", "$HOME %PATH%", "\u00e9", "", "two", "words",
+    ])
+    def test_a(value): pass
+    def test_gr\u00f6\u00dfe(): pass
+    def test_not_listed(): pass
+    """
+    values = ["two  words", " outer ", "[x]", "it's", 'say "hi"', r"back\\slash", "a::b", "a,b", "#1", "@file",
+              "-k none", "$HOME %PATH%", r"\xe9", ""]  # pytest escapes a parameter, not a name
+    names = [*(f"test_a[{value}]" for value in values), "test_gr\u00f6\u00dfe"]
+    assert _excluded(tmp_path, monkeypatch, body, *names) == 0
+    ran = pytest_outcomes.read([tmp_path / "x.jsonl"])
+    assert ran == {f"{LISTED}::{name}": "pass" for name in names}
+
+
+def test_a_list_from_an_earlier_run_has_no_effect(tmp_path, monkeypatch):
+    body = "def test_a(): pass\ndef test_b(): pass\ndef test_c(): pass\n"
+    assert _excluded(tmp_path, monkeypatch, body, "test_a", "test_b") == 0
+    policy = tmp_path / "policy.json"
+    policy.write_text(policy.read_text().replace("::test_a", "::test_c").replace("::test_b", "::test_gone"))
+    assert windows_pytest.main(["--policy", str(policy), "run-excluded", "--out",
+                                str(tmp_path / "x.jsonl"), "suite"]) == 0
+    assert pytest_outcomes.read([tmp_path / "x.jsonl"]) == {f"{LISTED}::test_c": "pass"}
+
+
 def test_covered_by_keeps_parameters_with_spaces_and_brackets():
     reason = "covered-by: t.py::a[x y], t.py::b[(1)] (why)"
     assert windows_pytest.covered_by(reason) == ["t.py::a[x y]", "t.py::b[(1)]"]
