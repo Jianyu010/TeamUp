@@ -408,9 +408,9 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
         settled(desk, session)
         nothing_is_normal(desk, session, member, vouched, approved)
         # The owner's word can't be recorded now, and nothing else is written in its place.
-        joined = [desk.knock()] if history == "journal" else []
-        proofs = desk.proofs()
-        for undecided, state in ((newcomer, "pending"), *((session, "approved") for session in joined)):
+        # A new chat waits while the Client's own memory can't be read (J21), and joins when it's only the journal.
+        late, proofs = desk.knock(waits=history == "memory"), desk.proofs()
+        for undecided, state in ((newcomer, "pending"), (late, "pending" if history == "memory" else "approved")):
             with pytest.raises(ClientError) as error:
                 desk.decide(undecided, owner_decision=True)
             assert (error.value.code, desk.state(undecided), desk.proofs()) == ("unavailable", state, proofs)
@@ -418,7 +418,8 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
         done = desk.command("approve", "ordinary", newcomer)
         assert done.returncode == 0, done.stderr
         assert (desk.state(newcomer), desk.proofs()) == ("approved", proofs)
-        nothing_is_normal(desk, session, member, newcomer, *joined)
+        desk.decide(late)
+        nothing_is_normal(desk, session, member, newcomer, late)
         room = desk.ask(session, "create_room", name="Goes on", visibility="public")["room_id"]
         desk.ask(newcomer, "join_room", room_id=room, client_request_id="join")
         board = desk.ask(newcomer, "get_board", room_id=room)
@@ -446,20 +447,40 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
 
 
 def test_a_new_chat_is_not_turned_away_while_the_memory_cannot_be_read(desk):  # noqa: F811
-    """"Ordinary approvals, chat and wake-ups continue" (member-origin.md, "Unavailable worker history").
+    """J21: Nothing can show then whether the installation is for workers, so a new chat waits for the owner.
 
-    Whether the chat joins or waits is left open here. Either way the Client records it, so the owner can
-    let it in, and it gets no proof.
+    Chats that were already in go on. Once the memory can be read again, a chat that only waited for this
+    reason joins with its next call, and a rejected one stays out.
     """
-    with desk.client():
-        make_unreadable(desk, "memory")
-        session = str(uuid4())
-        with pytest.raises(ClientError) as first:
+    def first_call(session):
+        with pytest.raises(ClientError) as refused:
             desk.ask(session, "list_rooms")
-        assert first.value.code in {"not_registered", "session_pending"}, first.value
-        desk.decide(session)
-        desk.register(session)
-        assert (desk.kinds_sent(session), desk.kind(session), desk.proofs()) == ({None}, "unknown", 0)
+        return refused.value
+
+    with desk.client():
+        already, _ = member_without_a_kind(desk)
+        make_unreadable(desk, "memory")
+        approved, patient, rejected = (str(uuid4()) for _ in range(3))
+        for session in (approved, patient, rejected, patient):  # Asking again changes nothing.
+            answer = first_call(session)
+            assert answer.code == "session_pending", answer
+            assert f" approve ordinary {session}" in str(answer)
+            assert (desk.state(session), desk.proofs()) == ("pending", 0)
+        desk.decide(approved)
+        desk.decide(rejected, "rejected")
+        desk.register(approved)
+        assert (desk.kinds_sent(approved), desk.kind(approved), desk.proofs()) == ({None}, "unknown", 0)
+        for session in (already, approved):
+            assert desk.ask(session, "create_room", name="Goes on")["room_id"]
+
+        make_readable(desk, "memory")
+        assert desk.state(patient) == "pending"
+        assert first_call(patient).code == "not_registered"
+        assert (desk.state(patient), desk.proofs()) == ("approved", 0)
+        desk.register(patient)
+        assert desk.kind(patient) == "unknown"
+        assert first_call(rejected).code == "unauthorized"
+        assert desk.state(rejected) == "rejected"
 
 
 @posix_terminal
