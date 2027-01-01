@@ -7,6 +7,7 @@ test_worker_client_loss.py.
 """
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -97,6 +98,22 @@ def _requests(source):
             data = data[end:]
 
 
+def _listen(port, patience=5):
+    """A listening socket on the port of something that has just stopped there.
+
+    A free port of this range is also given to outgoing connections, so one that was let go can
+    be taken for a moment (#1085). A port that stays taken is still an error.
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            return socket.create_server(("127.0.0.1", port))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 class Relay:
     """Stands at the Server's address and passes everything on, except what a test takes away."""
 
@@ -121,7 +138,7 @@ class Relay:
 
     def up(self):
         with self.lock:
-            self.listener = socket.create_server(("127.0.0.1", self.port))
+            self.listener = _listen(self.port)
             threading.Thread(target=self._accept, args=(self.listener,), daemon=True).start()
 
     def down(self, keep=None):
@@ -244,17 +261,20 @@ class Relay:
 @pytest.fixture
 def relay(lab):  # noqa: F811
     """The Server moves to another port, so the Client's address leads to the relay."""
+    # The other port is picked while this one is still taken, and the relay takes this one as
+    # soon as the Server has let it go: a free port of this range is given to outgoing
+    # connections, and starting the Server on the other one takes long enough for that (#1085).
+    port = available_port()
     lab.server.terminate()
     lab.server.wait(timeout=5)
-    port = available_port()
-    with process("teamup_server.main", "server/src", ["--db", lab.db, "--port", port],
-                 lab.root / "moved.log") as server:
-        wait_for_start(lambda: tcp_is_ready(port), server)
-        relay = Relay(lab.port, port)
-        try:
+    relay = Relay(lab.port, port)
+    try:
+        with process("teamup_server.main", "server/src", ["--db", lab.db, "--port", port],
+                     lab.root / "moved.log") as server:
+            wait_for_start(lambda: tcp_is_ready(port), server)
             yield relay
-        finally:
-            relay.down()
+    finally:
+        relay.down()
 
 
 @pytest.fixture
@@ -1370,3 +1390,48 @@ def test_a_direct_grant_tells_the_lead_whatever_an_older_consent_was(lab, scope)
             time.sleep(2)  # A second notice would come in this time.
             assert notices(lab, task) == [key] and turns(dsh) == 2
             assert_redacted(lab, name, entry["pid"], "older-grant")
+
+
+# --- The relay's port is not given up (#1085) ----------------------------------------------------
+
+
+def taken(monkeypatch, seconds=None):
+    """Something else that takes the old port in the instant between the Server and the relay.
+
+    It keeps the port for that many seconds, or to the end of the test without a number.
+    """
+    real, takers = Relay, []
+
+    def taking_the_old_port(port, server):
+        taker = socket.socket()
+        taker.bind(("127.0.0.1", port))
+        takers.append(taker)
+        if seconds:
+            threading.Timer(seconds, taker.close).start()
+        return real(port, server)
+
+    monkeypatch.setattr(sys.modules[__name__], "Relay", taking_the_old_port)
+    return takers
+
+
+def test_the_relay_waits_for_a_port_that_is_taken_for_a_moment(lab, monkeypatch):  # noqa: F811
+    """The port of a Server that has just stopped is free, and a free port of this range is given
+    to outgoing connections. The relay takes it at once, and waits for one that is taken briefly."""
+    taken(monkeypatch, 1)
+    # The fixture itself, so that a failure in its setup is the result of this test.
+    setup = relay.__wrapped__(lab)
+    try:
+        next(setup)
+        assert tcp_is_ready(lab.port)
+    finally:
+        setup.close()
+
+
+def test_the_relay_reports_a_port_that_stays_taken(lab, monkeypatch):  # noqa: F811
+    takers = taken(monkeypatch)
+    try:
+        with pytest.raises(OSError, match="Address already in use"):
+            next(relay.__wrapped__(lab))
+    finally:
+        for taker in takers:
+            taker.close()
