@@ -22,6 +22,11 @@ The Client lets a session in by itself when all of these hold:
 
 **Worker installations.** Condition 3 reads the Client's own memory of installations that had workers, and the current policy. A worker journal that can't be read doesn't stop ordinary chats: the key of a worker installation never leaves the Client, and joining writes no [proof](member-origin.md#the-rules).
 
+- If the Client's own memory or the current policy names the installation as a worker installation, the caller waits with `session_pending`, whether or not the worker journal can be read.
+- If only the unreadable journal could show that, the caller joins like an ordinary chat, without a proof. As long as the history can't be read, a yes for the app gives it no proof either, and the Client sends [no kind](member-origin.md#the-rules).
+
+The reason: an unreadable journal must not lock the person's ordinary chats out, and a session that joins this way gets no right to give orders.
+
 **A decision always wins.** Letting a session in never replaces `rejected`, also when both happen at the same moment: the write applies only while the session has no record or is `pending`.
 
 **What joining doesn't give.** No room, no invitation, no permission prompt of an app, no merging, no secret, and by itself [no right to give orders](#orders). Every room keeps its own rules. What does come along, as for every approved session today:
@@ -238,6 +243,7 @@ The command does this, in this order:
 | J11 | Nobody is signed in | The sentence about signing in. No session is recorded. After the sign-in the next call joins | fails |
 | J12 | A profile with only `enrollment_key` | `session_pending`, with a command that works as it stands | fails |
 | J13 | A session with the key of a worker installation that the supervisor didn't start, also after the policy is gone | `session_pending`. It never joins by itself | holds |
+| J19 | The worker journal can't be read. A session calls with the key of an installation that the Client's memory or the policy names as a worker installation, and another with a key that only the journal could show to be one | The first gets `session_pending`. The second joins without a proof, also after a yes for its app, and the Client sends no kind for it | fails |
 | J14 | The supervisor starts a worker | The worker starts as today, with the kind `worker` | holds |
 | J15 | An unknown key | Refused, and nothing is recorded | holds |
 | J16 | The Server can't be reached at the first `teamup_register` | `unavailable` with its next step. The repeat gives one member | fails |
@@ -306,7 +312,7 @@ Each step is one pull request with its tests. It also updates the older contract
 
 | Step | What | Cases |
 | --- | --- | --- |
-| 1 | **Joining without a question** in the Client, with the time and the folder for the list, the warning about `auto_approve: false`, and the texts for `session_pending`, a removed chat, `not_registered` and not being signed in | J1–J18, R1–R4, R7–R9 |
+| 1 | **Joining without a question** in the Client, with the time and the folder for the list, the warning about `auto_approve: false`, and the texts for `session_pending`, a removed chat, `not_registered` and not being signed in. The release notes say that `auto_approve: false` no longer holds back new chats, and how to remove one | J1–J19, R1–R4, R7–R9 |
 | 2 | **Remove** and **New** in Workspace | R5, R6 |
 | 3 | The remaining answers of the Client and `teamup-mcp`, with real paths | N1–N7 |
 | 4 | The answers of the DSH plugin | D4, D5, R10 |
@@ -314,7 +320,7 @@ Each step is one pull request with its tests. It also updates the older contract
 | 6 | `dsh-setup`, and the setup sentence that names it | D1–D3, D6–D8, D10 |
 | 7 | The runs with a weaker model | W1–W3 |
 | 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
-| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself counts as one without a yes | B1–B4 |
+| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself counts as one without a yes | B1–B4, and J19 with a yes for the app |
 
 **Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
 
