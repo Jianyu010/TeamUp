@@ -1,0 +1,189 @@
+name: Browser report proof 1086
+on:
+  push:
+    branches: [loop/1086-proof-browser]
+permissions:
+  contents: read
+jobs:
+  real:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install uv==0.11.14
+          uv venv
+      - name: Prepare Chromium for the browser scenarios
+        id: chromium
+        timeout-minutes: 10
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            timeout -k 10s 270s bash -ec '
+              uv pip install --python .venv/bin/python playwright==1.65.2
+              .venv/bin/python -m playwright install --with-deps --only-shell chromium
+            ' && exit 0
+          done
+          exit 1
+      - name: Launch Chromium
+        run: |
+          .venv/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              page=browser.new_page()
+              page.set_content('<title>Proof</title>')
+              assert page.title()=='Proof'
+              browser.close()
+          PY
+  failed:
+    runs-on: windows-2025
+    timeout-minutes: 14
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
+    steps:
+      - name: Prepare disposable installer
+        run: |
+          mkdir -p standins .venv/bin
+          printf '%s\n' '#!/bin/bash' 'exit 0' > .venv/bin/python
+          cat > standins/uv <<'SH'
+          #!/bin/bash
+          echo attempt >> attempts
+          exit 1
+          SH
+          chmod +x standins/uv .venv/bin/python
+          echo "$GITHUB_WORKSPACE/standins" >> "$GITHUB_PATH"
+      - name: Prepare Chromium for the browser scenarios
+        id: chromium
+        timeout-minutes: 10
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            uv pip install playwright==1.65.2 &&
+              uv run --no-sync python -m playwright install --only-shell chromium && exit 0
+          done
+          exit 1
+      - run: test "$(wc -l < attempts)" -eq 2
+  retry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
+    steps:
+      - name: Prepare disposable installer
+        run: |
+          mkdir -p standins .venv/bin
+          printf '%s\n' '#!/bin/bash' 'exit 0' > .venv/bin/python
+          cat > standins/uv <<'SH'
+          #!/bin/bash
+          echo attempt >> attempts
+          test "$(wc -l < attempts)" -gt 1
+          SH
+          chmod +x standins/uv .venv/bin/python
+          echo "$GITHUB_WORKSPACE/standins" >> "$GITHUB_PATH"
+      - name: Prepare Chromium for the browser benchmarks
+        id: chromium
+        timeout-minutes: 10
+        continue-on-error: true # browser benchmarks report setup failure with their own IDs
+        run: |
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            timeout -k 10s 270s bash -ec '
+              uv pip install --python .venv/bin/python playwright==1.65.2
+              .venv/bin/python -m playwright install --with-deps --only-shell chromium
+            ' && exit 0
+          done
+          exit 1
+      - run: test "$(wc -l < attempts)" -eq 2
+  timed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
+    steps:
+      - name: Prepare disposable installer
+        run: |
+          mkdir -p standins .venv/bin
+          printf '%s\n' '#!/bin/bash' 'exit 0' > .venv/bin/python
+          cat > standins/uv <<'SH'
+          #!/bin/bash
+          echo attempt >> attempts
+          sleep 90
+          SH
+          chmod +x standins/uv .venv/bin/python
+          echo "$GITHUB_WORKSPACE/standins" >> "$GITHUB_PATH"
+      - name: Prepare Chromium for the browser scenarios
+        id: chromium
+        timeout-minutes: 1
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            timeout -k 10s 270s bash -ec '
+              uv pip install --python .venv/bin/python playwright==1.65.2
+              .venv/bin/python -m playwright install --with-deps --only-shell chromium
+            ' && exit 0
+          done
+          exit 1
+  report:
+    needs: [real, failed, retry, timed]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check real outcomes and both report commands without publishing
+        env:
+          TEAMUP_CHROMIUM_LINUX: ${{ needs.real.outputs.chromium }}
+          TEAMUP_CHROMIUM_WINDOWS: ${{ needs.failed.outputs.chromium }}
+          TEAMUP_CHROMIUM_WINDOWS_PERF: ${{ needs.retry.outputs.chromium }}
+          TEAMUP_CHROMIUM_LINUX_UPDATES: ${{ needs.timed.outputs.chromium }}
+          TEAMUP_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "real=$TEAMUP_CHROMIUM_LINUX failed=$TEAMUP_CHROMIUM_WINDOWS retry=$TEAMUP_CHROMIUM_WINDOWS_PERF timed=$TEAMUP_CHROMIUM_LINUX_UPDATES"
+          mkdir -p incoming/nightly
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          rows=[dict(id=f'NS-{i}',title='Fixture',status='fail',duration_s=1,detail=('trace '*120)+'\nE   AssertionError: demo | detail') for i in range(12)]
+          Path('incoming/nightly/summary.json').write_text(json.dumps(dict(schema=1,suite='nightly',sha=os.environ['TEAMUP_SHA'],version=None,host=None,started_at=None,finished_at=None,scenarios=rows,metrics=[])))
+          PY
+          python3 -E -s -m scripts.ci.nightly --incoming incoming --out nightly.json --sha "$TEAMUP_SHA" --deployment-enabled false --base success --linux-updates skipped
+          python3 -E -s -m scripts.ci.results merge --suite weekly --out weekly.json incoming/nightly/summary.json
+          for suite in nightly weekly; do
+            rc=0
+            python3 -E -s -m scripts.ci.results status "$suite.json" > status.txt || rc=$?
+            test "$rc" -eq 1
+            grep '^::error::' status.txt | sed 's/^::error:://' | head -8 > issue.txt
+            test "$(grep -c Chromium issue.txt)" -eq 1
+            test "$(grep -c '^::error::NS-' status.txt)" -eq 12
+          done
+          test "$TEAMUP_CHROMIUM_LINUX" = success
+          test "$TEAMUP_CHROMIUM_WINDOWS" = failure
+          test "$TEAMUP_CHROMIUM_WINDOWS_PERF" = success
+          test "$TEAMUP_CHROMIUM_LINUX_UPDATES" = failure
+          grep -F 'AssertionError: demo \| detail' "$GITHUB_STEP_SUMMARY" > /dev/null
