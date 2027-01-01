@@ -282,7 +282,9 @@ Before Codex submission, reserve the event or batch under the current Server bin
 
 When the driver reports a failed turn for a room control from an earlier
 binding scope or epoch, the Client frees the slot and returns the control to
-waiting, even if the old chat read it. The read receipt stays intact. Reading
+waiting, even if the old chat read it. In that same transaction it clears the
+attempt mark for the original member only. Retraction leaves the mark alone.
+The read receipt stays intact. Reading
 does not count as a delivery attempt across bindings. For the current binding
 a read control settles as submitted after a failed turn and an unread one
 keeps the slot. Mentions and direct messages follow their own ended-turn rules.
