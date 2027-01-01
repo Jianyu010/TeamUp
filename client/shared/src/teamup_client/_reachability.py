@@ -142,9 +142,17 @@ DSH_BLOCKER_ACTIONS = {
 }
 
 
-def dsh_driver_blocker(kind, driver_attached, dsh_state):
-    """Name why a DSH session cannot be woken, or None when the driver is usable."""
-    if kind != "dsh" or driver_attached:
+def dsh_driver_blocker(kind, driver_attached, dsh_state, *, unusable=None):
+    """Name why a DSH session cannot be woken, or None when the driver is usable.
+
+    ``unusable`` is why a DSH driver that exists cannot wake this session now:
+    ``"state"`` (the selected state file is not usable at that moment) or
+    ``"app"`` (the app refused the connection or does not know the chat). A
+    driver whose state file is unusable counts as not attached. ``"app"``
+    keeps the plain ``no_driver`` reason, which fits, because the state file
+    is usable.
+    """
+    if kind != "dsh" or (driver_attached and unusable != "state"):
         return None
     return "driver_disabled" if dsh_state == "" else "driver_unavailable"
 

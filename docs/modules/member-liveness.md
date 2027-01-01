@@ -25,15 +25,15 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 
 | `state` | Meaning |
 | --- | --- |
-| `ready` | Wake is permitted for this session, a harness driver is attached (a known Codex thread, a live Claude Code socket, or another implemented driver), and recent wakes have not failed |
+| `ready` | Wake is permitted for this session, a harness driver is attached (a known Codex thread, a live Claude Code socket, or another implemented driver; for `dsh`, the selected state file is usable at that moment, with everything the driver chosen at startup requires (`tracked-queue-v1` in `capabilities` for the tracked DSH queue driver, not for the legacy DSH driver), and the app has not refused this chat), and recent wakes have not failed |
 | `disabled` | The owner turned wake off for this session, or it has no permitted rooms |
-| `no_driver` | Nothing is attached that TeamUp could wake |
+| `no_driver` | Nothing is attached that TeamUp could wake. For `dsh` this includes a state file that is not usable at that moment, and a chat whose connection the app refused or that the app answered `not_found` for |
 | `restricted` | Wake admits only a nonempty `senders` list, so TeamUp room notices such as check-ins cannot start a turn |
 | `held` | A tracked dispatch slot of this thread holds later deliveries back because the end of its turn is unknown ([MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026)) |
 | `failing` | The last three wake attempts within 30 minutes ended `failed` or `unknown` |
 | `polling` | The report would be `no_driver` or `failing`, but the Agent follows the Client's [poll instruction](mcp-client-v1.md#polling-when-wake-cannot-reach-the-harness) and read its notifications within the last 120 seconds |
 
-`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. It returns the same report to the bound Agent as `wake_readiness` from `teamup_binding_status` and `teamup_connect_wake`, together with a `blocker` code; see [Wake readiness](mcp-client-v1.md#wake-readiness). Setting `wake_connected` alone never makes a report `ready`. A malformed body returns 422 `invalid_request` and records no heartbeat.
+`rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. For a DSH chat, driver attachment follows the selected state file and the app's last refusal at the time the report is computed. It returns the same report to the bound Agent as `wake_readiness` from `teamup_binding_status` and `teamup_connect_wake`, together with a `blocker` code; see [Wake readiness](mcp-client-v1.md#wake-readiness). Setting `wake_connected` alone never makes a report `ready`. A malformed body returns 422 `invalid_request` and records no heartbeat.
 
 A Client whose Server does not advertise `reachability_held` sends `no_driver` in place of `held`, so that a blocked member does not count as reachable; `wake_readiness` for the Agent keeps `held`.
 

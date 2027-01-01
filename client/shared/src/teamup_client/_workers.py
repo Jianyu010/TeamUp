@@ -57,34 +57,47 @@ def _log(state, number=None, error=None):
     print(json.dumps(entry), file=sys.stderr, flush=True)
 
 
-async def clean_answers(socket, commands):
-    """Clean existing journals under the Client lock, before reconnect, even without a policy."""
+def _locked(error):
+    # Extended SQLite result codes retain the primary code in the low byte.
+    return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+async def clean_answers(socket, commands, *, defer_locked=False, retrying=False) -> bool:
+    """Clean under the Client lock before reconnect. Return True only for a deferred lock retry."""
     path = socket.with_name(socket.name + ".workers.sqlite3")
     try:
-        os.close(private_file(path))
+        try:
+            os.close(private_file(path))
+        except FileNotFoundError:
+            if retrying:  # Never replace a missing journal during repair.
+                raise
+            return False
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as check:
             if not check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='answers'").fetchone():
-                return
-    except FileNotFoundError:
-        return
+                return False
+        uri = path.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, autocommit=True, timeout=0 if defer_locked else 5)) as db:
+            db.execute("PRAGMA secure_delete = ON")
+            for answer in answers.pending(db):
+                if answer.text is None:
+                    continue
+                later = db.execute("""
+                    SELECT 1 FROM replies WHERE task=? AND event>? AND state IN ('running','sent')
+                """, (answer.task, answer.event)).fetchone()
+                stop = answer.expired(db) or bool(later)
+                status = await answer.queue(commands, give_up=stop)
+                if status == "confirmed":
+                    answers.settle(db, answer, delivered=True)
+                elif stop or status == "closed":
+                    answers.settle(db, answer, notify=True)
+                    _log("answer_notice_due", answer.number)
     except (LocalError, OSError, sqlite3.Error) as exc:
+        if defer_locked and _locked(exc):
+            return True
+        if retrying:
+            raise  # The retry loop owns the single diagnostic and backoff.
         _log("answer_journal_unavailable", error=exc)
-        return
-    with closing(sqlite3.connect(path, autocommit=True)) as db:
-        db.execute("PRAGMA secure_delete = ON")
-        for answer in answers.pending(db):
-            if answer.text is None:
-                continue
-            later = db.execute("""
-                SELECT 1 FROM replies WHERE task=? AND event>? AND state IN ('running','sent')
-            """, (answer.task, answer.event)).fetchone()
-            stop = answer.expired(db) or bool(later)
-            status = await answer.queue(commands, give_up=stop)
-            if status == "confirmed":
-                answers.settle(db, answer, delivered=True)
-            elif stop or status == "closed":
-                answers.settle(db, answer, notify=True)
-                _log("answer_notice_due", answer.number)
+    return False
 
 
 def _require(condition):
@@ -152,7 +165,9 @@ class Supervisor:
         self.tasks = set()
         self.locks = {}
         self.recovering = {}
+        self.ending = {}
         self.restoring = {}
+        self.opened = asyncio.Event()
         self.restore_started = None
         self.restore_failed = False
         self.restored_once = False
@@ -172,18 +187,64 @@ class Supervisor:
     def owns(self, identity):
         return identity[0] == self.install_id and identity[1] in self.owned
 
+    def ownership_pending(self, identity):
+        return identity[0] == self.install_id and not self.opened.is_set()
+
     def _schedule(self, coroutine):
         task = asyncio.create_task(coroutine)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
     @asynccontextmanager
-    async def running(self, wake_allowed, worker_actor, commands):
+    async def running(self, wake_allowed, worker_actor, commands, *, claim_leases, deferred=False):
+        self.claim_leases = claim_leases
         self.worker_actor = worker_actor
         self.commands = commands
+        self.wake_allowed = wake_allowed
+        with ExitStack() as stack:
+            if deferred or not self._open(stack):
+                _log("journal_locked")
+                self._schedule(self._retry_open(stack))
+            self._schedule(self._watch())
+            try:
+                yield
+            finally:
+                self.enabled = False
+                for task in self.tasks:
+                    task.cancel()
+                await asyncio.gather(*self.tasks, return_exceptions=True)
+                if self.revoked:
+                    # A legacy group that failed to stop still needs its proof.
+                    self.db.execute(
+                        "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
+                        "WHERE grant_id=? AND pid IS NOT NULL "
+                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
+                        (self.policy.digest,),
+                    )
+
+    async def _retry_open(self, stack):
+        reported = False
+        delay = 2
+        while True:
+            await asyncio.sleep(delay)
+            delay = 2
+            try:
+                if await clean_answers(self.socket, self.commands, defer_locked=True, retrying=True):
+                    continue
+                if self._open(stack, create=False):
+                    return
+            except (LocalError, OSError, sqlite3.Error, ValueError) as exc:
+                if not reported:
+                    _log("journal_unavailable", error=exc)
+                    reported = True
+                delay = 30
+
+    def _open(self, stack, *, create=True):
         path = self.socket.with_name(self.socket.name + ".workers.sqlite3")
-        os.close(private_file(path, create=True))
-        with closing(sqlite3.connect(path, autocommit=True)) as db, ExitStack() as stack:
+        os.close(private_file(path, create=create))
+        try:
+            uri = path.absolute().as_uri() + "?mode=rw"
+            db = stack.enter_context(closing(sqlite3.connect(uri, uri=True, autocommit=True, timeout=0)))
             self.db = db
             answers.initialize(db)
             db.executescript("""
@@ -204,7 +265,6 @@ class Supervisor:
             ):
                 if column not in columns:  # a journal written by an older Client
                     db.execute(f"ALTER TABLE launches ADD COLUMN {column} {kind}")
-            self.wake_allowed = wake_allowed
             if self.policy.ask or self.policy.on_join:
                 self.approvals = Approvals(self.policy, db)
                 if self.policy.on_join:
@@ -213,33 +273,39 @@ class Supervisor:
             # The second check, before this Client accepts any launch. It runs only
             # while this Client holds the lock next to its socket.
             interrupted = self._stop_leftovers()
-            # A queued answer must not overwrite an interrupted turn while its
-            # notice is waiting for the Server. Unrelated tasks stay independent.
+            interrupted.extend(self._unfinished_launches())
+            # Only the affected task waits for its notice. A first turn ends
+            # the session, while a follow-up can leave another reply queued.
             self.recovering = {row[0]: asyncio.Event() for row in interrupted}
+            self.ending = {
+                session: self.recovering[task]
+                for task, _, _, _, session, member, _, _, _, _, state in interrupted
+                if state == "starting" and session and member
+            }
             self._retire_unlinked_marks()
-            self.enabled = True
-            self._schedule(self._monitor_policy())
-            for answer in answers.pending(db):
-                if (answer.install, answer.room) == (self.install_id, self.room):
-                    self._schedule(self._resume_answer(answer))
-            self._schedule(self._watch())
-            if interrupted:
-                self._schedule(self._tell_lead(interrupted))
-            try:
-                yield
-            finally:
-                self.enabled = False
-                for task in self.tasks:
-                    task.cancel()
-                await asyncio.gather(*self.tasks, return_exceptions=True)
-                if self.revoked:
-                    # A legacy group that failed to stop still needs its proof.
-                    self.db.execute(
-                        "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
-                        "WHERE grant_id=? AND pid IS NOT NULL "
-                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
-                        (self.policy.digest,),
-                    )
+            pending = answers.pending(db)
+            claims = {worker.session for worker, _ in self._restorable(report=False)}
+            db.execute("PRAGMA busy_timeout = 5000")
+            # No await between claiming sessions, replacing stale leases and
+            # releasing delivery, including after a deferred journal open.
+            self.owned.update(claims, self.ending)
+            self.claim_leases(self.install_id)
+        except (sqlite3.Error, LocalError, OSError, ValueError) as exc:
+            self.owned.clear()
+            stack.close()
+            if _locked(exc):
+                return False
+            raise
+
+        self.opened.set()
+        self.enabled = True
+        self._schedule(self._monitor_policy())
+        for answer in pending:
+            if (answer.install, answer.room) == (self.install_id, self.room):
+                self._schedule(self._resume_answer(answer))
+        if interrupted:
+            self._schedule(self._tell_lead(interrupted))
+        return True
 
     def _reserve(self, task, kind, consent=None):
         self.policy.check()
@@ -330,6 +396,33 @@ class Supervisor:
                 pending.append((task, lead, number, kind, session, member, epoch, link, pid, started, state))
         return pending
 
+    def _unfinished_launches(self):
+        """A pre-keeper Client could post the first answer before writing active."""
+        rows = self.db.execute("""
+            SELECT task, lead_id, number, kind, session, member, epoch
+            FROM launches WHERE grant_id=? AND state='starting' AND pid IS NULL
+              AND ((install_id IS NULL AND room_id IS NULL AND lead_id IS NULL)
+                   OR (install_id=? AND room_id=? AND lead_id IS NOT NULL))
+              AND NOT EXISTS (SELECT 1 FROM answers WHERE answers.task=launches.task)
+        """, (self.policy.digest, self.install_id, self.room)).fetchall()
+        for task, lead, number, kind, session, member, epoch in rows:
+            if not (is_uuid(task) and is_integer(number, 1) and kind in self.policy.harnesses
+                    and (lead is None or is_uuid(lead))
+                    and (member is None or (is_uuid(member) and is_string(session) and is_integer(epoch, 1)))):
+                _log("leftover_invalid")
+                continue
+            if lead is None:
+                # Use only the requester saved under this exact grant.
+                lead = self.lead
+                if self.approvals and member is not None:
+                    try:
+                        lead = self.approvals.restore(task, kind).requester
+                    except ValueError:
+                        _log("interrupted_not_sent", number)
+                        self._try_settle_interruption(task, number)
+                        continue
+            yield task, lead, number, kind, session, member, epoch, None, None, None, "starting"
+
     def _interrupted_event(self, task, link, pid, started, state):
         running = [event for (event,) in self.db.execute(
             "SELECT event FROM replies WHERE task=? AND state='running'", (task,)
@@ -372,7 +465,13 @@ class Supervisor:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self._clear_record(task)
-            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+            ended = self.db.execute(
+                "UPDATE launches SET state='ended' WHERE task=? AND state='starting'", (task,)
+            ).rowcount
+            self.db.execute("""
+                UPDATE replies SET state='blocked' WHERE task=?
+                AND (state='running' OR (state='queued' AND ?))
+            """, (task, ended))
             self.db.execute("COMMIT")
         finally:
             if self.db.in_transaction:
@@ -423,14 +522,22 @@ class Supervisor:
                 sending = False
                 try:
                     worker = Worker(task, number, kind, session, member, epoch)
-                    event = self._interrupted_event(task, *row[7:])
-                    key = f"wake-{event}" if event else f"worker-{task}"
+                    if row[8] is None:  # No process record. The answer key may already be taken.
+                        event = None
+                        key = f"ended-{task}"
+                        text = (f"TeamUp · the worker for task #{number} ended when its Client stopped. "
+                                "If its answer isn't above, it will not come. It can't answer further messages. "
+                                "Please create a new task.")
+                    else:
+                        event = self._interrupted_event(task, *row[7:])
+                        key = f"wake-{event}" if event else f"worker-{task}"
+                        text = (f"TeamUp · the worker for task #{number} was interrupted "
+                                "when its Client stopped. This answer will not come.")
                     await self._notice_checks(worker, lead, event)
                     sending = True
                     await self._child(
                         worker, "send_message", room_id=self.room, client_message_id=key,
-                        text=(f"TeamUp · the worker for task #{number} was interrupted "
-                              "when its Client stopped. This answer will not come."),
+                        text=text,
                         mention_member_id=self._lead(worker),
                         **({"wake_event_id": event} if event else {}),
                     )
@@ -467,34 +574,39 @@ class Supervisor:
             if pending:
                 await asyncio.sleep(30)
 
-    async def _restore(self):
+    def _restorable(self, *, report):
         rows = self.db.execute("""
             SELECT task, number, kind, session, member, epoch, pid, state FROM launches
-            WHERE grant_id=? AND state IN ('active', 'queued')
+            WHERE grant_id=? AND (state IN ('active', 'queued') OR (state='ended' AND member IS NOT NULL))
         """, (self.policy.digest,)).fetchall()
-        # Snapshot with the rows. A notice may settle while we await a
-        # different worker's authority check below.
-        recovering = set(self.recovering)
-        temporary = None
         for row in rows:
             worker = Worker(*row[:6])
             if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
                     and worker.kind in self.policy.harnesses
                     and ((is_uuid(worker.member) and is_integer(worker.epoch, 1))
                          or (row[7] == "queued" and worker.member is None and worker.epoch is None))):
-                _log("restore_refused")
+                if report:
+                    _log("restore_refused")
                 continue
+            yield worker, row
+
+    async def _restore(self):
+        # Snapshot with the rows. A notice may settle while we await a
+        # different worker's authority check below.
+        recovering = set(self.recovering)
+        temporary = None
+        for worker, row in self._restorable(report=True):
             if worker.session in self.active:
                 continue
             # The Client delivers this worker's mentions from the claim on, also when
             # the attempt to take it back does not restore it.
             self.owned.add(worker.session)
-            if row[6] is not None and (row[7] == "queued" or worker.task not in recovering):
-                # The attempt ends here, and the Client still delivers this worker's
-                # mentions: one read identifies the session the claim now covers.
+            rejected = row[6] is not None and (row[7] == "queued" or worker.task not in recovering)
+            if row[7] == "ended" or rejected:
+                # Attach managed delivery for final refusals without reviving the worker.
                 with suppress(*_FAILURES):
                     await self._child(worker, "binding_status")
-                continue  # rejected process record
+                continue
             try:
                 if self.approvals:
                     worker.consent = self.approvals.restore(worker.task, worker.kind)
@@ -561,7 +673,22 @@ class Supervisor:
             await asyncio.sleep(1)
 
     async def _watch(self):
+        # Establish the usual history boundary even if the journal is busy.
+        # Do not advance past it until restoration and authority checks succeed.
         cursor = 0
+        scanned = False
+        while not self.opened.is_set():
+            try:
+                page = await self._controller("list_tasks", room_id=self.room, after=cursor, limit=100)
+                for task in page["tasks"]:
+                    _require(task["task_number"] > cursor)
+                    cursor = task["task_number"]
+                if not page.get("next_after"):
+                    scanned = True
+                    await self.opened.wait()
+            except _FAILURES:
+                await asyncio.sleep(2)
+
         ready = False
         last_error = None
         while self.enabled:
@@ -577,9 +704,12 @@ class Supervisor:
                     page = await self._controller("list_tasks", room_id=self.room, after=cursor, limit=100)
                     for task in page["tasks"]:
                         _require(task["task_number"] > cursor)
-                        if ready and self.sharing:
+                        if not ready and not scanned:
+                            cursor = task["task_number"]
+                            continue
+                        if self.sharing:
                             await self._offered_task(task)
-                        elif ready and (kind := self._candidate(task)):
+                        elif kind := self._candidate(task):
                             if self.approvals:
                                 try:
                                     roster = await self._check_authority(requester=task["creator_member_id"])
@@ -714,6 +844,8 @@ class Supervisor:
             return roster
 
     async def review(self, identity, session, method, params):
+        if not self.opened.is_set():
+            raise ClientError("unavailable", "Worker journal is temporarily unavailable")
         try:
             if method == "publish_worker_offer":
                 local = self.policy.controller
@@ -951,7 +1083,8 @@ class Supervisor:
         except asyncio.CancelledError:
             # The turn task has ended by now, so its group is stopped.
             if self.revoked:
-                self._clear_record(worker.task)
+                # Clearing the PID alone would look like an interrupted legacy launch.
+                self._settle_interruption(worker.task)
             raise
         self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
         _log("active", worker.number)
@@ -1038,6 +1171,10 @@ class Supervisor:
         waiting, and none of its time passes, until the Server answers about that
         binding again.
         """
+        await self.opened.wait()
+        if session in self.ending:
+            await self.ending[session].wait()
+            return
         wake = self.restoring.setdefault(session, asyncio.Event())
         waited, reachable, probe = 0.0, True, 0.0
         while self.enabled:
