@@ -13,6 +13,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from threading import Thread
 from uuid import uuid4
@@ -39,17 +40,40 @@ from test_member_origin_approval import (  # noqa: F401 - desk is a fixture
 )
 
 from tests._env import minimal_env, short_socket_dir
-from tests._source import MCP_PYTHONPATH
+from tests._source import CLIENT_PYTHONPATH, MCP_PYTHONPATH
 
 # Each app the way it really names its chat: the arguments of its teamup-mcp process, the
-# environment of its launch, and what its call carries.
+# environment of its launch, what its call carries, and the prefix its native ID has.
 APPS = {
-    "codex": (["--identity-source", "codex"], {}, lambda session: {"threadId": session}),
+    "codex": (["--identity-source", "codex"], {}, lambda session: {"threadId": session}, ""),
     "claude code": (["--identity-source", "claude-code"],
-                    lambda session: {"CLAUDE_CODE_SESSION_ID": session, "CLAUDECODE": "1"}, None),
-    "zcode": (["--zcode"], {}, lambda session: {"session_id": session}),
-    "dsh": (["--identity-source", "dsh"], lambda session: {"DSH_SESSION_ID": session}, None),
+                    lambda session: {"CLAUDE_CODE_SESSION_ID": session, "CLAUDECODE": "1"}, None, ""),
+    # ZCode's native ID matches (sess|session)_..., and explicit DSH mode reads TEAMUP_DSH_SESSION.
+    "zcode": (["--zcode"], {}, lambda session: {"session_id": session}, "session_"),
+    "dsh": (["--identity-source", "dsh"],
+            lambda session: {"DSH_SESSION_ID": session, "TEAMUP_DSH_SESSION": session}, None, ""),
 }
+
+
+def ask_as(desk, session, method, kind, **params):  # noqa: F811
+    """A call of the session itself with the key of the ordinary installation, as the app that
+    made the session."""
+    config = json.loads(desk.dev.config_path.read_text())
+    key, = (item["binding_key"] for item in config["installs"] if item["harness_instance_id"] == "ordinary")
+    return asyncio.run(call(desk.dev.socket_path, key, method, params, {"kind": kind, "id": session}))
+
+
+def ask_when_ready(desk, session, method, **params):  # noqa: F811
+    """The session's call, tried again while the Client is not answering yet: the socket's file
+    is there a moment before the Client answers on it."""
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            return desk.ask(session, method, **params)
+        except ClientError as error:
+            if error.code != "unavailable" or time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
 
 
 @asynccontextmanager
@@ -202,8 +226,8 @@ def test_each_app_joins_with_its_real_session_reference(desk):  # noqa: F811
     the same, and each chat has its own member."""
     async def scenario():
         members = {}
-        for app, (arguments, env, meta) in APPS.items():
-            session = str(uuid4())
+        for app, (arguments, env, meta, prefix) in APPS.items():
+            session = f"{prefix}{uuid4().hex}" if prefix else str(uuid4())
             async with adapter(desk, arguments, env(session) if callable(env) else env) as agent:
                 answer = await agent.call_tool(
                     "teamup_register", {"name": f"{app} chat", "description": "Joins."},
@@ -226,14 +250,14 @@ def test_without_a_sign_in_nothing_is_recorded_and_the_next_call_joins(desk):  #
     account_token = config.pop("account_token")
     config.pop("enrollment_key", None)
     desk.dev.config_path.write_text(json.dumps(config))
-    with desk.client():
+    with desk.dev.daemon():  # nobody is signed in, so the owner cannot call
         with pytest.raises(ClientError) as refused:
-            desk.ask(session, "register", name="New chat", description="Joins.")
+            ask_when_ready(desk, session, "register", name="New chat", description="Joins.")
         assert refused.value.code == "unauthorized", refused.value
         line = str(refused.value).strip().splitlines()[-1]
         assert line.startswith('Tell the person: "Please run this and sign in: '), line
         assert line.endswith('Then tell me to go on."'), line
-        assert f"login --config {desk.dev.config_path}" in line, line
+        assert f"login --config {desk.dev.config_path.resolve()}" in line, line
         assert "{" not in line and "}" not in line, f"a placeholder is left in the line: {line}"
         assert desk.sql("SELECT COUNT(*) FROM sessions WHERE session_key = ?", session) == [(0,)]
     config["account_token"] = account_token  # the person signs in
@@ -257,7 +281,9 @@ def test_the_registration_hook_makes_a_member_in_the_chosen_folder_only(desk):  
         )
         asyncio.run(hook(desk.dev, in_folder, install="ordinary", cwd=chosen))
         assert desk.state(in_folder) == "approved", "the hook left a question open"
-        assert desk.ask(in_folder, "binding_status")["state"] == "bound", "the chat is not a member"
+        assert ask_as(desk, in_folder, "binding_status", "codex")["state"] == "bound", (
+            "the chat is not a member"
+        )
 
 
 @pytest.fixture
@@ -277,12 +303,13 @@ def key_only():
             yield Desk(dev, None, port)
 
 
-def in_the_usual_shell(command):
+def in_the_usual_shell(command, desk):  # noqa: F811
     """The command as the answer gives it, in the usual shell of the system."""
+    env = minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=desk.dev.config_path.parent)
     if sys.platform == "win32":
-        return subprocess.run(["powershell", "-NoProfile", "-Command", command],
+        return subprocess.run(["powershell", "-NoProfile", "-Command", command], env=env,
                               capture_output=True, text=True, timeout=120, check=False)
-    return subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=120, check=False)
+    return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=120, check=False)
 
 
 def test_with_auto_approve_false_the_chat_joins_and_one_warning_names_the_remove_command(desk):  # noqa: F811
@@ -325,7 +352,7 @@ def test_a_profile_with_only_the_enrollment_key_waits_and_names_a_command_that_w
         command = line[len(opening):-1]
         assert command.endswith(f" approve ordinary {session}"), command
         assert "{" not in command and "}" not in command and "<" not in command, command
-        result = in_the_usual_shell(command)
+        result = in_the_usual_shell(command, key_only)
         assert result.returncode == 0, f"the command of the answer did not run: {result.stderr}"
         assert key_only.ask(session, "register", name="New chat", description="Joins.")["member_id"]
 
