@@ -398,6 +398,12 @@ An explicit wake grant or reconnection rechecks recovered unhandled mentions aga
 
 Room control notices use the same permission and have no sender. When the permission admits the room and a harness is attached, the Client hands each notice to the harness once as `TeamUp room {room_id}: {text}`, and the delivery can start a turn. This includes the `liveness_check`, `idle_check` and `member_unresponsive` kinds from [Member liveness](member-liveness.md), and `leadership_at_risk` from [Room leadership](leadership.md#deaf-leader), which the Client checks against the current `leadership_epoch` before it wakes the Agent. `teamup_list_rooms` returns each room's `leadership` projection from [Room leadership](leadership.md#leadership-projection). A permission with a nonempty `senders` list does not admit them, so they stay available only through `teamup_notifications`. The Client skips a notice when the room is archived, the session has left the room, or a `child_lease_due` notice no longer matches the room's `expires_at`. When connected to an older Server, the Agent can answer a current leadership challenge with `teamup_confirm_room_leadership` and the notice's `leadership_epoch`. The Client checks the epoch before it wakes the Agent.
 
+There is one exception to delivery once. If a room control turn fails under
+an earlier binding scope or epoch, the Client can deliver the notice again
+to its original member, even if it was read. Before delivery the Client
+rechecks the room, wake permission, leadership epoch and expiry as applicable.
+Each further retry requires another binding change and another failed turn.
+
 | `harness_state` | Meaning |
 | --- | --- |
 | `not_allowed` | No wake permission matches. The notification is available through `teamup_notifications`. Not final: see [Replaying `not_allowed` mentions](#replaying-not_allowed-mentions). |
