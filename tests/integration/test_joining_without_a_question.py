@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import time
@@ -255,9 +256,12 @@ def test_without_a_sign_in_nothing_is_recorded_and_the_next_call_joins(desk):  #
             ask_when_ready(desk, session, "register", name="New chat", description="Joins.")
         assert refused.value.code == "unauthorized", refused.value
         line = str(refused.value).strip().splitlines()[-1]
-        assert line.startswith('Tell the person: "Please run this and sign in: '), line
-        assert line.endswith('Then tell me to go on."'), line
-        assert f"login --config {desk.dev.config_path.resolve()}" in line, line
+        opening, closing = 'Tell the person: "Please run this and sign in: ', '. Then tell me to go on."'
+        assert line.startswith(opening) and line.endswith(closing), line
+        # The command as the Client writes it: its last three words are the login and the
+        # profile, the path in single quotes where the shell of the system needs them.
+        words = [quoted or bare for quoted, bare in re.findall(r"'([^']*)'|(\S+)", line[len(opening):-len(closing)])]
+        assert words[-3:] == ["login", "--config", str(desk.dev.config_path.resolve())], line
         assert "{" not in line and "}" not in line, f"a placeholder is left in the line: {line}"
         assert desk.sql("SELECT COUNT(*) FROM sessions WHERE session_key = ?", session) == [(0,)]
     config["account_token"] = account_token  # the person signs in
