@@ -510,6 +510,11 @@ worker is supported by the platform. It does not grant launch authority or overr
 the same until the Client ends, whatever happens in rooms. The status never shows
 a room or a permission as something the manager holds.
 
+`running_turns` is the number of worker turns running in this Client, including
+those a `--worker-policy` start runs in step 1. A status that cannot read the
+number is unavailable, never a count of zero. The command asks the Client's
+owner interface with the operation `worker_status`.
+
 From step 2 on, the same command also answers `permissions`, with the fields of
 the `show` action of `worker_permissions` for each record.
 
