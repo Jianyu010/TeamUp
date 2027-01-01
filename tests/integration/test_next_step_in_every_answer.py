@@ -37,6 +37,7 @@ from teamup_client.main import build_coordinator
 from teamup_server.collaboration import Collaboration
 from test_adapter_source import CODEX, adapter
 from test_codex_wake import CodexDeveloper, FakeCodex
+from test_dsh_identity_source import PIN, peer, refusals, with_client
 from test_joining_rights_and_removal import PROFILE, Chats, Refused, running
 from test_loop import (
     Developer,
@@ -45,6 +46,7 @@ from test_loop import (
     process,
     seed_accounts,
     tcp_is_ready,
+    tool,
     wait_for_start,
 )
 from test_member_origin_approval import (
@@ -288,7 +290,8 @@ def server_unreachable_on_register():
 
 def no_attempt_can_succeed():
     """The Client's own parts over a real upstream that can never open: a managed profile whose
-    ``server_socket`` is too long. A running Client can't show this: it exits at the start."""
+    ``server_socket`` is too long. It runs in process because a running Client can't have that
+    profile: it exits at the start."""
     with short_socket_dir() as root:
         port = available_port()
         dev = Developer(root, "alice", port)
@@ -462,13 +465,6 @@ def command(prefix, suffix):
     return check
 
 
-def with_profile(prefix, suffix):
-    def check(line, run):
-        assert line.startswith(prefix) and line.endswith(suffix), line
-        assert str(run.profile) in line, line
-    return check
-
-
 def server_refusal():
     def check(line, run):
         assert line.startswith('Tell the person: "TeamUp can\'t reach its Server. '), line
@@ -502,9 +498,10 @@ ROWS = [
         NEXT + "wait one minute, then call teamup_register again. Repeating it is safe."),
      server_unreachable_on_register),
     ("no_attempt_can_succeed", "unavailable", server_refusal(), no_attempt_can_succeed),
-    ("unknown_key", "unauthorized", with_profile(
+    ("unknown_key", "unauthorized", verbatim(
         'Tell the person: "The TeamUp entry in this app doesn\'t belong to the TeamUp that is running. '
-        'Please set the entry up again with a key from ', ' and restart this app."'), unknown_key),
+        'Please set the entry up again with a key from the TeamUp profile on this computer, '
+        'and restart this app."'), unknown_key),
     ("removed_chat", "unauthorized", command(*COMMANDS["removed_chat"]), removed_chat),
     ("waiting_with_the_old_key", "session_pending", command(*COMMANDS["waiting_with_the_old_key"]),
      waiting_with_the_old_key),
@@ -684,8 +681,8 @@ def test_the_sign_in_command_at_a_terminal_signs_in_and_the_chat_works_after_a_r
                                  desk.dev.config_path.parent)
         assert done == 0, text
         assert "TeamUp login saved." in text, text
-        desk.start()  # and starts it again the way it was started before
-        assert desk.tool(chat, "register", **PROFILE)["member_id"]
+        with desk.client():  # and starts it again the way it was started before
+            assert desk.tool(chat, "register", **PROFILE)["member_id"]
 
 
 def test_the_release_command_runs_unchanged_and_ends_the_old_connection():
@@ -712,6 +709,20 @@ def test_no_answer_holds_a_placeholder_a_key_a_token_or_a_password():
         assert not re.search(r"<[^<>]+>", message), (name, message)
         for secret in run.secrets:
             assert secret not in message, (name, "a key, a token or a password is in the answer")
+
+
+def test_an_unknown_key_gets_no_path_no_installation_and_no_session_id():
+    """N3 for the unknown key (Loop Lab msg-75161): the same on teamup_register and on
+    teamup_binding_status."""
+    with clients("alice") as (desk,):
+        chat, secrets = str(uuid4()), Run(desk).secrets
+        for method, arguments in (("register", PROFILE), ("binding_status", {})):
+            code, message = through_adapter(desk, method, chat=chat, key="no-such-key", **arguments)
+            assert code == "unauthorized", (method, message)
+            for word in (str(desk.dev.config_path.resolve()), str(desk.dev.socket_path), "ordinary", chat):
+                assert word not in message, (method, word, message)
+            for secret in secrets:
+                assert secret not in message, (method, "a key or a token is in the answer")
 
 
 def test_the_log_and_what_the_server_received_hold_no_path_and_no_command():
@@ -765,3 +776,23 @@ def test_taking_over_a_retired_member_names_the_other_member_and_register_works(
         assert last_line(message) == NEXT + "call teamup_register. You get an identity of your own.", message
         own = desk.tool(chat, "register", **PROFILE)["member_id"]
         assert own and own != member
+
+
+# The Lab lead's condition 2 (Loop Lab msg-75172): a retired shared pin
+
+
+def test_a_retired_shared_pin_gets_no_line_about_a_new_chat(socket_dir):
+    """With a retired shared pin the specific text replaces the general line: the answer holds
+    no "open a new chat", and no second next step next to the specific one."""
+    chat = str(uuid4())
+
+    async def scenario(developer):
+        async with peer(developer, {PIN: chat}, source=None) as shared:
+            await tool(shared, "register", **PROFILE)
+            await tool(shared, "retire_identity")
+            for name, text in (await refusals(shared)).items():
+                assert "open a new chat" not in text.lower(), (name, text)
+                lines = [each for each in text.splitlines() if each.startswith((NEXT, TELL))]
+                assert len(lines) <= 1, (name, text)
+
+    with_client(socket_dir, scenario)
