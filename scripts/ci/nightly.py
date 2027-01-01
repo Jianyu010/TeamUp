@@ -235,6 +235,7 @@ def judge(
     summary["finished_at"] = summary["finished_at"] or datetime.now(UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+    results.add_browser_failure(summary)
     return summary
 
 

@@ -228,6 +228,29 @@ def windows_exclusions(suite: str, policy: Path = POLICY_PATH) -> Any:
     return listed.get(suite, {}) if isinstance(listed, dict) else listed
 
 
+def add_browser_failure(summary: dict[str, Any]) -> None:
+    """Judge setup once after platform coverage, before the issue's eight-error cut."""
+    lanes = {"LINUX": "Linux", "WINDOWS": "Windows"}
+    if summary["suite"] == "nightly":
+        lanes.update(WINDOWS_PERF="Windows performance", LINUX_UPDATES="Linux updates")
+    failed = [
+        label
+        for key, label in lanes.items()
+        if os.environ.get(f"TEAMUP_CHROMIUM_{key}") == "failure"
+    ]
+    if failed:
+        summary["scenarios"].insert(
+            0,
+            {
+                "id": "chromium-setup",
+                "title": "Chromium preparation failed on " + ", ".join(failed),
+                "status": "error",
+                "duration_s": 0,
+                "detail": "The Chromium install step failed or timed out. Check its log.",
+            },
+        )
+
+
 def merge(
     suite: str,
     parts: list[Path],
@@ -280,6 +303,8 @@ def merge(
         _merge_windows(
             summary, parts, windows_part, windows_conclusion, exclusions or {}
         )
+    if suite == "weekly":
+        add_browser_failure(summary)
     summary["finished_at"] = summary["finished_at"] or _now()
     return summary
 
@@ -340,6 +365,21 @@ def red(summary: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in scenarios if s.get("status") in RED and not too_slow(s)]
 
 
+def _table_detail(row: dict[str, Any]) -> str:
+    detail = str(row.get("detail") or "")
+    if row.get("status") in RED:
+        # Pytest can append call logs, page events and a source location after
+        # the exception. Prefer its final exception line to those diagnostics.
+        lines = [line.strip() for line in detail.splitlines() if line.strip()]
+        for line in reversed(lines):
+            if re.match(r"^E\s+[\w.]*(?:Error|Exception|Failure|Timeout):", line):
+                detail = line[1:].strip()
+                break
+        else:
+            detail = lines[-1] if lines else ""
+    return " ".join(detail.splitlines()).replace("|", "\\|")[:160]
+
+
 def markdown(summary: dict[str, Any]) -> str:
     """A short table for the job summary and failure issues."""
     lines = [
@@ -352,7 +392,7 @@ def markdown(summary: dict[str, Any]) -> str:
         "| --- | --- | --- | --- |",
     ]
     for s in summary.get("scenarios") or []:
-        detail = str(s.get("detail") or "").replace("\n", " ").replace("|", "\\|")[:160]
+        detail = _table_detail(s)
         windows = " (Windows)" if platform_of(s) == "windows" else ""
         recorded = " (too slow, recorded only)" if too_slow(s) else ""
         lines.append(

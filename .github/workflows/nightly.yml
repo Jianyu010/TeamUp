@@ -34,6 +34,8 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90 # leaves time to report and clean up after step timeouts
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
     permissions:
       contents: read
     env:
@@ -73,11 +75,18 @@ jobs:
           browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
           echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
       - name: Prepare Chromium for the browser scenarios
-        timeout-minutes: 5
+        id: chromium
+        timeout-minutes: 10
         continue-on-error: true # the browser cases report setup failure with their own IDs
         run: |
-          uv pip install --python .venv/bin/python playwright==1.65.2
-          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            timeout -k 10s 270s bash -ec '
+              uv pip install --python .venv/bin/python playwright==1.65.2
+              .venv/bin/python -m playwright install --with-deps --only-shell chromium
+            ' && exit 0
+          done
+          exit 1
       - name: Scenarios (NS)
         id: scenarios
         timeout-minutes: 35
@@ -147,6 +156,8 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: windows-2025
     timeout-minutes: 90 # #599's limit; report the measured phase instead of raising it
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
     permissions:
       contents: read
     defaults:
@@ -181,11 +192,16 @@ jobs:
           browsers=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='teamup-browsers-'))")
           echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
       - name: Prepare Chromium for the browser scenarios
+        id: chromium
         timeout-minutes: 10
         continue-on-error: true # the browser cases report setup failure with their own IDs
         run: |
-          uv pip install playwright==1.65.2
-          uv run --no-sync python -m playwright install --only-shell chromium
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            uv pip install playwright==1.65.2 &&
+              uv run --no-sync python -m playwright install --only-shell chromium && exit 0
+          done
+          exit 1
       - name: Read the suite's excluded scenario IDs
         run: |
           set -euo pipefail
@@ -265,6 +281,8 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: windows-2025
     timeout-minutes: 90 # #599's limit; the runner stops early through --budget
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
     permissions:
       contents: read
     defaults:
@@ -299,11 +317,16 @@ jobs:
           browsers=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='teamup-browsers-'))")
           echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
       - name: Prepare Chromium for the browser benchmarks
+        id: chromium
         timeout-minutes: 10
         continue-on-error: true # the browser benchmarks report setup failure with their own IDs
         run: |
-          uv pip install playwright==1.65.2
-          uv run --no-sync python -m playwright install --only-shell chromium
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            uv pip install playwright==1.65.2 &&
+              uv run --no-sync python -m playwright install --only-shell chromium && exit 0
+          done
+          exit 1
       - name: Read the suite's excluded scenario IDs
         run: |
           set -euo pipefail
@@ -384,6 +407,8 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
     permissions:
       contents: read
     env:
@@ -402,13 +427,24 @@ jobs:
         run: |
           browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
           echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
-      - name: Prepare the isolated Server and browser test environment
+      - name: Prepare the isolated Server test environment
         run: |
           set -euo pipefail
           python3 -m pip install uv==0.11.14
           uv sync --frozen --all-packages
-          uv pip install --python .venv/bin/python playwright==1.65.2
-          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Prepare Chromium for the browser scenarios
+        id: chromium
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            timeout -k 10s 270s bash -ec '
+              uv pip install --python .venv/bin/python playwright==1.65.2
+              .venv/bin/python -m playwright install --with-deps --only-shell chromium
+            ' && exit 0
+          done
+          exit 1
       - name: Test Admin deployment, maintenance notice, restart and rollback
         run: uv run --no-sync pytest -q tests/scenarios/nightly_linux_updates -p no:cacheprovider
       - name: Keep Linux update verdicts
@@ -515,6 +551,10 @@ jobs:
       - name: Publish and judge
         id: judge
         env:
+          TEAMUP_CHROMIUM_LINUX: ${{ needs.suites.outputs.chromium }}
+          TEAMUP_CHROMIUM_WINDOWS: ${{ needs.windows.outputs.chromium }}
+          TEAMUP_CHROMIUM_WINDOWS_PERF: ${{ needs.windows-perf.outputs.chromium }}
+          TEAMUP_CHROMIUM_LINUX_UPDATES: ${{ needs.linux-updates.outputs.chromium }}
           GITHUB_TOKEN: ${{ github.token }}
           TEAMUP_SHA: ${{ github.sha }}
           BASE_CONCLUSION: ${{ needs.suites.result }}
