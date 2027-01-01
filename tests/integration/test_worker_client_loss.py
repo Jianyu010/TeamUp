@@ -396,7 +396,7 @@ def pause(pid, group, started):
         time.sleep(.01)
 def instrument(path, *args, **kwargs):
     db = connect(path, *args, **kwargs)
-    if str(path).endswith(".workers.sqlite3"):
+    if str(path).partition("?")[0].endswith(".workers.sqlite3"):  # A path, or a URI with its mode.
         db.create_function("pause_identity", 3, pause)
     return db
 sqlite3.connect = instrument
@@ -423,9 +423,21 @@ def verify_keeper(lab, proc, keeper):
     assert "teamup_harnesses.keeper" in process_field(lab, keeper, "command")
 
 
+def assert_gate_waits(lab, home, pid):
+    """The CLI replaces the gate in the same process, so the command tells which of them runs."""
+    assert "--gate" in process_field(lab, pid, "command"), "the CLI runs before the journal write"
+    assert turns(home) == 0 and not (home / "started").exists(), "the CLI ran before the journal write"
+
+
 @pytest.mark.parametrize("case", ["client", "keeper", "write_error", "go"])
 def test_no_cli_before_identity_commit(lab, case):
     home = lab.root / "dsh"
+    # The prompt comes late while the Client is busy, so the CLI marks its start before it reads.
+    program = lab.root / "harness"
+    source = program.read_text()
+    assert source.count("prompt = sys.stdin.read()") == 1
+    program.write_text(source.replace(
+        "prompt = sys.stdin.read()", '(home / "started").touch()\nprompt = sys.stdin.read()'))
     (home / "hold").write_text("1")
     with client(lab, "gate", checkpoint=True) as proc:
         with journal(lab) as db:
@@ -443,7 +455,8 @@ def test_no_cli_before_identity_commit(lab, case):
             wait_until(lambda: (lab.root / "writing").exists())
             pid, group, started = json.loads((lab.root / "identity").read_text())
             assert pid == group == os.getpgid(pid) and started not in ("", "None")
-            assert turns(home) == 0
+            time.sleep(0.3)  # An early CLI gets time to show.
+            assert_gate_waits(lab, home, pid)
             keeper = int(process_field(lab, pid, "ppid"))
             verify_keeper(lab, proc, keeper)
             initial = process_field(lab, pid, "lstart")
@@ -467,7 +480,7 @@ def test_no_cli_before_identity_commit(lab, case):
                 return
             wait_until(lambda: process_field(lab, pid, "stat")[:1] in ("", "Z"),
                        deadline - time.monotonic())
-            assert turns(home) == 0
+            assert turns(home) == 0 and not (home / "started").exists(), "the CLI ran without a journal record"
             if case == "write_error":
                 log = lab.root / "gate.log"
                 wait_until(lambda: "blocked" in log.read_text() or "failed" in log.read_text())
