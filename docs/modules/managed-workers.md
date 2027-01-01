@@ -222,13 +222,13 @@ requests after the scan wait for the journal and the usual permission checks.
 Worker mentions stay `waiting` without consuming their restore time. Interactive
 requests during the delay get the existing temporary `unavailable` error.
 
-A damaged or unreadable journal that prevents initialization still stops a
-Client started with the option. If the supervisor discovers the damage only
-after the lock clears, the Client keeps running, but the supervisor logs
-`journal_unavailable`, stops retrying and leaves worker mentions waiting
-until the Client restarts with a usable journal.
-Without the option, a failed cleanup still
-logs one redacted diagnostic and the Client starts without workers.
+A damaged or unreadable journal that prevents initialization at the first
+attempt still stops a Client started with the option. If another storage error
+appears after a startup lock, the Client logs `journal_unavailable` once,
+leaves a damaged file unchanged and retries every 30 seconds with the same
+waiting rules until workers can resume without a restart.
+Without the option, a failed cleanup still logs one redacted diagnostic
+and the Client starts without workers.
 
 ## Ownership and failure semantics
 
