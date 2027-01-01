@@ -441,6 +441,44 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
         assert desk.kinds_sent(other) == {"normal"}
 
 
+@pytest.mark.parametrize("history, reserved", [
+    ("readable", False), ("memory", False), ("journal", False), ("readable", True), ("journal", True),
+], ids=["readable", "no_memory", "no_journal", "reserved", "reserved_no_journal"])
+def test_the_owners_rejection_needs_no_worker_history(desk, history, reserved):  # noqa: F811
+    """The history only decides about approvals. ``owner_decision`` changes nothing about a rejection (#1102)."""
+    with desk.client():
+        # Two chats of each sort: one rejected with the field, and one without it to compare with.
+        waiting = [desk.knock() for _ in range(2)]
+        members = [member_without_a_kind(desk)[0] for _ in range(2)]
+        vouched = [session_with_a_proof(desk) for _ in range(2)]
+        undecided = desk.knock()
+    if reserved:
+        desk.sql("INSERT INTO worker_installations VALUES ('ordinary')")
+    if history != "readable":
+        make_unreadable(desk, history)
+    with desk.client():
+        for chat, twin in (waiting, members, vouched):
+            answers, proofs = [], [desk.proofs()]
+            for session, fields in ((twin, {}), (chat, {"owner_decision": True})):
+                answers.append(desk.decide(session, state="rejected", **fields))
+                proofs.append(desk.proofs())
+                assert desk.state(session) == "rejected"
+                with pytest.raises(ClientError) as error:
+                    desk.ask(session, "list_rooms")
+                answers[-1] = (answers[-1], error.value.code)
+            assert answers[0] == answers[1]
+            assert proofs[0] - proofs[1] == proofs[1] - proofs[2], "only one of them lost its proof"
+        # An approval by the owner's word still gets today's refusal, and changes nothing.
+        proofs = desk.proofs()
+        for session, state in ((undecided, "pending"), (waiting[0], "rejected")):
+            if history == "readable" and not reserved:
+                break
+            with pytest.raises(ClientError) as error:
+                desk.decide(session, owner_decision=True)
+            assert error.value.code == ("conflict" if history == "readable" else "unavailable")
+            assert (desk.state(session), desk.proofs()) == (state, proofs)
+
+
 @posix_terminal
 @HISTORIES
 @pytest.mark.parametrize("answer", ["yes", "no"])

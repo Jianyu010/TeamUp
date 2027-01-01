@@ -97,7 +97,7 @@ class Step:
 
     @property
     def may_measure(self):
-        return "stopped=true" in self.output.read_text().splitlines()
+        return "no_children_left=true" in self.output.read_text().splitlines()
 
 
 def _sleeps(tmp_path, pid_file, *, session="same-session", then="wait", limit=3, **kwargs):
@@ -321,6 +321,6 @@ def test_the_linux_lane_ends_its_scenarios_before_it_measures():
     assert 30 * 60 <= limit <= minutes * 60 - 30, "the step must act before GitHub stops it"
     step_id = re.search(r"\n        id: (\S+)", scenarios)[1]
     condition = re.search(r"\n        if: (.+)", perf)[1]
-    assert f"steps.{step_id}.outputs.stopped == 'true'" in condition
+    assert f"steps.{step_id}.outputs.no_children_left == 'true'" in condition
     part = re.search(r"--out (\S+)", scenarios)[1]
     assert part in steps["Summary"], "the report never reads the step's own result"
