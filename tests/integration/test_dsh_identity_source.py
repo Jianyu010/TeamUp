@@ -21,6 +21,7 @@ from test_loop import (
     available_port,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     tool,
     wait_for_start,
@@ -37,16 +38,24 @@ NO_CHAT_ID = "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp
 CALLS = {"register": REGISTER, "binding_status": {}, "release_binding": {}, "list_rooms": {}}
 
 
-def with_client(directory, scenario, *, auto_approve=True):
-    """Run ``scenario(developer)`` with a Server and a Client whose sessions are per chat."""
+def with_client(directory, scenario, *, signed_in=True):
+    """Run ``scenario(developer)`` with a Server and a Client whose sessions are per chat.
+
+    Without an account sign-in the profile only has the old shared key, and each chat waits for the owner.
+    """
     port = available_port()
-    developer = InstallDeveloper(directory, "alice", port, auto_approve=auto_approve)
+    developer = InstallDeveloper(directory, "alice", port)
+    keys = {}
+    if signed_in:
+        seed_accounts(private_data_dir(directory) / "server.db", developer)
+    else:
+        keys["alice"] = developer.enrollment_key
     with process(
         "teamup_server.main",
         "server/src",
         ["--db", private_data_dir(directory) / "server.db", "--port", port],
         directory / "server.log",
-        {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": developer.enrollment_key})},
+        {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},
     ) as server:
         wait_for_start(lambda: tcp_is_ready(port), server)
         with developer.daemon():
@@ -87,7 +96,7 @@ def test_a_missing_chat_id_is_refused_with_its_cause_and_the_way_forward(socket_
         assert_nothing_was_asked(developer)
 
     # An installation that asks its owner first shows that no approval is requested either.
-    with_client(socket_dir, scenario, auto_approve=False)
+    with_client(socket_dir, scenario, signed_in=False)
 
 
 @pytest.mark.parametrize("source", ["dsh", None], ids=["per-chat", "autodetected"])
@@ -122,7 +131,7 @@ def test_two_chat_ids_that_disagree_are_refused_and_neither_wins(socket_dir):
                 assert text.startswith("invalid_request: "), (name, text)
         assert_nothing_was_asked(developer)
 
-    with_client(socket_dir, scenario, auto_approve=False)
+    with_client(socket_dir, scenario, signed_in=False)
 
 
 def test_the_dsh_mode_reads_its_one_source_and_no_other_harness(socket_dir):
@@ -370,7 +379,7 @@ def test_an_owner_approves_the_chat_that_the_answer_names(socket_dir):
         async with peer(developer, {PIN: chats[1]}) as session:
             await tool(session, "register", error="session_pending", **REGISTER)
 
-    with_client(socket_dir, scenario, auto_approve=False)
+    with_client(socket_dir, scenario, signed_in=False)
 
 
 def test_the_process_ends_when_its_connection_closes(socket_dir):

@@ -151,7 +151,7 @@ def packaged_client(bundle, config, socket_path, workdir, username, password, en
 
 
 async def register(
-    client, mcp, config, workdir, socket_path, binding, session_id, env, *, approve
+    client, mcp, config, workdir, socket_path, binding, session_id, env, *, released
 ):
     params = StdioServerParameters(
         command=str(mcp),
@@ -172,8 +172,10 @@ async def register(
             "name": "Pilot QA",
             "description": "Verifies the installed Client package.",
         }
-        if approve:
-            await tool(agent, "register", error="session_pending", **fields)
+        # The package under test lets a signed-in chat in by itself (docs/modules/joining.md, the rule).
+        # An earlier release may still ask the owner first.
+        if released and (first := await agent.call_tool("teamup_register", fields)).isError:
+            assert first.content[0].text.startswith("session_pending: "), first
             await asyncio.to_thread(
                 checked,
                 [
@@ -251,7 +253,7 @@ def test_macos_client_package_sign_in_and_upgrade(ws):
                 binding,
                 session_id,
                 env,
-                approve=True,
+                released=bool(previous),
             )
         )
 
@@ -279,7 +281,7 @@ def test_macos_client_package_sign_in_and_upgrade(ws):
                     binding,
                     session_id,
                     env,
-                    approve=False,
+                    released=False,
                 )
             )
             == member_id
