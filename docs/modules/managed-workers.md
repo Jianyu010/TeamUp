@@ -531,7 +531,13 @@ interrupted.
 
 **Restart.** When the journal opens, even after a lock clears, the Client
 claims all validated worker sessions before it judges a saved answer or its
-failure notice. Each worker can send without waiting for another worker's
+failure notice. In the same step, the Client replaces any fallback lease
+loaded for a claimed session with the managed worker lease and removes the
+saved fallback. Until the journal identifies which sessions belong to the
+supervisor, mentions for that installation stay `waiting` and cannot go to
+a fallback driver. Other installations continue as usual.
+
+Each worker can send without waiting for another worker's
 network checks. A session that is still being restored has not refused the
 answer. Only confirmed delivery or a final reason listed under *Give up*
 ends recovery.
