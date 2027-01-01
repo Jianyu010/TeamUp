@@ -529,6 +529,10 @@ appears in a log, on stderr or in a status.
   in the same order: the message stays due, and one line on stderr says so. The
   next start with the option checks as usual and sends it. If the task is closed
   by then, nothing is sent.
+- If a storage error interrupts startup cleanup, the Client stops that cleanup
+  pass, writes one redacted diagnostic to stderr and continues starting, with
+  or without `--worker-policy`. The error never counts as delivery. The journal
+  keeps unfinished entries for cleanup at the next start.
 - A Client started without `--worker-policy` has no permission to send. It
   leaves younger answers in the journal for a later start with the option.
 - If no such Client starts again, nobody deletes the text. Copies of the profile
