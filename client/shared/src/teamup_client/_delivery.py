@@ -679,7 +679,11 @@ class DeliveryManager:
 
     def connecting(self, session: DeliverySession) -> asyncio.Event:
         self._support.pop(session.identity, None)
-        return self._connecting.setdefault(session.identity, asyncio.Event())
+        previous = self._connecting.get(session.identity)
+        ready = self._connecting[session.identity] = asyncio.Event()
+        if previous is not None:
+            previous.set()  # Wake old waiters so they can follow the replacement.
+        return ready
 
     def disconnected(self, session: DeliverySession, connection: asyncio.Event | None = None) -> None:
         # A cancelled watcher may finish after its replacement has started.
@@ -790,8 +794,7 @@ class DeliveryManager:
 
     async def sync_notifications(self, session: DeliverySession) -> None:
         # The first handout must not race the negotiation of reservation support.
-        connecting = self._connecting.get(session.identity)
-        if connecting is not None:
+        while (connecting := self._connecting.get(session.identity)) is not None and not connecting.is_set():
             await connecting.wait()
         # An initial binding uses the ordinary inbox. At every later epoch the
         # Server is the only source for which old, acknowledged pings still need work.
