@@ -318,6 +318,8 @@ Schema v14 adds batch reservation tracking while preserving single-event attempt
 binding's ambiguity evidence for unhandled mentions. Before upgrading a v13 Server, retain a
 quiesced v13 snapshot and the previous Server binary for rollback.
 
+Every new table or column must reach existing databases on startup, including those already at the current schema version.
+At version 20 the Server adds `inbox_events.wake_proof` if missing, leaving old rows `NULL` (unknown) and the version unchanged so v0.5.3 can still use the database.
 
 #### Pre-upgrade wake reply keys
 

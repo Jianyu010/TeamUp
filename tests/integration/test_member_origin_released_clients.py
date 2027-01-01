@@ -100,12 +100,12 @@ class Device:
         self.owner("decide_session", harness_instance_id=install, session_key=who[1], state="approved")
         return who
 
-    def command(self, *args):
+    def command(self, *args, group=("sessions",), env=None):
         """The owner's command, from the same release as the Client."""
         path = os.pathsep.join([*map(str, self.sources), CLIENT_PYTHONPATH])
         return subprocess.run(
-            [sys.executable, "-m", "teamup_client.main", "sessions", "--config", str(self.dev.config_path), *args],
-            env=minimal_env({"PYTHONPATH": path}, home=self.dev.config_path.parent),
+            [sys.executable, "-m", "teamup_client.main", *group, "--config", str(self.dev.config_path), *map(str, args)],
+            env=minimal_env({"PYTHONPATH": path, **(env or {})}, home=self.dev.config_path.parent),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
         )
 

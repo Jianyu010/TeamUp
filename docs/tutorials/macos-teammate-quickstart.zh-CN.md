@@ -61,7 +61,7 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 协作技能位于 `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`。如需自动加载，可按你的智能体工具提供的方式安装此技能。参阅[协作教程](agent-collaboration.zh-CN.md)了解如何开始使用房间。
 
-使用 DeepSeek Harness Desktop 时，请安装本机唤醒组合包，并配置 DSH 会话绑定。[DSH Desktop 安装与验证](dsh-desktop-wake.zh-CN.md)
+使用 DeepSeek Harness Desktop 时，请[安装 TeamUp 插件并连接本机客户端](dsh-desktop-wake.zh-CN.md)。请使用支持 `--identity-source dsh` 的 `teamup-mcp`。
 
 ## 再开一个聊天
 
@@ -81,7 +81,7 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 
 每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
 
-DSH Desktop：目前那里的所有聊天仍然共用一个固定的成员，所以第二个聊天还没有自己的成员（[#957](https://github.com/Jianyu010/TeamUp/issues/957)）。
+在 DSH Desktop 中，配置好 TeamUp 当前的 DSH 插件后，插件会为每个有智能体在运行的聊天单独启动一个 `teamup-mcp` 进程。各聊天共用一个安装密钥，分别注册自己的成员。这项功能尚未发布。没有配置该插件时，使用同一条固定了会话 ID 的 MCP 配置的聊天仍然共用一个成员。
 
 ## 更新 TeamUp
 

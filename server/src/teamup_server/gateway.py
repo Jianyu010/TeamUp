@@ -8,16 +8,18 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from inspect import iscoroutinefunction
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import unquote_to_bytes
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -30,7 +32,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Send
 
 from . import admin_updates, transport_tickets
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
@@ -174,37 +176,6 @@ def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-class _RememberFinished:
-    """Record a request whose handler ran on a worker thread and returned.
-
-    The health check reads it (docs/modules/server-health.md). A validation failure
-    answers before the handler, so it is no progress.
-    """
-
-    def __init__(self, app: ASGIApp, remember: Callable[[], None]) -> None:
-        self._app = app
-        self._remember = remember
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
-
-        async def remember_send(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                route = scope.get("route")
-                endpoint = getattr(route, "endpoint", None)
-                if (
-                    endpoint is not None
-                    and not iscoroutinefunction(endpoint)
-                    and message["status"] != 422
-                ):
-                    self._remember()
-            await send(message)
-
-        await self._app(scope, receive, remember_send)
-
-
 def _log_time(value: str) -> datetime:
     if _LOG_TIMESTAMP.fullmatch(value):
         try:
@@ -324,7 +295,20 @@ class _OwnerReleaseBinding(_Body):
     owner_override: Annotated[bool, Field(strict=True)] = False
 
 
-class _WakeAttempt(_Body):
+class _WakeSettlement(_Body):
+    taken_event_ids: Annotated[
+        list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]], Field(max_length=64)
+    ] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+    @field_validator("taken_event_ids")
+    @classmethod
+    def require_list(cls, value):
+        if value is None:
+            raise ValueError("Omit taken_event_ids when the outcome is unknown")
+        return value
+
+
+class _WakeAttempt(_WakeSettlement):
     attempt: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     action: Literal["reserve", "settle", "retract"]
@@ -358,7 +342,7 @@ class _RevivePrivateRoom(_Body):
     client_request_id: _ShortText | None = None
 
 
-class _WakeBatch(_Body):
+class _WakeBatch(_WakeSettlement):
     binding_epoch: Annotated[int, Field(strict=True, gt=0)]
     batch_number: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
     revision: Annotated[int, Field(strict=True, gt=0, lt=2**63)]
@@ -753,7 +737,7 @@ class _RoomCommand(_SyncRetirement):
 
 
 class _Reachability(_Body):
-    state: Literal["ready", "disabled", "no_driver", "restricted", "failing", "polling"]
+    state: Literal["ready", "disabled", "no_driver", "restricted", "held", "failing", "polling"]
     rooms: Annotated[
         list[Annotated[_Identifier, Field(json_schema_extra={"format": "uuid"})]],
         Field(max_length=500, json_schema_extra={"uniqueItems": True}),
@@ -938,7 +922,33 @@ class Gateway:
         def remember_finished() -> None:
             self._last_finished = monotonic()
 
-        app.add_middleware(_RememberFinished, remember=remember_finished)
+        class ProgressRoute(APIRoute):
+            """A route whose handler, once it ran on a worker thread and came back, is progress.
+
+            The health check reads it (docs/modules/server-health.md). An answer that comes
+            before the handler runs, or without a worker thread, is no progress; whatever
+            status the handler itself ends with is.
+            """
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                endpoint = args[1] if len(args) > 1 else kwargs.get("endpoint")
+                if endpoint is not None and not iscoroutinefunction(endpoint):
+
+                    @wraps(endpoint)
+                    def counted(*values: Any, **named: Any) -> Any:
+                        try:
+                            return endpoint(*values, **named)
+                        finally:
+                            remember_finished()
+
+                    if len(args) > 1:
+                        args = (args[0], counted, *args[2:])
+                    else:
+                        kwargs["endpoint"] = counted
+                super().__init__(*args, **kwargs)
+
+        # Every route from here on records the progress of its handler.
+        app.router.route_class = ProgressRoute
 
         @app.exception_handler(CollaborationError)
         async def collaboration_error(
@@ -2212,6 +2222,7 @@ class Gateway:
             limit: _Limit = 50,
             kinds: str | None = None,
             unprocessed: bool = False,
+            wake_settlement: bool = False,
         ) -> dict:
             return {
                 "events": collaboration.inbox(
@@ -2219,7 +2230,7 @@ class Gateway:
                     after,
                     limit,
                     _event_kinds(kinds),
-                    unprocessed=unprocessed,
+                    unprocessed=unprocessed, wake_settlement=wake_settlement,
                 )
             }
 
@@ -2253,7 +2264,10 @@ class Gateway:
         def wake_attempt(
             token: _Bearer, event_id: Annotated[int, Path(gt=0)], body: _WakeAttempt
         ) -> dict:
-            collaboration.wake_attempt(token, event_id, body.binding_epoch, body.action, body.attempt)
+            collaboration.wake_attempt(
+                token, event_id, body.binding_epoch, body.action, body.attempt,
+                taken_event_ids=body.taken_event_ids,
+            )
             return {"event_id": event_id}
 
         @app.post("/v1/inbox/wake-batch", dependencies=[Depends(_require_utf8)])
@@ -2261,6 +2275,7 @@ class Gateway:
             collaboration.wake_batch(
                 token, binding_epoch=body.binding_epoch, batch_number=body.batch_number,
                 revision=body.revision, action=body.action, event_ids=body.event_ids,
+                taken_event_ids=body.taken_event_ids,
             )
             return _WakeBatchReceipt(batch_number=body.batch_number, revision=body.revision)
 

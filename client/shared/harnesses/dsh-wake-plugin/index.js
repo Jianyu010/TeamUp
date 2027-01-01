@@ -1,5 +1,6 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -205,22 +206,43 @@ export async function startWakeBridge(
 
 export function apply(ctx, config = {}) {
   // Wake follows the agent, even if its tools are disabled or failed to start.
-  const isLive = config.perChat === true ? id => ctx.get('agents')?.get(id)?.id === id : undefined;
-  if (isLive) {
+  const connection = connectionOf(config);
+  const isLive = connection.state === 'none' ? undefined : id => ctx.get('agents')?.get(id)?.id === id;
+  if (config.perChat !== undefined) {
+    ctx.logger?.warn?.('TeamUp: perChat no longer counts. Every chat gets its own TeamUp process when the row '
+      + 'carries the connection; remove perChat from the plugin row.');
+  }
+  if (connection.state === 'complete') {
     const mount = scope => installPerChat(scope, config);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
+  } else if (connection.state === 'half') {
+    // Said here, once, so that it does not depend on the tools scope arriving.
+    ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has '
+      + (connection.missing === 'TEAMUP_SOCKET' ? 'TEAMUP_BINDING_KEY without TEAMUP_SOCKET' : 'TEAMUP_SOCKET without TEAMUP_BINDING_KEY') + '.');
+    const mount = scope => installGuardOnly(scope, config);
+    if (ctx.inject) ctx.inject(['tools'], mount);
+    else mount(ctx);
   } else {
-    warnSharedPin(ctx);
+    ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has no connection '
+      + '(TEAMUP_PROFILE, or TEAMUP_SOCKET with TEAMUP_BINDING_KEY).'
+      + (pinnedSharedEntry(ctx) ? ' A shared entry that pins a chat still answers every chat as that chat.' : ''));
   }
   let mounted = false;
+  let warning;
   const wake = scope => {
     mounted = true;
+    clearTimeout(warning);
     mountWake(scope, config, isLive);
   };
   if (ctx.inject) ctx.inject(['sessionController'], wake);
   else if (ctx.sessionController) wake(ctx);
-  if (!mounted) ctx.logger?.warn?.('TeamUp: wake bridge waiting for sessionController.');
+  if (!mounted) ctx.effect(() => {
+    warning = setTimeout(() => {
+      ctx.logger?.warn?.('TeamUp: wake bridge waiting for sessionController.');
+    }, 10_000);
+    return () => clearTimeout(warning);
+  });
 }
 
 function mountWake(ctx, config, isLive) {
@@ -243,19 +265,82 @@ function mountWake(ctx, config, isLive) {
 // Per-chat MCP lifecycle. The SDK loads only for an enabled chat.
 
 const REFUSAL = 'TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. '
-  + 'Use the per-chat TeamUp entry, or remove the shared entry that sets TEAMUP_DSH_SESSION in the profile.';
+  + 'Remove that entry from the profile\'s cordis.patch.yml and restart DSH Desktop; '
+  + 'TeamUp\'s DSH plugin then gives every chat its own TeamUp tools.';
 const UNKNOWN = 'TeamUp: the result is unknown. Check with teamup_read_messages or teamup_binding_status before repeating the call.';
 const DEFAULTS = { startLimitMs: 10000, callLimitMs: 300000, maxFailedStarts: 3 };
 
-function warnSharedPin(ctx) {
-  const pinned = [...(ctx.loader?.entries?.() ?? [])].some(({ options }) =>
+function pinnedSharedEntry(ctx) {
+  return [...(ctx.loader?.entries?.() ?? [])].some(({ options }) =>
     options?.name === '@deepseek-ai/dsh-mcp-client' && options.config?.env?.TEAMUP_DSH_SESSION);
-  if (pinned) ctx.logger?.warn?.('TeamUp: perChat is off. A shared entry sets TEAMUP_DSH_SESSION. Every chat acts as the pinned chat.');
+}
+
+function warnSharedPin(ctx) {
+  if (pinnedSharedEntry(ctx)) {
+    ctx.logger?.warn?.('TeamUp: a shared entry sets TEAMUP_DSH_SESSION. The guard refuses it; remove that entry '
+      + 'from the profile\'s cordis.patch.yml and restart DSH Desktop.');
+  }
+}
+
+/** How the row connects to the Client. There is no switch for the route; the connection decides. */
+function connectionOf(config) {
+  const settings = config?.env ?? config ?? {};
+  const named = (value) => typeof value === 'string' && value.trim().length > 0;
+  const profile = named(settings.TEAMUP_PROFILE);
+  const socket = named(settings.TEAMUP_SOCKET);
+  const key = named(settings.TEAMUP_BINDING_KEY);
+  if (profile || (socket && key)) return { state: 'complete' };
+  if (socket || key) return { state: 'half', missing: socket ? 'TEAMUP_BINDING_KEY' : 'TEAMUP_SOCKET' };
+  return { state: 'none' };
+}
+
+function guardMissing(ctx) {
+  const reason = typeof ctx.tools?.guard === 'function' ? 'failed to install' : 'is missing';
+  ctx.logger?.warn?.('TeamUp: DSH ' + hostVersion(ctx) + ' global tools.guard ' + reason
+    + '. No chat process starts and no TeamUp tools are registered; a shared TeamUp entry stays outside this plugin.');
+}
+
+/** A half connection is a mistake, not a wake-only row: refuse a shared entry and start no chat. */
+function installGuardOnly(ctx, config) {
+  const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
+  const guard = exec => {
+    if (!exec.name.startsWith(prefix) && !/^mcp__.+__teamup_/.test(exec.name)) return;
+    return { reason: REFUSAL };
+  };
+  let unguard;
+  try {
+    unguard = ctx.tools.guard(guard);
+  } catch {
+    guardMissing(ctx);
+    return;
+  }
+  ctx.effect(() => unguard);
+}
+
+async function stopTree(child, windows) {
+  if (!child?.pid) return;
+  try {
+    if (!windows) {
+      process.kill(-child.pid, 'SIGKILL');
+    } else if (child.exitCode === null && child.signalCode === null) {
+      // Keep the launcher alive until taskkill has had a chance to find its children.
+      await new Promise((resolve, reject) => {
+        execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
+          { windowsHide: true, timeout: 2000 }, error => error ? reject(error) : resolve());
+      });
+    }
+  } catch (error) {
+    if (windows || error.code !== 'ESRCH') throw error;
+  } finally {
+    if (child.exitCode === null && child.signalCode === null && child.kill('SIGKILL')) {
+      await once(child, 'exit');
+    }
+  }
 }
 
 // The SDK handles MCP framing and requests. Own the spawn so that closing a
 // chat also stops descendants of its launcher, even during initialization.
-function transportFor(sdk, config, id) {
+function transportFor(sdk, config, id, cleanup) {
   const input = new sdk.ReadBuffer();
   const env = {};
   for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR', 'LANG']) {
@@ -268,10 +353,10 @@ function transportFor(sdk, config, id) {
   env.TEAMUP_DSH_SESSION = id;
   const windows = process.platform === 'win32';
   let child;
-  let closed = false;
+  let closing;
   return {
     async start() {
-      if (closed || child) throw new Error('Transport unavailable');
+      if (closing || child) throw new Error('Transport unavailable');
       child = spawn(config.command ?? 'teamup-mcp', [...(config.args ?? []), '--identity-source', 'dsh'], {
         env, cwd: config.cwd, detached: !windows, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
       });
@@ -285,33 +370,24 @@ function transportFor(sdk, config, id) {
         try {
           input.append(chunk);
           let message;
-          while (!closed && (message = input.readMessage()) !== null) this.onmessage?.(message);
+          while (!closing && (message = input.readMessage()) !== null) this.onmessage?.(message);
         } catch {
           stop();
         }
       });
     },
     async send(message) {
-      if (closed || !child) throw new Error('Transport closed');
+      if (closing || !child) throw new Error('Transport closed');
       await new Promise((resolve, reject) => {
         child.stdin.write(sdk.serializeMessage(message), error => error ? reject(error) : resolve());
       });
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      if (child?.pid) {
-        try {
-          if (!windows) process.kill(-child.pid, 'SIGKILL');
-          else if (child.exitCode === null) {
-            spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 2000 });
-          }
-        } catch { /* The process group may have already exited. */ }
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        child.stdin.destroy();
-        child.stdout.destroy();
+    close() {
+      if (!closing) {
+        closing = cleanup(child, windows);
+        this.onclose?.();
       }
-      this.onclose?.();
+      return closing;
     },
   };
 }
@@ -326,7 +402,7 @@ function bounded(work, signal) {
   return Promise.race([work, cancelled]).finally(() => signal.removeEventListener('abort', abort));
 }
 
-function chatProcess(ctx, config, limits, id) {
+function chatProcess(ctx, config, limits, id, cleanup) {
   let client;
   let transport;
   let starting;
@@ -343,10 +419,10 @@ function chatProcess(ctx, config, limits, id) {
       const sdk = await bounded(import('@modelcontextprotocol/client'), signal);
       signal.throwIfAborted();
       phase = 'connecting to teamup-mcp';
-      const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.2' }, {
+      const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.4' }, {
         capabilities: {}, versionNegotiation: { mode: 'auto' },
       });
-      const wire = transportFor(sdk, config, id);
+      const wire = transportFor(sdk, config, id, cleanup);
       transport = wire;
       connection.onclose = () => {
         if (transport === wire) client = transport = undefined;
@@ -458,18 +534,32 @@ function installPerChat(ctx, config) {
   try {
     unguard = ctx.tools.guard(guard);
   } catch {
-    const reason = typeof ctx.tools?.guard === 'function' ? 'failed to install' : 'is missing';
-    ctx.logger?.warn?.('TeamUp: DSH ' + hostVersion(ctx) + ' global tools.guard ' + reason
-      + '. Per-chat tools are off. Remove any shared TeamUp entry that pins a chat.');
+    guardMissing(ctx);
     return;
   }
   ctx.effect(() => unguard);
+  // Only now does the guard refuse a pinned shared entry, so only now is the notice true.
+  warnSharedPin(ctx);
   for (const key of Object.keys(limits)) {
     if (config[key] !== undefined) limits[key] = config[key];
     if (!Number.isSafeInteger(limits[key]) || limits[key] <= 0) {
       ctx.logger?.warn?.('TeamUp: ' + key + ' must be a positive whole number.');
       return;
     }
+  }
+
+  // A disposed chat leaves entries immediately, but shutdown still owns its cleanup.
+  const pending = new Set();
+  function cleanup(child, windows) {
+    const done = stopTree(child, windows).catch(() => {
+      ctx.logger?.warn?.('TeamUp: could not stop the entire chat process tree.');
+    }).finally(() => {
+      child?.stdin.destroy();
+      child?.stdout.destroy();
+      pending.delete(done);
+    });
+    pending.add(done);
+    return done;
   }
 
   function disposed({ agent }) {
@@ -485,7 +575,7 @@ function installPerChat(ctx, config) {
     const header = agent.session?.header;
     const child = header?.parentSession || header?.isSeeded || ['subagent', 'fork'].includes(header?.origin);
     if (config.childAgentTools !== true && child) return;
-    const chat = chatProcess(ctx, config, limits, agent.id);
+    const chat = chatProcess(ctx, config, limits, agent.id, cleanup);
     const entry = { agent, chat, definitions: new Map() };
     entries.set(agent.id, entry);
     try {
@@ -510,6 +600,7 @@ function installPerChat(ctx, config) {
       stopCreated();
       stopDisposed();
       for (const entry of entries.values()) disposed(entry);
+      return Promise.all(pending);
     };
   });
 }

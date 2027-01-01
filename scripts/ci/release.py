@@ -18,6 +18,7 @@ Writes the ``data/releases.jsonl`` line to ``--out`` (nothing when no release is
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
 import os
@@ -328,6 +329,53 @@ def cut(
     return line
 
 
+RELEASE_LIST = "tests/_old_release.py"
+REMINDER = "[ci:release] Add the last release to the upgrade tests"
+BOT = "github-actions[bot]"  # who the release job is on GitHub
+
+
+def remind(gh: GitHub, sha: str) -> None:
+    """Keep one issue open while a release newer than the tests' list of releases exists."""
+    source = gh.call("GET", f"/contents/{RELEASE_LIST}?ref={sha}")
+    text = base64.b64decode(source["content"]).decode()
+    block = re.search(r"^RELEASES = \{(.*?)\}", text, re.MULTILINE | re.DOTALL)
+    if block is None:
+        raise ValueError(f"no RELEASES in {RELEASE_LIST}")
+    names = re.findall(r"[\"']v(\d+)\.(\d+)\.(\d+)[\"']", block[1])
+    listed = max(tuple(map(int, name)) for name in names)
+    missing = {version: at for version, at in tags(gh).items() if version > listed}
+    existing = [
+        issue
+        for issue in gh.pages(
+            "/issues?state=open&creator=github-actions%5Bbot%5D", limit=10
+        )
+        if "pull_request" not in issue
+        and issue.get("title") == REMINDER
+        and (issue.get("user") or {}).get("login") == BOT
+    ]
+    if not missing:
+        for issue in existing:
+            gh.call(
+                "PATCH",
+                f"/issues/{issue['number']}",
+                {"state": "closed", "state_reason": "completed"},
+            )
+        return
+    body = (
+        f"These published releases are newer than the newest one in `RELEASES` of `{RELEASE_LIST}`:\n\n"
+        + "\n".join(
+            f"- `v{render(version)}`: `{at}`" for version, at in sorted(missing.items())
+        )
+        + "\n\nAdd at least the last one, at the end. Until then no test covers an update from it or a way back "
+        "to it. No merge is blocked. This issue closes itself when the list has the last release."
+    )
+    if existing:
+        gh.call("PATCH", f"/issues/{existing[0]['number']}", {"body": body})
+        return
+    labels = ["type/test", "source/ci", "priority/medium"]
+    gh.call("POST", "/issues", {"title": REMINDER, "body": body, "labels": labels})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="release", description=__doc__.splitlines()[0]
@@ -348,6 +396,11 @@ def main(argv: list[str] | None = None) -> int:
     line = cut(gh, args.kind, args.sha, evidence, args.run_url, args.dry_run)
     if line and args.out:
         args.out.write_text(json.dumps(line) + "\n")
+    if not args.dry_run:
+        try:
+            remind(gh, args.sha)
+        except Exception as exc:  # noqa: BLE001 - the release is out, so nothing here may fail it
+            print(f"::warning::could not check the tests' list of releases: {exc!r}")
     return 0
 
 

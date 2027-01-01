@@ -42,8 +42,8 @@ INSTALL = "claude-code@mac"  # The name InstallDeveloper gives its one installat
 PIN = "TEAMUP_DSH_SESSION"
 REFUSAL = (
     "TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat "
-    "made it. Use the per-chat TeamUp entry, or remove the shared entry that sets "
-    "TEAMUP_DSH_SESSION in the profile."
+    "made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; "
+    "TeamUp's DSH plugin then gives every chat its own TeamUp tools."
 )
 # teamup-mcp from this checkout, which also records when it starts and when it ends by itself.
 # Each process has a file of its own: on Windows, two processes that append to one file at the
@@ -53,7 +53,7 @@ import json, os, sys, time
 journal = os.path.join(sys.argv.pop(1), f"{time.time_ns():020}-{os.getpid()}.jsonl")
 def note(event):
     with open(journal, "a", encoding="utf-8") as file:
-        file.write(json.dumps([event, os.getpid(), os.environ.get("TEAMUP_DSH_SESSION")]) + "\\n")
+        file.write(json.dumps([event, os.getpid(), os.environ.get("TEAMUP_DSH_SESSION"), os.getppid()]) + "\\n")
 sys.path[:0] = json.loads(sys.argv.pop(1))
 from teamup_mcp.main import main
 note("start")
@@ -96,19 +96,23 @@ class DshHost:
                 answer = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(answer, dict) and (future := self.waiting.pop(answer.get("id"), None)):
+            future = self.waiting.pop(answer.get("id"), None) if isinstance(answer, dict) else None
+            if future and not future.done():  # Nobody waits any more for a late answer.
                 future.set_result(answer)
         for future in self.waiting.values():
-            future.set_exception(AssertionError("The DSH host ended"))
+            if not future.done():
+                future.set_exception(AssertionError("The DSH host ended"))
         self.waiting.clear()
 
     async def ask(self, op, **params):
-        self.last += 1
-        future = asyncio.get_running_loop().create_future()
-        self.waiting[self.last] = future
-        self.child.stdin.write(json.dumps({"id": self.last, "op": op, **params}).encode() + b"\n")
-        await self.child.stdin.drain()
-        answer = await asyncio.wait_for(future, allow(60))
+        self.last = number = self.last + 1
+        future = self.waiting[number] = asyncio.get_running_loop().create_future()
+        try:
+            self.child.stdin.write(json.dumps({"id": number, "op": op, **params}).encode() + b"\n")
+            await self.child.stdin.drain()
+            answer = await asyncio.wait_for(future, allow(60))
+        finally:
+            self.waiting.pop(number, None)
         self.world.printed.append(json.dumps(answer))
         if "error" in answer:
             raise AssertionError(answer["error"])
@@ -130,6 +134,21 @@ class DshHost:
             "call_named", chat=chat, name=f"mcp__teamup__teamup_{name}", args=arguments
         )
         return settle(answer, error)
+
+    async def crash(self, pid):
+        """Kill this TeamUp process and return once DSH has handled its closed connection.
+
+        DSH shows no sign of that, so this goes by order, not by time. The connection is closed
+        when every process that held it is gone: this one and, in a Windows virtual environment,
+        the launcher that DSH started it through. DSH then learns of it no later than in the
+        round of its event loop that reads the next request, so before anything that is sent
+        after the answer to that request.
+        """
+        [parent] = {row[3] for row in self.world.journaled() if row[1] == pid}
+        started = {pid} | ({parent} - {self.child.pid})
+        os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+        await until(lambda: not any(map(alive, started)))
+        await self.ask("logs")
 
     async def register(self, chat):
         return (await self.call(chat, "register", **role(chat)))["member_id"]
@@ -195,14 +214,14 @@ class World:
         }
 
     def row(self, connection=None, **settings):
-        """The plugin's row with the route on.
+        """The plugin's row with how to start teamup-mcp and how to connect it.
 
         The contract names what the row carries, and DSH's own rows carry a process environment
         under ``env``, so the connection is given in both places.
         """
         connection = connection or self.connection()
         return {
-            "perChat": True, **self.launch("--identity-source", "dsh"),
+            **self.launch("--identity-source", "dsh"),
             "env": connection, **connection, **settings,
         }
 
@@ -211,16 +230,18 @@ class World:
         env = self.connection() | ({PIN: pin} if pin else {})
         return {"teamup": {**self.launch(*arguments), "env": env}}
 
-    def processes(self, event="start", chat=None):
-        rows = [
+    def journaled(self):
+        return [
             json.loads(line)
             for file in sorted(self.journal.iterdir())
             for line in file.read_text("utf-8").splitlines(True) if line.endswith("\n")
         ]
-        return [pid for kind, pid, owner in rows if kind == event and chat in (None, owner)]
+
+    def processes(self, event="start", chat=None):
+        return [pid for kind, pid, owner, _ in self.journaled() if kind == event and chat in (None, owner)]
 
     @asynccontextmanager
-    async def host(self, plugin=None, shared=None):
+    async def host(self, plugin=None, shared=None, path=None):
         options = {
             "sessions": str(self.directory / "sessions"),
             "patch": self.profile.patch,
@@ -232,7 +253,7 @@ class World:
             child = await asyncio.create_subprocess_exec(
                 self.profile.node, self.profile.host, "serve", json.dumps(options),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
-                env=minimal_env(), limit=2**24,
+                env=minimal_env({"PATH": str(path)} if path else None), limit=2**24,
             )
         host = DshHost(child, self)
         ready = host.waiting[0] = asyncio.get_running_loop().create_future()
@@ -261,17 +282,32 @@ class World:
     def assert_no_secret_was_printed(self):
         path = self.dsh.socket_path.with_name(f"{self.dsh.socket_path.name}.notices.sqlite3")
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
-            tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-            tokens = {
-                token for table in tables
-                if "member_token" in {row[1] for row in db.execute(f"PRAGMA table_info('{table}')")}
-                for (token,) in db.execute(f"SELECT member_token FROM '{table}'") if token
-            }
+            tokens = member_tokens(db)
         assert tokens, "This test found no member token to look for"
         logs = [(self.directory / "dsh.log").read_text("utf-8", "replace"), self.dsh.log.read_text("utf-8", "replace")]
         for text in (*self.printed, *logs):
             for secret in (self.dsh.install_key, *tokens):
                 assert secret not in text, "A binding key or member token was printed"
+
+
+def member_tokens(db):
+    """Every member token in any table of a database."""
+    tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return {
+        token for table in tables
+        if db.execute("SELECT 1 FROM pragma_table_info(?) WHERE name = 'member_token'", (table,)).fetchone()
+        for (token,) in db.execute('SELECT member_token FROM "{}"'.format(table.replace('"', '""'))) if token
+    }
+
+
+def test_the_search_for_secrets_reads_a_table_of_any_name():
+    with closing(sqlite3.connect(":memory:")) as db:
+        for number, name in enumerate(("plain", "it's", 'a "quoted" one', "both ' and \"")):
+            quoted = name.replace('"', '""')
+            db.execute(f'CREATE TABLE "{quoted}" (member_token TEXT)')
+            db.execute(f'INSERT INTO "{quoted}" VALUES (?), (NULL)', (f"token-{number}",))
+        db.execute("CREATE TABLE other (name TEXT)")
+        assert member_tokens(db) == {f"token-{number}" for number in range(4)}
 
 
 @pytest.fixture
@@ -388,9 +424,7 @@ def test_two_calls_at_once_after_a_crash_stay_with_the_same_member(world):
                 members = {chat: await host.register(chat) for chat in (first, second)}
                 assert members[first] != members[second]
                 [pid] = here.processes(chat=first)
-                os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
-                await until(lambda: not alive(pid))
-                await asyncio.sleep(0.2)  # DSH learns of it from the closed connection.
+                await host.crash(pid)
                 await asyncio.gather(*(assert_member(host, first, members[first]) for _ in range(2)))
                 assert len(here.processes(chat=first)) == 2
                 await assert_member(host, second, members[second])
@@ -525,6 +559,94 @@ def test_a_retired_pin_is_the_named_cause_and_the_route_is_the_way_out(world):
     world(scenario)
 
 
+@pytest.mark.parametrize("old_setting", [{}, {"perChat": True}, {"perChat": False}], ids=["none", "on", "off"])
+@pytest.mark.parametrize("entry", ["removed", "left"])
+def test_two_chats_after_a_retired_pin_are_two_new_members(world, entry, old_setting):
+    """The reported fault: one fixed chat was retired, and every other chat was refused with it."""
+    async def scenario(here):
+        pinned, first, second = chats(3)
+        shared = here.shared_entry(pinned)
+        with here.dsh.daemon():
+            async with here.host({}, shared) as host:  # Before: only the shared entry.
+                await host.ask("chat", chat=pinned)
+                retired = (await host.shared(pinned, "register", **role(pinned)))["member_id"]
+                await host.shared(pinned, "retire_identity")
+                await host.ask("chat", chat=first)
+                await host.shared(first, "register", error="member_retired", **role(first))
+
+            row = here.row(**old_setting)
+            async with here.host(row, shared if entry == "left" else None) as host:
+                await host.open(first, op="reopen")
+                await host.open(second)
+                members = await asyncio.gather(host.register(first), host.register(second))
+                assert len({retired, *members}) == 3
+                for chat, member in zip((first, second), members, strict=True):
+                    await assert_member(host, chat, member)
+                if entry == "left":
+                    # In a chat, the entry's name belongs to the chat's own tool.
+                    for chat, member in zip((first, second), members, strict=True):
+                        assert (await host.shared(chat, "register", **role(chat)))["member_id"] == member
+                    text = await host.shared(None, "register", error=REFUSAL, **role(first))
+                    assert "member_retired" not in text
+
+                # The retired chat itself has its own process, which doesn't bring its identity back.
+                await host.open(pinned, op="reopen")
+                text = await host.call(pinned, "register", error="member_retired", **role(pinned))
+                assert "start a new chat" in text.lower() and PIN not in text
+                await host.call(pinned, "list_rooms", error="member_retired")
+                for chat, member in zip((first, second), members, strict=True):
+                    await assert_member(host, chat, member)
+
+    world(scenario)
+
+
+@pytest.mark.parametrize("pin", ["live", "retired"])
+@pytest.mark.parametrize(("lacks", "old_setting"), [
+    ("command", {}), ("command", {"perChat": True}),
+    ("TEAMUP_SOCKET", {}), ("TEAMUP_BINDING_KEY", {}), ("connection", {}),
+], ids=["command", "command-perChat-on", "TEAMUP_SOCKET", "TEAMUP_BINDING_KEY", "connection"])
+def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, old_setting, pin):
+    """Only a row without any connection leaves the entry alone. Every other one was meant to be set up."""
+    async def scenario(here):
+        pinned, other = chats(2)
+        shared = here.shared_entry(pinned)
+        row = here.row()
+        gone = {"command": ["command"], "connection": here.connection()}.get(lacks, [lacks])
+        row["env"] = {name: value for name, value in row["env"].items() if name not in gone}
+        row = {name: value for name, value in row.items() if name not in gone} | old_setting
+        empty = here.directory / "path"  # So that the default command never finds a teamup-mcp of this computer.
+        empty.mkdir()
+        with here.dsh.daemon():
+            async with here.host({}, shared) as host:
+                await host.ask("chat", chat=pinned)
+                member = (await host.shared(pinned, "register", **role(pinned)))["member_id"]
+                if pin == "retired":
+                    await host.shared(pinned, "retire_identity")
+
+            async with here.host(row, shared, path=empty) as host:
+                started = len(here.processes())
+                await host.ask("reopen", chat=pinned)
+                await host.ask("chat", chat=other)
+                for chat in (pinned, other):
+                    if lacks != "connection":
+                        text = await host.shared(chat, "register", error=REFUSAL, **role(chat))
+                        assert "member_retired" not in text
+                    elif pin == "retired":
+                        text = await host.shared(chat, "register", error="member_retired", **role(chat))
+                        assert has_notice(text, pinned)
+                    else:
+                        answer = await host.shared(chat, "register", **role(pinned))
+                        assert answer["member_id"] == member and has_notice(answer.text, pinned)
+                    assert await host.ask("own_tools", chat=chat) == {}
+                assert len(here.processes()) == started
+                logs = [line for line in await host.ask("logs") if "teamup" in line.lower()]
+                if lacks != "command":
+                    assert any(lacks in line for line in logs), logs
+            assert set(here.dsh.sessions()) == {pinned}
+
+    world(scenario)
+
+
 def test_switching_the_route_off_and_on_again(world):
     async def scenario(here):
         pinned, other, child = chats(3)
@@ -621,9 +743,9 @@ async def woken(here, settings=None, shared=None, room_id=None):
         here.dsh.config_path.write_text(json.dumps(config | {"dsh_state": str(here.state)}))
         with here.sender.daemon(), here.dsh.daemon():
             async with here.sender.agent() as sender:
-                owner = None
                 if room_id is None:
-                    owner, room_id = await register_sender(sender, "DSH chats")
+                    _, room_id = await register_sender(sender, "DSH chats")
+                owner = (await tool(sender, "binding_status"))["bound_member"]
 
                 async def join(chat):
                     member = await host.register(chat)

@@ -8,8 +8,9 @@
 //   child        start a process of its own           stubborn  ignore SIGTERM and a closed stdin
 // Everything that happens is appended to <directory>/events.jsonl.
 //
-// The arguments of a call choose its answer: `after` milliseconds, `never`, or `exit` to end the
-// process while the call is running. `tag` marks the call in events.jsonl.
+// The arguments of a call choose its answer: `after` milliseconds, `never`, `exit` to end the
+// process while the call is running, or `hangup` to break the connection and live on. `tag` marks
+// the call in events.jsonl.
 
 import { spawn } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, openSync, readFileSync } from 'node:fs';
@@ -62,6 +63,16 @@ const TOOLS = ['teamup_register', 'teamup_binding_status', 'teamup_list_rooms'].
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 const tags = new Map();
 
+/** Break the connection without ending: close the output. On Windows a Node.js process can't do
+ * that: closeSync ignores the descriptors 0 to 2 there, and process.stdout is a second handle. So
+ * it sends JSON that is no message, which ends the connection as well. */
+function hangup() {
+  const how = process.platform === 'win32' ? 'no message' : 'closed';
+  if (how === 'closed') closeSync(1);
+  else process.stdout.write('{"no":"message"}\n');
+  record('hangup', { how });
+}
+
 function answer({ id, method, params }) {
   switch (method) {
     case 'initialize':
@@ -79,6 +90,7 @@ function answer({ id, method, params }) {
       tags.set(id, args.tag ?? null);
       record('call', { tool: name, tag: args.tag ?? null });
       if (args.exit) return process.exit(9);
+      if (args.hangup) return hangup();
       if (args.never) return undefined;
       return setTimeout(() => {
         record('answered', { tag: args.tag ?? null });

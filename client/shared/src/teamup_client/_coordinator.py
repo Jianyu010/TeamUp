@@ -63,6 +63,8 @@ class Coordinator:
         self._open_console = open_console
         self._review_worker = review_worker
         self._reachability_supported = True
+        self._presence_checked: set[str] = set()
+        self._held_support: set[str] = set()
         self._workers: set[asyncio.Task] = set()
         self._hidden_checks: dict[tuple[str, str], asyncio.Event] = {}  # one per open stream
 
@@ -1117,6 +1119,8 @@ class Coordinator:
         status = self.delivery.wake_delivery(
             session.identity, release_enabled=self._release_enabled(session)
         ) if session else None
+        if status and status["state"] == "reconciling":
+            return {"state": "reconciling", "action": status["action"]}
         if status and "reason" in status:
             return {"reason": status["reason"], "action": status["action"]}
         return {}
@@ -1144,6 +1148,8 @@ class Coordinator:
             return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return
+        self._presence_checked.add(session.binding.member_token)
+        self.delivery.connecting(session)
         for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
             self._start_worker(session, worker(session.binding, session))
 
@@ -1151,6 +1157,7 @@ class Coordinator:
         for worker in session.workers:
             worker.cancel()
         session.workers.clear()
+        self.delivery.set_settlement_support(session, False)
         if self.bindings.wake_target(session.identity) is None:
             self.delivery.forget_session(session.identity, session.scope, session.binding_epoch)
         self._erase_unwatched_rooms()
@@ -1182,13 +1189,34 @@ class Coordinator:
                 if self.bindings.suspended(session):
                     await self.lifecycle.sync_retirement(session)
                 else:
-                    await self._verify_member(session, ask=True)
+                    profile = await self._verify_member(session, ask=True)
                     if binding is not session.binding:
                         return
                     accepted = True
                     watcher: ChangeWatcher = self._watcher(binding.member_token)
                     async with watcher.watch_changes() as signals:
-                        await self._watch_stream(binding, session, signals)
+                        self._reachability_supported = True
+                        self._held_support.discard(binding.member_token)
+                        self.delivery.connecting(session)
+                        # Only queue drivers use wake settlement and held reports.
+                        caps = {}
+                        if self.delivery.has_queue_driver():
+                            with suppress(ClientError, OSError):
+                                caps = await self._bound_request(
+                                    session, session.revision, "GET", "/sync/capabilities", binding.member_token,
+                                )
+                        if isinstance(caps, dict) and caps.get("reachability_held") is True:
+                            self._held_support.add(binding.member_token)
+                        self.delivery.set_settlement_support(
+                            session, isinstance(caps, dict) and caps.get("wake_settlement") is True
+                            and is_integer(profile.get("binding_epoch"), 1),
+                        )
+                        session.reachability_changed.set()
+                        try:
+                            await self._watch_stream(binding, session, signals)
+                        finally:
+                            self._held_support.discard(binding.member_token)
+                            self.delivery.set_settlement_support(session, False)
                     delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
@@ -1207,6 +1235,7 @@ class Coordinator:
                 (session.unbound or session.displaced_info is not None) and session.pending_bind is None
             ):
                 return
+            self.delivery.set_settlement_support(session, False)
             wait = delay
             if rejected:
                 wait = rejected_delay
@@ -1246,6 +1275,12 @@ class Coordinator:
         self.bindings.record_wake_outcome(session.identity, outcome)
 
     async def _heartbeat(self, binding, report):
+        if report["state"] == "held":
+            if binding.member_token not in self._held_support:
+                report = {**report, "state": "no_driver"}
+            return await self._upstream.request(
+                "POST", "/presence/heartbeat", binding.member_token, body={"reachability": report},
+            )
         if self._reachability_supported:
             try:
                 return await self._upstream.request(
@@ -1271,6 +1306,15 @@ class Coordinator:
             sent_at = loop.time()
             renew_at = sent_at + PRESENCE_INTERVAL
             report = self.reachability(session)
+            if report["state"] == "held" and binding.member_token not in self._presence_checked:
+                self._presence_checked.add(binding.member_token)
+                try:
+                    caps = await self._upstream.request("GET", "/sync/capabilities", binding.member_token)
+                except (ClientError, OSError):
+                    caps = {}
+                if isinstance(caps, dict) and caps.get("reachability_held") is True:
+                    self._held_support.add(binding.member_token)
+            held_supported = binding.member_token in self._held_support
             try:
                 await self._heartbeat(binding, report)
             except ClientError as exc:
@@ -1287,13 +1331,23 @@ class Coordinator:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(changed.wait(), remaining)
                 changed.clear()
-                if self._reachability_supported and self.reachability(session) != report:
+                current = self.reachability(session)
+                held_changed = report["state"] == "held" and (
+                    held_supported != (binding.member_token in self._held_support)
+                )
+                if held_changed or (
+                    current != report and (self._reachability_supported or "held" in (current["state"], report["state"]))
+                ):
                     spacing = sent_at + REACHABILITY_RENEWAL_SPACING - loop.time()
                     await asyncio.sleep(max(0, min(spacing, renew_at - loop.time())))
                     break
 
     async def _bound_request(self, session, revision, method, path, token, **kwargs):
         self.bindings.require_binding(session, revision)
+        if path == "/inbox" and method == "GET":
+            await self.delivery.sync_notifications(session)
+            self.bindings.require_binding(session, revision)
+            kwargs["query"] = {**kwargs.get("query", {}), **self.delivery.inbox_options(session)}
         result = await self._upstream.request(method, path, token, **kwargs)
         self.bindings.require_binding(session, revision)
         return result

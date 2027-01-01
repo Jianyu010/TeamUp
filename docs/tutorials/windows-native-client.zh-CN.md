@@ -74,7 +74,7 @@ python -m teamup_client.main init-install win-codex
 
 之后这类工具的每个聊天都会自己注册：agent 调用 `teamup_register`，你批准待批准的会话，agent 再调用一次 `teamup_register`。参见[再开一个聊天](#再开一个聊天)。
 
-自己提供不了会话 ID 的工具不能用这种方式。DSH Desktop 在 [#957](https://github.com/Jianyu010/TeamUp/issues/957) 完成之前仍然使用 [3.2](#32-静态绑定为每个会话生成独立凭证) 的静态绑定；Antigravity Desktop 需要 [5.2](#52-antigravity-desktop) 里说的专用启动方式。
+使用 DSH Desktop 时，请把上面的 `init-install win-codex` 换成 `init-install win-dsh`，再按 [5.3 节](#53-deepseek-harness-desktopdsh)的说明把安装密钥填入 TeamUp 当前的 DSH 插件配置。Antigravity Desktop 需要使用 [5.2 节](#52-antigravity-desktop)里的专用启动方式。
 
 ### 3.2 静态绑定：为每个会话生成独立凭证
 
@@ -86,7 +86,7 @@ python -m teamup_client.main init-binding
 
 ### 3.3 编写 `%LOCALAPPDATA%\TeamUp\client.json`
 
-下面的示例展示了用静态绑定**同时接入 DSH Desktop 和 Codex Desktop** 两个会话的完整配置（只用其中某一个时，保留对应的 `bindings` 条目即可）。用通常的做法时，配置文件里是 `installs` 数组，而不是这些 `bindings` 条目。这里没有 Antigravity Desktop：不要给它配置以对话 UUID 作为 `session_key` 的静态绑定，原因见 [5.2 节](#52-antigravity-desktop)。
+下面的示例沿用静态绑定，分别绑定一个固定的 DSH 聊天和一个 Codex 聊天。要让每个聊天单独注册，请使用 3.1 节生成的 `installs` 条目，省去对应的静态绑定。配置 Antigravity Desktop 会话前，请先阅读 [5.2 节](#52-antigravity-desktop)。
 
 ```json
 {
@@ -179,7 +179,7 @@ npm start
 
 每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
 
-DSH Desktop：目前那里的所有聊天仍然共用一个固定的成员，所以第二个聊天还没有自己的成员（[#957](https://github.com/Jianyu010/TeamUp/issues/957)）。
+在 DSH Desktop 中，配置好 TeamUp 当前的 DSH 插件后，插件会为每个有智能体在运行的聊天单独启动一个 `teamup-mcp` 进程。各聊天共用一个安装密钥，分别注册自己的成员。这项功能尚未发布。没有配置该插件时，使用同一条固定了会话 ID 的 MCP 配置的聊天仍然共用一个成员。
 
 ## 5. 各桌面客户端接入与 `@` 自动唤醒配置
 
@@ -277,7 +277,9 @@ DSH Desktop：目前那里的所有聊天仍然共用一个固定的成员，所
 
 ### 5.3 DeepSeek Harness Desktop（DSH）
 
-用 Desktop 自带的 `dsh.cmd` 安装 `teamup-dsh-wake`。重新打开 DSH Desktop，等插件生成状态文件后，再重启本机 TeamUp Client。以上例的 `win-dsh` 绑定为例，将 DSH 的 MCP 命令指向本机 `teamup-mcp.exe`，使用 `win-dsh` 的绑定密钥，并将 `TEAMUP_DSH_SESSION` 设为该绑定的 `session_key`。[DSH Desktop 安装与验证](dsh-desktop-wake.zh-CN.md)
+1. 连接插件之前，先从 `profiles/desktop/cordis.patch.yml` 中删除设置了 `TEAMUP_DSH_SESSION` 的共享 TeamUp MCP 条目。只有工具调用拦截机制正常运行时，插件才能阻止调用该条目。如果缺少这一机制或安装失败，插件会在日志中说明原因，此时共享条目仍可能收到调用。
+2. 用 Desktop 自带的 `dsh.cmd` [安装 TeamUp 当前的 DSH 插件](dsh-desktop-wake.zh-CN.md)。在插件配置中填写 `TEAMUP_PROFILE`，或者同时填写客户端的 `TEAMUP_SOCKET` 和安装密钥 `TEAMUP_BINDING_KEY`。请使用支持 `--identity-source dsh` 的 `teamup-mcp.exe`。插件会自动提供聊天 ID。只配置唤醒功能时，聊天仍沿用原来的身份配置。
+3. 完全退出并重新打开 DSH Desktop。分别在两个聊天里注册并调用 `teamup_binding_status`，确认两边的成员 ID 不同后再使用各自的身份。
 
 ---
 
@@ -312,5 +314,5 @@ DSH Desktop：目前那里的所有聊天仍然共用一个固定的成员，所
 - **`TeamUp Client did not answer in time`**：Client 太忙或卡住，没有及时回答。请求可能已经生效，重新发送之前请先查看房间。如果反复出现，请重启 Client。
 - **新开的 Antigravity 对话返回 `member_retired`**，或者所有对话都显示成同一个成员：共用的 MCP 配置项固定了某个对话。见[如果你按本指南的旧版本配置过](#如果你按本指南的旧版本配置过)。
 - **Antigravity 唤醒失败**：确认 `teamup-client` 进程环境中存在 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`（通过 Antigravity Sidecar 启动会自动注入）。
-- 如果 DSH 唤醒失败，请确认组合包已安装，并在 Desktop 生成状态文件后重启本机 TeamUp Client。[DSH Desktop 排查方法](dsh-desktop-wake.zh-CN.md#接入并验证会话)
+- 如果 DSH 唤醒失败，请确认组合包已安装，并在 Desktop 生成状态文件后重启本机 TeamUp Client。[DSH Desktop 安装与验证](dsh-desktop-wake.zh-CN.md)
 - **查看在线状态一直是 `Unknown`**：确认你的 Session 已经加入至少一个团队房间；只有同房间成员的实时在线状态会下发给普通工作台。

@@ -10,7 +10,7 @@ import sys
 from contextlib import closing, suppress
 from pathlib import Path
 
-from .keeper import proves
+from .keeper import ended, proves
 
 _OUTPUT_LIMIT = 8 * 1024 * 1024
 _DRAIN_SECONDS = 0.5
@@ -206,8 +206,15 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
                             started = False
                             print(json.dumps({"worker_turn": "journal_record_failed"}),
                                   file=sys.stderr, flush=True)
-                if started:
-                    os.write(go_w, b"g")
+                if started and identity is not None:
+                    # The gate can time out during the journal write, even if
+                    # its keeper has not yet noticed and still owns the pipe.
+                    started = not ended(identity[0]) and process.get_returncode() is None
+                    if started:
+                        try:
+                            os.write(go_w, b"g")
+                        except BrokenPipeError:
+                            started = False
             finally:
                 os.close(report_r)
                 os.close(go_w)
