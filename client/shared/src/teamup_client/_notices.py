@@ -2208,7 +2208,7 @@ class NoticeStore:
 
     def admission_report(self, identity, session):
         admission = self._db.execute(
-            "SELECT joined_at, folder FROM session_admissions WHERE harness_instance_id=? AND session_key=?",
+            "SELECT joined_at, folder, seen FROM session_admissions WHERE harness_instance_id=? AND session_key=?",
             identity,
         ).fetchone()
         label = None
@@ -2221,6 +2221,7 @@ class NoticeStore:
             "joined_by_itself": admission is not None,
             "joined_at": admission[0] if admission else None,
             "folder": admission[1] if admission else None,
+            "seen": bool(admission[2]) if admission else None,
             "member_name": label[0] if label else None,
             "member_description": label[1] if label else None,
         }

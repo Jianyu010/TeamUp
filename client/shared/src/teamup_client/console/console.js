@@ -1143,6 +1143,16 @@ function renderWorkspace() {
       warning.title = "TeamUp is waiting for confirmation of a previous wake.";
       button.firstElementChild.append(warning);
     }
+    if (session.joined_by_itself) {
+      // How it joined, and what is known about it (joining.md).
+      const details = button.firstElementChild;
+      details.append(node("small", "Joined by itself" +
+        (session.joined_at ? " · " + new Date(session.joined_at).toLocaleString() : ""), "join-detail"));
+      if (session.member_description) details.append(node("small", session.member_description, "join-detail"));
+      const folder = node("small", session.folder ? "Folder: " + session.folder : "Folder not known", "join-detail");
+      if (session.folder) folder.title = session.folder;
+      details.append(folder);
+    }
     button.dataset.session = session.id;
     return button;
   });

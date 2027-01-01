@@ -1,4 +1,6 @@
-const registered = (session) => session.state === "ready" || Boolean(session.member_id);
+// A chat that joined by itself is a chat of the person, with or without a member.
+const registered = (session) => session.state === "ready" || Boolean(session.member_id) ||
+  session.joined_by_itself === true;
 
 export function sessionPage(workspace, {all = false, query = ""} = {}) {
   const joined = new Set();
