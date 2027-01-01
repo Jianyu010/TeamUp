@@ -28,6 +28,7 @@ from test_loop import (
     available_port,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     tool,
     wait_for_start,
@@ -69,8 +70,10 @@ def test_native_windows_answers_the_status_without_journal_permission_or_process
         developer = Developer(root, "alice", port)
         journal = developer.socket_path.with_name(developer.socket_path.name + ".workers.sqlite3")
         assert not journal.exists(), "the profile already has a worker journal"
+        db = private_data_dir(root) / "server.db"
+        seed_accounts(db, developer)
         with process(
-            "teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
+            "teamup_server.main", "server/src", ["--db", db, "--port", port],
             root / "server.log",
         ) as server:
             wait_for_start(lambda: tcp_is_ready(port), server)
