@@ -394,14 +394,11 @@ class RoomCommands[ActiveBinding: Binding]:
             yield
             return
         support = self._marks[binding.token] = _MarkSupport()
-        probe = asyncio.create_task(self._capabilities(binding))
         try:
             yield
         finally:
             if self._marks.get(binding.token) is support:
                 del self._marks[binding.token]
-            probe.cancel()
-            await asyncio.gather(probe, return_exceptions=True)
 
     def _chat_mark(self, binding: ActiveBinding) -> str | None:
         support = self._marks.get(binding.token)
@@ -615,7 +612,9 @@ class RoomCommands[ActiveBinding: Binding]:
             binding.server_profile, binding.account_id, binding.member_id, ""
         )
         queue = self._store.reconnect_queue(actor, RECONNECT_LIMIT)
-        if not queue:
+        # This background task also probes for direct messages. On reconnect
+        # one read serves both purposes, even with commands in several rooms.
+        if not queue and binding.token not in self._marks:
             return
         try:
             generation, supported, task_outcomes, hidden_rooms = await self._capabilities(binding)
