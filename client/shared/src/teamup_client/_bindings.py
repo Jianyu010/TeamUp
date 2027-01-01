@@ -1747,9 +1747,16 @@ class BindingManager:
 
     def claim_worker_leases(self, install_id: str) -> None:
         """Replace loaded fallback leases and wake delivery for the whole installation."""
-        for identity, lease in self.leases.items():
-            if identity[0] == install_id and self.managed_session(identity) and lease.kind != "managed-worker":
-                self.set_lease(identity, lease)
+        # The native kind was identified when the fallback was installed.
+        # Only its delivery route changes. Publish none if any deletion fails.
+        replacements = {
+            identity: Lease("managed-worker", identity[1])
+            for identity, lease in self.leases.items()
+            if identity[0] == install_id and self.managed_session(identity) and lease.kind != "managed-worker"
+        }
+        if replacements:
+            self._notices.delete_session_leases(replacements)
+            self.leases.update(replacements)
         # Even a session the supervisor did not claim can now resume delivery.
         for identity, session in self.sessions.items():
             if identity[0] == install_id:
