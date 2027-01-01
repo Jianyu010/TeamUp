@@ -148,12 +148,33 @@ def test_the_slow_mention_cases_have_a_job_of_their_own():
     """Its 27 cases take most of ten minutes (#1055). Every split that runs each file once passes
     the check above, also one that puts them back into the job for all other files."""
     slow = "tests/integration/test_worker_early_mentions.py"
+    notice = "tests/integration/test_worker_open_notice.py"
     assert (ROOT / slow).is_file()
-    assert worker_files_of("3 · Linux ST · Workers · Mentions") == {slow}
+    assert worker_files_of("3 · Linux ST · Workers · Mentions") == {slow, notice}
     rest = worker_files_of("3 · Linux ST · Workers")
     assert slow not in rest
+    assert notice not in rest
     # The first comes with #1060; the second stands for any new file.
     assert {"tests/integration/test_worker_background.py", "tests/integration/test_worker_new.py"} <= rest
+
+
+def test_the_lifecycle_job_runs_the_launch_and_first_turn_files():
+    """The remainder job took 18 minutes 29 s for 85 cases at the base of #1132, so the file that
+    starts a worker through an outage and the file that waits for its first turn belong to the job
+    with room for them, next to the four files it already had."""
+    moved = {
+        "tests/integration/test_worker_launch_outage.py",
+        "tests/integration/test_worker_first_turn_permission.py",
+    }
+    assert worker_files_of("3 · Linux ST · Workers · Lifecycle") == {
+        "tests/integration/test_worker_approval.py",
+        "tests/integration/test_worker_client_loss.py",
+        "tests/integration/test_worker_first_turn_permission.py",
+        "tests/integration/test_worker_interruption_notices.py",
+        "tests/integration/test_worker_launch_outage.py",
+        "tests/integration/test_worker_sharing.py",
+    }
+    assert not moved & worker_files_of("3 · Linux ST · Workers")
 
 
 def test_every_path_and_exclusion_of_these_jobs_names_an_existing_file():
