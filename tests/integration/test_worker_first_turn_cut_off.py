@@ -24,7 +24,7 @@ from _worker_answers import (
     wait_for,
     worker_client,
 )
-from test_worker_client_loss import held, mention, turns
+from test_worker_client_loss import assert_groups_stopped, held, mention, turns
 from test_worker_client_loss import lab as _lab  # noqa: F401 - the fixture behind lab
 from test_worker_early_mentions import stored
 from test_worker_locked_journal import other, reach_other_chat  # noqa: F401 - a fixture
@@ -34,6 +34,7 @@ from test_worker_notice_recovery import (
     launched,
     launched_state,
     marks,
+    said,
     sent,
 )
 
@@ -242,4 +243,29 @@ def test_the_same_holds_for_this_version(lab, end):  # noqa: F811
         time.sleep(2)
         message, = told(lab, task)
         assert message["mention_member_id"] == lab.leader and f"task #{task['task_number']}" in message["text"]
+    assert turns(home) == 2, "the first turn was repeated"
+
+
+def test_a_permission_taken_back_in_the_first_turn_ends_the_worker_silently(lab):  # noqa: F811
+    """The permission ended this turn, not the Client, so nobody may say that its Client stopped. The
+    same permission comes back later. The worker doesn't, and no mention waits for it."""
+    home = lab.root / "dsh"
+    with worker_client(lab, "before") as proc:
+        task = begin(lab, WHEN[1])
+        early = ask(lab, task, "early")
+        saved = lab.policy.rename(lab.root / "taken-back")
+        wait_for(lambda: "revoked" in [state for state, _, _ in said(lab, "before")], "nothing was taken back", 15)
+        assert_groups_stopped([home], time.monotonic() + 2)
+        meanwhile = ask(lab, task, "meanwhile")
+        assert proc.poll() is None, "the Client ended too"
+    stopped = ask_while_stopped(lab, task, "stopped")
+    saved.rename(lab.policy)
+    with worker_client(lab, "after", impatient=True):
+        assert_refused(lab, task, meanwhile, stopped, ask(lab, task, "later"))
+        assert stored(lab)[early] not in (None, "waiting", "submitting", "recovering")
+    with worker_client(lab, "again", impatient=True):
+        assert_refused(lab, task, ask(lab, task, "last"))
+        time.sleep(2)  # A retry comes after a second here.
+        assert told(lab, task) == [], "the permission's end is reported as the Client's"
+        assert lab.call("get_task", task_id=task["task_id"])["status"] == "open"
     assert turns(home) == 2, "the first turn was repeated"
