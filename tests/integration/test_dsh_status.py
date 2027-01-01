@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from teamup_client._reachability import BLOCKER_ACTIONS
 from test_dsh_wake import (
     DSH_INSTANCE,
     LEGACY_CONTROLLER,
@@ -144,6 +145,12 @@ class Chat:
         await tool(agent, "join_room", room_id=self.room_id)
         board = await tool(agent, "get_board", room_id=self.room_id)
         await tool(agent, "ack_board", room_id=self.room_id, version=board["version"])
+
+    async def reconnect(self, agent, how):
+        if how == "connect_binding":
+            await tool(agent, "connect_binding", member_id=self.member)
+        else:
+            assert (await tool(agent, "register", **ROLE))["member_id"] == self.member
 
     async def mention(self, sender, text):
         return (await tool(
@@ -310,7 +317,6 @@ def test_mentions_during_a_restart_of_the_app_arrive_once():
 
 
 def test_a_chat_the_app_does_not_know_is_never_ready():
-    """The contract names the state and the reason; here it must not say that all is well."""
     async def scenario(root):
         state = root / "dsh" / "teamup-wake.state.json"
         chat = Chat(root, {"dsh_state": str(state)})
@@ -320,10 +326,7 @@ def test_a_chat_the_app_does_not_know_is_never_ready():
                 assert await becomes(agent, lambda status: status["state"] == "ready") == READY
                 app.close_chat()
                 text = "The app refuses this one."
-                message = await chat.mention(sender, text)
-                await until(lambda: harness_states(chat.bob).get(message) == "waiting")
-                status = await becomes(agent, lambda status: status["state"] != "ready")
-                assert status["blocker"] and status["action"], status
+                message = await assert_not_ready_after(chat, sender, agent, text)
                 assert app.texts() == []
 
                 app.close_chat(False)
@@ -332,6 +335,14 @@ def test_a_chat_the_app_does_not_know_is_never_ready():
                 assert await becomes(agent, lambda status: status["state"] == "ready") == READY
 
     run(scenario)
+
+
+def assert_unreachable(status):
+    """The state file is usable, so this is not ``driver_unavailable`` (mcp-client-v1.md#wake-readiness)."""
+    assert (status["state"], status["blocker"]) == ("no_driver", "no_driver"), status
+    assert status["action"] == BLOCKER_ACTIONS["no_driver"]
+    assert status["poll"]["interval_seconds"] == 60
+    assert status["poll"]["instruction"]
 
 
 @contextmanager
@@ -361,8 +372,7 @@ async def assert_not_ready_after(chat, sender, agent, text):
     """This mention finds out; until then the status can't know, because it never asks the app."""
     message = await chat.mention(sender, text)
     await until(lambda: harness_states(chat.bob).get(message) == "waiting", timeout=20)
-    status = await becomes(agent, lambda status: status["state"] != "ready")
-    assert status["blocker"] and status["action"], status
+    assert_unreachable(await becomes(agent, lambda status: status["state"] != "ready"))
     return message
 
 
@@ -398,10 +408,39 @@ def test_a_new_start_of_the_app_clears_an_old_refusal_without_a_mention(refusal)
                 with refusal(app):
                     message = await assert_not_ready_after(chat, sender, agent, "Answered by hand.")
                     await chat.answer(agent, message)  # Nothing waits any more.
-                    assert (await readiness(agent))["state"] != "ready"
+                    assert_unreachable(await readiness(agent))
                 app.start()
                 assert await readiness(agent) == READY
                 assert app.texts() == []
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("how", ["connect_binding", "register"])
+def test_a_chat_that_connects_again_clears_an_old_refusal(how):
+    """The same app at the same address has the chat open again, and no mention is waiting."""
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)}, installed=how == "connect_binding")
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                app.close_chat()
+                message = await assert_not_ready_after(chat, sender, agent, "Answered by hand.")
+                await chat.answer(agent, message)
+                before = state.read_text()
+                app.close_chat(False)
+                # An ordinary call carries the same session reference, but it connects nothing.
+                await tool(agent, "get_board", room_id=chat.room_id)
+                assert_unreachable(await readiness(agent))
+                await chat.reconnect(agent, how)
+                assert await readiness(agent) == READY
+                assert (state.read_text(), app.texts()) == (before, [])
+
+                # If the app still refuses, the next mention finds out again.
+                app.close_chat()
+                await assert_not_ready_after(chat, sender, agent, "Refused again.")
 
     run(scenario)
 
@@ -424,11 +463,9 @@ def test_reconnecting_with_the_same_session_key_writes_the_new_path(how):
                             await chat.join(agent, sender)
                     with running_app(new) as app:
                         async with chat.agent() as agent:
-                            if how == "connect_binding":
-                                await tool(agent, "connect_binding", member_id=chat.member)
-                            else:
-                                again = await tool(agent, "register", **ROLE)
-                                assert again["member_id"] == chat.member
+                            await tool(agent, "get_board", room_id=chat.room_id)
+                            assert chat.config()["dsh_state_pinned"] == str(old)
+                            await chat.reconnect(agent, how)
                             assert chat.config()["dsh_state_pinned"] == str(new)
                             # The running Client keeps its driver, so the status must not promise more.
                             assert (await readiness(agent))["blocker"] == "driver_unavailable"
