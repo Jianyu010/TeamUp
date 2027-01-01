@@ -1,7 +1,7 @@
 # One Client on a device, one active connection (#991, part B)
 
-**Status:** contract for [#991](https://github.com/Jianyu010/TeamUp/issues/991), part B. No code exists yet.
-It changes [Switching connection profiles](profile-switching.md), which is marked where the two pages disagree.
+**Status:** contract for [#991](https://github.com/Jianyu010/TeamUp/issues/991), part B. **Not built yet. This page says how it will work, not how TeamUp works today.**
+Today every saved connection has its own Client, and they run side by side. Today's behavior is described in [Switching connection profiles](profile-switching.md), and rules 3 and 7 of [TeamUp's basic structure](../architecture/basic-structure.md#what-is-not-enforced-yet) say what isn't enforced. Once this contract is built, it wins where it disagrees with the page about switching, and that page has to be updated then.
 
 ## The rule
 
@@ -26,7 +26,7 @@ A physical device runs one Client. Only one saved connection is active, and only
 
 ## Switching
 
-- **What the window does.** As in [Switching connection profiles](profile-switching.md), with one change: before the window moves, the Client of the connection that was shown is asked to stop, and the Client of the other connection is started once the device lock is free. The order is: check what can be checked without the lock (the profile, the launcher, the socket path); ask the shown Client to stop and wait for the lock; start the other Client; only then move the window. If the other Client cannot be started or reached, the shown Client is started again and the window stays where it was; the person sees the reason of the other connection and that the previous one runs again. If the previous Client cannot be started again either, the window shows a page that names both reasons and says that nothing was lost and how to start a Client by hand.
+- **What the window does.** As in [Switching connection profiles](profile-switching.md), with one change: before the window moves, the Client of the connection that was shown is asked to stop, and the Client of the other connection is started once the device lock is free. The views, the page origins and the fences of that page stay as they are, and no step changes the files of the connection that is left. The order is: check what can be checked without the lock (the profile, the launcher, the socket path); ask the shown Client to stop and wait for the lock; start the other Client; only then move the window. If the other Client cannot be started or reached, the shown Client is started again and the window stays where it was; the person sees the reason of the other connection and that the previous one runs again. If the previous Client cannot be started again either, the window shows a page that names both reasons and says that nothing was lost and how to start a Client by hand.
 - **The warning.** The window warns before every switch, not only the first: it names how many chats of the current connection will go offline, and it can be cancelled. Their rooms see those members as offline, exactly as when a Client is stopped today. The repository owner decided this on 2026-12-31 ([record](https://github.com/Jianyu010/TeamUp/issues/991#issuecomment-8247343598)).
 - **Nothing is cut off halfway.** The Client that is asked to stop
   1. stops accepting new requests at once;
@@ -34,7 +34,8 @@ A physical device runs one Client. Only one saved connection is active, and only
   3. closes its endpoint and gives the device lock back.
 
   The switch waits for the lock at most 15 seconds. The Client polls for the stop request every half second, and its IPC layer allows 5 seconds for each read or write step, so 15 seconds leaves room for one accepted request to end. If the lock is still held after that, the switch fails with a message that names the other Client and says that a request is still running. Nothing is killed. The switch then withdraws its request, and the Client that was asked to stop accepts requests again; the device is as it was. If that Client does not answer the withdrawal, the message says that no Client on this device accepts requests and how to stop it by hand.
-- **What the rooms see.** The members of the stopped connection are offline, as when a Client is stopped today. What the Server does with a mention for an offline member stays as it is. The background workers of the connection that is left end with its Client, after their accepted requests are finished, and a personal Server that belongs to that connection ends with it, as when its Client stops today. The warning names the number of chats and the number of running workers that will go offline.
+- **Coming back.** Switching back starts the Client of that connection again, with the same profile, sign-in, bindings and agent sessions.
+- **What the rooms see.** The members of the stopped connection are offline until the person switches back, as when a Client is stopped today. What the Server does with a mention for an offline member stays as it is. The background workers of the connection that is left end with its Client, after their accepted requests are finished, and a personal Server that belongs to that connection ends with it, as when its Client stops today. The warning names the number of chats and the number of running workers that will go offline.
 
 ## People who have several Clients today
 
@@ -71,8 +72,8 @@ teamup-client serve --config <profile> --device <name>
   6. An account can be used on several devices: one account signs in on two Clients with different device names, and both work.
   7. Only one connection is active: after a switch exactly one Client runs, and it is the one of the shown connection.
 - **Every night:** the same start test with the packaged apps: a second packaged Client on one device is refused and names the first.
-- **For the text:** a small check that the rules page, both README editions and the agent instructions exist and agree on the numbers. The rules page also gets a line in the review checklist.
-- **What a check can't recognize.** A team behind two Servers, and a person behind two accounts: nothing in the code links them. A physical device: a test runs as one user on one machine, so it cannot tell two users of one computer from two computers, or WSL2 next to Windows. The DSH Desktop exception to rule 4 (#957). A second Client that somebody starts on purpose with `--device`; the strict rule keeps that to temporary profiles and a Server on the same computer. The meaning of new text: the check compares numbers and files, not what a sentence says.
+- **For the text:** a small check that the [rules page](../architecture/basic-structure.md), both README editions and the agent instructions exist and agree on the numbers. The rules page also gets a line in the review checklist.
+- **What a check can't recognize.** A team behind two Servers, and a person behind two accounts: nothing in the code links them. A physical device: a test runs as one user on one machine, so it cannot tell two users of one computer from two computers, or WSL2 next to Windows. Chats in DSH Desktop that share one identity because the [current TeamUp plugin](dsh-chat-identity.md) isn't set up (rule 4). A second Client that somebody starts on purpose with `--device`; the strict rule keeps that to temporary profiles and a Server on the same computer. The meaning of new text: the check compares numbers and files, not what a sentence says.
 
 ## Simple use cases
 

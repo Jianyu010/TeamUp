@@ -109,7 +109,7 @@ TeamUp’s current DSH plugin starts one `teamup-mcp --identity-source dsh` proc
 - **Rule 3, one Client per device.** Every saved connection has its own Client process, and two of them run side by side. **Not enforced yet, #991.**
 - **Rule 7, one active connection.** One connection is active in the window; the other Clients stay connected, and the native Windows shell shows several at once. **Not enforced yet, #991.**
 
-Both are written above as the rule. The code does not enforce them today.
+Both are written above as the rule. The code does not enforce them today. [One Client on a device](../modules/one-client-per-device.md) is the agreed contract for both. It isn't built yet.
 
 ## What this page does not promise
 
