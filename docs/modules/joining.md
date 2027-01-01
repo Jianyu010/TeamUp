@@ -24,7 +24,7 @@ The Client lets a session in by itself when all of these hold:
 
 **A decision always wins.** Letting a session in never replaces `rejected`, also when both happen at the same moment: the write applies only while the session has no record or is `pending`.
 
-**What joining doesn't give.** No room, no invitation, no permission prompt of an app, no merging, no secret, and [no right to give orders](#orders). Every room keeps its own rules. What does come along, as for every approved session today:
+**What joining doesn't give.** No room, no invitation, no permission prompt of an app, no merging, no secret, and by itself [no right to give orders](#orders). Every room keeps its own rules. What does come along, as for every approved session today:
 
 - The member is visible in the team directory and can join public rooms.
 - Mentions in its rooms can wake it under the [wake default](mcp-client-v1.md#wake-delivery). It first has to join the room and confirm the Board. The person can switch the default off, for one session or for all.
@@ -52,20 +52,13 @@ The Client lets a session in by itself when all of these hold:
 
 ## Do its messages count as orders?
 
-**Open. The repository owner decides between version A and version B. Until then version A applies.**
+**Only after the person says yes, once for each app.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
 
 Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. Today a yes at the terminal answers both, because it also writes the [proof](member-origin.md#the-rules).
 
-It matters for few messages. They only count if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it.
+It matters for few messages. They only count if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it. The yes for an app changes neither of the two.
 
-### Version A: joining gives no such right (recommended)
-
-- A session that joined by itself gets no proof. Its member has the kind `unknown`, and its messages are information.
-- The owner can confirm it later with `teamup-client sessions origin`. Without further arguments, that command asks one question for all sessions that qualify.
-- Nothing else in [How a member came in](member-origin.md) changes.
-
-### Version B: one question for each app
-
+- **Without a yes.** A session that joined by itself gets no proof. Its member has the kind `unknown`, and its messages are information. The person can still confirm single sessions with `teamup-client sessions origin`, as today.
 - **The question.** The Client asks once for each ordinary installation whose app is on the list: "Should messages from your Codex chats on this computer count as your instructions to your other chats? This also covers chats you open later." It is asked in Workspace under **Settings → Sessions**, or with `teamup-client sessions orders <harness_instance_id> on`. An agent can't ask or answer it, and no answer means no.
 - **The effect.** After a yes, a session of this installation that joined by itself sends the kind `normal` when it registers. A member that was registered before keeps its kind until the owner confirms it with `sessions origin`.
 - **Never covered:** a background worker, a helper agent that is known to be one, a fixed or pinned binding, and a session that was removed. If a removed chat is brought back, the answer for the app doesn't cover it. The owner confirms that chat itself.
@@ -255,7 +248,7 @@ The command does this, in this order:
 
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
-| R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on | Version A: information. The member's kind is `unknown` | fails, because the chat can't join |
+| R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on. Nobody has said yes for Codex | Information. The member's kind is `unknown` | fails, because the chat can't join |
 | R2 | Then the owner confirms it with `sessions origin` | Its next message counts. The earlier one stays information | fails, because the chat can't join |
 | R3 | A chat joined by itself | It is in no room, and a private room still needs an invitation | fails, because the chat can't join |
 | R4 | The same chat in the list | App, name, the time, "joined by itself", and the folder or that it isn't known | fails |
@@ -265,12 +258,7 @@ The command does this, in this order:
 | R8 | After the removal, a new chat of the same app registers | It joins with a member of its own | fails |
 | R9 | The Server and another account look at the member | Nothing about how it joined, the folder or the time | holds |
 | R10 | A child agent in DSH, `childAgentTools` off | No TeamUp tools, and no session is recorded | holds |
-
-Only if version B is chosen:
-
-| # | Situation | What must be seen | Now |
-| --- | --- | --- | --- |
-| B1 | The owner says yes for Codex once, then two new Codex chats join | Messages from both count | fails |
+| B1 | The owner says yes for Codex once, then two new Codex chats join. Same-account orders are on for the receiving session | Messages from both count | fails |
 | B2 | The owner takes it back | The next message of either chat is information | fails |
 | B3 | A worker, a pinned binding, or a removed chat that was brought back, under a yes | Never counts because of this answer | fails |
 | B4 | Nobody answers, or an agent runs the command without a terminal | No | fails |
@@ -326,7 +314,7 @@ Each step is one pull request with its tests. It also updates the older contract
 | 6 | `dsh-setup`, and the setup sentence that names it | D1–D3, D6–D8, D10 |
 | 7 | The runs with a weaker model | W1–W3 |
 | 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
-| 9 | Version B, only if it is chosen | B1–B4 |
+| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself counts as one without a yes | B1–B4 |
 
 **Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
 
