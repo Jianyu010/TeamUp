@@ -1,6 +1,6 @@
 """Joining without a question, step 1 (#983, #957): docs/modules/joining.md at
-7cce4d52b10f74c17de4c5d7f13cd95d8e21ea15, "The rule" and the rows J1, J3, J4, J5, J6, J9 and J15
-of "Use cases / Joining".
+8e5665278851fac2c93afa8db822b5c02d8a430e, "The rule" and the rows J1 to J7, J9, J11, J12, J15,
+J16 and J18 of "Use cases / Joining".
 
 The cases run on the rig of test_member_origin_approval: a real Client behind a relay, a real
 Server, and the owner and its sessions on the ways they really take. The profile is signed in and
