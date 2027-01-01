@@ -263,7 +263,8 @@ async def _activate_client(
         await startup.enter_async_context(coordinator.watching_inboxes())
         if workers is not None:
             await startup.enter_async_context(workers.running(
-                coordinator.bindings.wake_allowed, coordinator.bindings.worker_actor, commands, deferred=deferred,
+                coordinator.bindings.wake_allowed, coordinator.bindings.worker_actor, commands,
+                claim_leases=coordinator.bindings.claim_worker_leases, deferred=deferred,
             ))
         runtime.push_async_exit(startup.pop_all())
         return reader

@@ -442,6 +442,15 @@ def drafts(lab):
                           "WHERE request LIKE '%FIRST%' OR request LIKE '%SECOND%'").fetchall()
 
 
+def save_a_lease_of_its_app(lab, task):
+    """What a Client leaves behind when it ends after it took the worker's chat for an ordinary
+    one. Clients before this repair did that, so their files can still hold it."""
+    session = launched(lab, task)["session"]
+    with closing(sqlite3.connect(f"{lab.dev.socket_path}.notices.sqlite3")) as db, db:
+        ((install,),) = db.execute("SELECT harness_instance_id FROM sessions WHERE session_key=?", (session,)).fetchall()
+        db.execute("INSERT OR REPLACE INTO session_leases VALUES (?, ?, 'dsh', ?)", (install, session, session))
+
+
 def confirm(lab, seen):
     """The Server's receipt reaches the queue on another way than the caller's reply."""
     with open_room_store(lab.dev.socket_path) as store:

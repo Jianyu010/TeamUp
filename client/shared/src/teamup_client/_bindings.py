@@ -1745,6 +1745,24 @@ class BindingManager:
         if forget is not None:
             forget(lease.address)
 
+    def claim_worker_leases(self, install_id: str) -> None:
+        """Replace loaded fallback leases and wake delivery for the whole installation."""
+        # The native kind was identified when the fallback was installed.
+        # Only its delivery route changes. Publish none if any deletion fails.
+        replacements = {
+            identity: Lease("managed-worker", identity[1])
+            for identity, lease in self.leases.items()
+            if identity[0] == install_id and self.managed_session(identity) and lease.kind != "managed-worker"
+        }
+        if replacements:
+            self._notices.delete_session_leases(replacements)
+            self.leases.update(replacements)
+        # Even a session the supervisor did not claim can now resume delivery.
+        for identity, session in self.sessions.items():
+            if identity[0] == install_id:
+                session.harness_changed.set()
+                session.reachability_changed.set()
+
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)
         if self.managed_session(identity):
@@ -1904,6 +1922,9 @@ class BindingManager:
         session = self.sessions.get(identity)
         if session is None or self.suspended(session):
             return None
+        # Delivery must see neither a standalone driver nor a final refusal
+        # while the worker journal is still deciding who owns this session.
+        pending = self._workers is not None and self._workers.ownership_pending(identity)
         return WakeTarget(
             identity=identity,
             member_id=session.member_id,
@@ -1911,10 +1932,10 @@ class BindingManager:
             scope=session.scope,
             revision=session.revision,
             binding_epoch=session.binding_epoch,
-            wake_connected=session.wake_connected
+            wake_connected=not pending and session.wake_connected
             and not session.unbound
             and session.displaced_info is None,
-            lease=self.leases.get(identity),
+            lease=None if pending else self.leases.get(identity),
             session_kind=session.kind,
         )
 

@@ -375,8 +375,8 @@ For an entry missing any of the three IDs, keep its record for the next
 start if stopping a proven group fails. Otherwise settle that entry locally
 after the process check. Clear the process record and reply link and mark its
 running replies `blocked` in one transaction. Write one redacted line to
-stderr. The launch still counts and the worker can answer new mentions
-after the usual checks. Keep a complete record for a different installation
+stderr. The launch still counts. A worker interrupted on a follow-up can answer new
+mentions after the usual checks. An interrupted first turn ends the worker. Keep a complete record for a different installation
 or room. In the same installation and room, a different lead means silent
 settlement. Complete records that reach the notice check follow normal
 settlement even if stopping the group failed.
@@ -398,6 +398,31 @@ again sends no second notice.
   later mentions, so this says only that this answer will not come.
 - *No member yet,* for example during the identity probe: nobody can speak for
   the worker. Only a redacted line on stderr shows it.
+
+**When the first turn ends with the Client ([#1095](https://github.com/Jianyu010/TeamUp/issues/1095)).**
+After checking for leftover processes, the supervisor never restores or repeats
+an ambiguous `starting` launch. A saved answer follows its own delivery rule.
+For a recorded first-turn process the interruption notice above is the only
+message. Without a process record the first answer may already be in the
+room. In that case the worker tells its lead once under `ended-<task>`:
+
+> TeamUp · the worker for task #N ended when its Client stopped. If its answer isn't above, it will not come. It can't answer further messages. Please create a new task.
+
+This separate message requires the same installation and policy, the worker's
+binding, current authority, and an open task with the worker as a participant.
+For a pre-keeper launch without origin fields, the exact grant and any required
+saved consent identify the requester, who must still be the task creator.
+This does not authorize an interruption notice for a process with missing
+origin fields. Without a member, only a redacted diagnostic is possible.
+
+After the notice is settled, the journal records the launch as `ended` and
+closes its queued and running replies in the same transaction. The task stays
+open and the launch still counts. The Client keeps the session only to mark
+waiting and later mentions `failed`, including after another restart. It never
+starts another turn or sends a separate refusal for those mentions.
+If permission is withdrawn or expires during the first turn, the supervisor
+records the launch as `ended` when it stops the worker and applies the same
+mention rule without sending a Client interruption notice.
 
 **Delivery limit.** A finished answer follows
 [its own rule](#a-finished-answer-is-delivered) and never leads to this notice.
@@ -459,7 +484,7 @@ columns. Rows they insert also have nulls.
 
 | Journal entry | What happens on restart |
 | --- | --- |
-| Before the keeper, without a process record | There is no group to check and no interruption notice. |
+| Before the keeper, without a process record | There is no group to check. An unfinished first launch with a member gets the separate end message above when authorized. There is no process interruption notice. |
 | Process recorded with any ID missing | Check the process and settle silently as above, even under the same policy. |
 | All three IDs recorded | A new Client applies the rules above. An older Client follows its existing rules for process records and notices. |
 
@@ -503,6 +528,19 @@ for example because the disk is full, the Client keeps the answer in memory and
 repeats the write every 30 seconds while it runs. Later mentions for this worker
 wait. Only if the Client ends before the write succeeds does the turn count as
 interrupted.
+
+**Restart.** When the journal opens, even after a lock clears, the Client
+claims all validated worker sessions before it judges a saved answer or its
+failure notice. In the same step, the Client replaces any fallback lease
+loaded for a claimed session with the managed worker lease and removes the
+saved fallback. Until the journal identifies which sessions belong to the
+supervisor, mentions for that installation stay `waiting` and cannot go to
+a fallback driver. Other installations continue as usual.
+
+Each worker can send without waiting for another worker's
+network checks. A session that is still being restored has not refused the
+answer. Only confirmed delivery or a final reason listed under *Give up*
+ends recovery.
 
 **Send.** Before every attempt the Client checks the policy and any required
 consent, the bindings, the worker's and the lead's membership and the open
