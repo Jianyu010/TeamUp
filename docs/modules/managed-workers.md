@@ -207,6 +207,29 @@ The Server's task creator, current binding and grant determine eligibility.
 A task cannot supply launch flags, an executable, native ID, workspace, grant
 or permission. The supervisor never changes the owner's installation defaults.
 
+### When the worker journal is locked at startup
+
+With `--worker-policy`, a SQLite busy or locked result while opening the
+journal delays workers only. The Client starts, writes one redacted line to
+stderr without paths or journal contents, and retries every two seconds.
+Rooms and other chats continue to work. Once the journal opens, the supervisor
+checks for leftover processes before it starts any worker or sends a saved
+answer. No Client restart is needed.
+
+The supervisor can read the end of the room's task history while it waits.
+As on a normal start, tasks through that initial scan are history. New launch
+requests after the scan wait for the journal and the usual permission checks.
+Worker mentions stay `waiting` without consuming their restore time. Interactive
+requests during the delay get the existing temporary `unavailable` error.
+
+A damaged or unreadable journal that prevents initialization at the first
+attempt still stops a Client started with the option. If another storage error
+appears after a startup lock, the Client logs `journal_unavailable` once,
+leaves a damaged file unchanged and retries every 30 seconds with the same
+waiting rules until workers can resume without a restart.
+Without the option, a failed cleanup still logs one redacted diagnostic
+and the Client starts without workers.
+
 ## Ownership and failure semantics
 
 - Collaboration continues to authorize ordinary registration, invitations,
@@ -529,6 +552,10 @@ appears in a log, on stderr or in a status.
   in the same order: the message stays due, and one line on stderr says so. The
   next start with the option checks as usual and sends it. If the task is closed
   by then, nothing is sent.
+- If a storage error interrupts startup cleanup, the Client stops that cleanup
+  pass, writes one redacted diagnostic to stderr and continues starting, with
+  or without `--worker-policy`. The error never counts as delivery. The journal
+  keeps unfinished entries for cleanup at the next start.
 - A Client started without `--worker-policy` has no permission to send. It
   leaves younger answers in the journal for a later start with the option.
 - If no such Client starts again, nobody deletes the text. Copies of the profile
