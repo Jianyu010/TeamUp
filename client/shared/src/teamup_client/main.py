@@ -74,7 +74,7 @@ from ._notices import open_store
 from ._personal import EXIT_STATUS, UNAVAILABLE, PersonalServer
 from ._protocol import decode_json, is_string, is_uuid
 from ._room_commands import RoomCommands
-from ._room_store import open_room_store
+from ._room_store import CommandScope, open_room_store
 from ._room_sync import RoomSync
 from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
@@ -269,9 +269,23 @@ async def _activate_client(
         deferred = await clean_answers(config.socket_path, commands, defer_locked=workers is not None)
         await startup.enter_async_context(coordinator.watching_inboxes())
         if workers is not None:
+            bindings = coordinator.bindings
+
+            def pending_message(identity, member, room):
+                bindings.require_session_binding(identity)
+                binding = bindings.binding_snapshot(bindings.sessions[identity])
+                if binding.member_id != member:
+                    return None
+                pending = room_store.pending_command(CommandScope(
+                    binding.server_profile, binding.account_id, member, room,
+                ))
+                if pending and pending.request and pending.request["kind"] == "send_message":
+                    return pending.request["parameters"]
+                return None
+
             await startup.enter_async_context(workers.running(
-                coordinator.bindings.wake_allowed, coordinator.bindings.worker_actor, commands,
-                claim_leases=coordinator.bindings.claim_worker_leases, deferred=deferred,
+                bindings.wake_allowed, bindings.worker_actor, commands, pending_message,
+                claim_leases=bindings.claim_worker_leases, deferred=deferred,
             ))
         runtime.push_async_exit(startup.pop_all())
         return reader
