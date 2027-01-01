@@ -296,6 +296,111 @@ def test_the_status_of_an_app_without_a_tracked_queue_is_true_too():
     run(scenario)
 
 
+@contextmanager
+def without_queue_entry(app, capabilities):
+    """A valid state file of the same live app that no longer names the tracked queue (#1083)."""
+    before = app.state.read_text()
+    data = json.loads(before)
+    del data["capabilities"]
+    app.state.write_text(json.dumps(data | capabilities))
+    yield data["token"]
+    app.state.write_text(before)
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [{}, {"capabilities": []}, {"capabilities": ["tracked-queue-v2"]}, {"capabilities": "tracked-queue-v1"}],
+    ids=["no list", "empty list", "another entry", "no array"],
+)
+def test_a_state_file_without_the_queue_entry_is_not_ready_for_the_queue_driver(capabilities):
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                before, text, after = "With the entry.", "Waits for the entry.", "With the entry again."
+                await chat.arrive(app, agent, {await chat.mention(sender, before): before})
+
+                with without_queue_entry(app, capabilities) as token:
+                    at_once = await readiness(agent)
+                    message = await chat.mention(sender, text)
+                    await until(lambda: harness_states(chat.bob).get(message) == "waiting")
+                    await asyncio.sleep(3)
+                    assert harness_states(chat.bob)[message] == "waiting"
+                    assert not any(text in prompt for prompt in app.texts())
+                    later = await readiness(agent)
+                    # Checked after the mention, so that a failure also shows that it really waits.
+                    assert_unavailable(at_once, app, token)
+                    assert_unavailable(later, app, token)
+
+                assert await readiness(agent) == READY
+                await chat.arrive(app, agent, {message: text})
+                await chat.arrive(app, agent, {await chat.mention(sender, after): after})
+                assert [app.turns_with(each) for each in (before, text, after)] == [1, 1, 1]
+
+    run(scenario)
+
+
+def test_a_restarted_client_reaches_an_app_that_lost_its_tracked_queue():
+    """What the action of ``driver_unavailable`` promises: the new Client picks the driver that fits."""
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon():
+            async with chat.alice.agent() as sender:
+                with chat.bob.daemon():
+                    async with chat.agent() as agent:
+                        await chat.join(agent, sender)
+                        assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                        app.stop()
+                        app.capture.unlink(missing_ok=True)
+                        app.controller = LEGACY_CONTROLLER
+                        app.start()
+                        text = "For the older app."
+                        message = await chat.mention(sender, text)
+                        await until(lambda: harness_states(chat.bob).get(message) == "waiting")
+                        assert_unavailable(
+                            await readiness(agent), app, json.loads(state.read_text())["token"])
+                with chat.bob.daemon():
+                    async with chat.agent() as agent:
+                        assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                        await until(lambda: any(text in prompt for prompt in app.texts()), timeout=45)
+                        assert sum(text in prompt for prompt in app.texts()) == 1
+
+    run(scenario)
+
+
+def test_the_driver_without_a_queue_needs_no_queue_entry():
+    """It was chosen for an older app, and stays right when a newer one starts at the same path."""
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state, LEGACY_CONTROLLER) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert "capabilities" not in json.loads(state.read_text())
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                text = "Without the entry."
+                message = await chat.mention(sender, text)
+                await until(lambda: any(text in prompt for prompt in app.texts()), timeout=45)
+                await chat.answer(agent, message)
+                assert await readiness(agent) == READY
+
+                app.stop()
+                app.capture.unlink(missing_ok=True)
+                app.controller = TRACKED_CONTROLLER
+                app.start()
+                assert "tracked-queue-v1" in json.loads(state.read_text())["capabilities"]
+                assert await readiness(agent) == READY
+                text = "With the entry."
+                await chat.mention(sender, text)
+                await until(lambda: any(text in prompt for prompt in app.texts()), timeout=45)
+
+    run(scenario)
+
+
 def test_mentions_during_a_restart_of_the_app_arrive_once():
     """Nobody asks for the status here, so the delivery can't depend on that."""
     async def scenario(root):
