@@ -94,7 +94,7 @@ jobs:
           python3 -E -s -m scripts.ci.limited_step --limit 2040 --out results/nightly/step.json -- \
             uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
       - name: Performance (NP)
-        # True after verified cleanup, even on timeout or nonzero exit.
+        # Even a clean exit with nothing to kill sets this output after the last child is reaped.
         # A launch or cleanup failure leaves this output unset.
         if: ${{ steps.scenarios.outputs.no_children_left == 'true' }}
         timeout-minutes: 30
