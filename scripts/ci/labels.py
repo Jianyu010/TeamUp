@@ -51,6 +51,7 @@ GATE_LABELS = {
     "2 · Architecture": "gate/architecture-failed",
     "3 · Linux UT · Server": "gate/linux-ut-server-failed",
     "3 · Linux UT · Client": "gate/linux-ut-client-failed",
+    "3 · Linux UT · Operations": "gate/linux-ut-operations-failed",
     "3 · Linux UT": "gate/linux-ut-failed",
     "3 · Linux Coverage": "gate/linux-coverage-failed",
     "3 · Linux ST": "gate/linux-st-failed",
