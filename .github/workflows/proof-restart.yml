@@ -59,10 +59,14 @@ jobs:
                   for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
                       if table not in ("launches", "replies", "room_commands", "notices", "session_leases", "sessions"):
                           continue
-                      names = [c[1] for c in db.execute(f"PRAGMA table_info({table})")]
-                      keep = [c for c in names if not re.search("token|key|secret|request|text|body", c)]
-                      for row in db.execute(f"SELECT {','.join(keep)} FROM {table} ORDER BY rowid DESC LIMIT 12"):
-                          print("DUMP", path.name, table, clean(dict(zip(keep, row)))[:500])
+                      try:
+                          names = [c[1] for c in db.execute(f'PRAGMA table_info("{table}")')]
+                          keep = [c for c in names if not re.search("token|key|secret|request|text|body|credential", c)]
+                          picked = ",".join('"' + c + '"' for c in keep)
+                          for row in db.execute(f'SELECT {picked} FROM "{table}" LIMIT 40'):
+                              print("DUMP", path.name, table, clean(dict(zip(keep, row)))[:600])
+                      except Exception as exc:
+                          print("DUMP could not read", table, type(exc).__name__, exc)
           PY
           cat > "$RUNNER_TEMP/plug/dump_stall.py" <<'PY'
           import test_worker_notice_recovery as recovery
