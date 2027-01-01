@@ -445,6 +445,23 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
         assert desk.kinds_sent(other) == {"normal"}
 
 
+def test_a_new_chat_is_not_turned_away_while_the_memory_cannot_be_read(desk):  # noqa: F811
+    """"Ordinary approvals, chat and wake-ups continue" (member-origin.md, "Unavailable worker history").
+
+    Whether the chat joins or waits is left open here. Either way the Client records it, so the owner can
+    let it in, and it gets no proof.
+    """
+    with desk.client():
+        make_unreadable(desk, "memory")
+        session = str(uuid4())
+        with pytest.raises(ClientError) as first:
+            desk.ask(session, "list_rooms")
+        assert first.value.code in {"not_registered", "session_pending"}, first.value
+        desk.decide(session)
+        desk.register(session)
+        assert (desk.kinds_sent(session), desk.kind(session), desk.proofs()) == ({None}, "unknown", 0)
+
+
 @posix_terminal
 @HISTORIES
 @pytest.mark.parametrize("answer", ["yes", "no"])
