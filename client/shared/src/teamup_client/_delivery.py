@@ -682,6 +682,10 @@ class DeliveryManager:
             support = self._support[target.identity] = _WakeSupport(target)
         return support
 
+    def _current_support(self, support: _WakeSupport) -> bool:
+        identity = support.target.identity
+        return self._support.get(identity) is support and support.matches(self._bindings.wake_target(identity))
+
     async def _read_support(self, support: _WakeSupport) -> None:
         if support.known or support.reading or self._monotonic() < support.retry_at:
             return
@@ -697,8 +701,7 @@ class DeliveryManager:
                     return
                 caps = {}
             self._bindings.require_session_binding(target.identity, target.revision)
-            if (not isinstance(caps, dict) or self._support.get(target.identity) is not support
-                    or not support.matches(self._bindings.wake_target(target.identity))):
+            if not isinstance(caps, dict) or not self._current_support(support):
                 return
             support.held = caps.get("reachability_held") is True
             support.settlement = caps.get("wake_settlement") is True
@@ -720,12 +723,10 @@ class DeliveryManager:
                 return
             support = self._support_for(target)
             support.verified = is_integer(epoch, 1) and epoch == target.binding_epoch
-            while self._support.get(session.identity) is support and support.matches(
-                self._bindings.wake_target(session.identity)
-            ):
+            while self._current_support(support):
                 await self._read_support(support)
                 ready.set()
-                if support.known:
+                if support.known or not self._current_support(support):
                     return
                 await asyncio.sleep(max(0, support.retry_at - self._monotonic()))
         finally:
@@ -753,8 +754,7 @@ class DeliveryManager:
         if profile is None:
             profile = await self._bindings.verify_session_member(session.identity)
         if (profile.get("wake_settlement") is not True or profile.get("binding_epoch") != target.binding_epoch
-                or self._support.get(session.identity) is not support
-                or not support.matches(self._bindings.wake_target(session.identity))):
+                or not self._current_support(support)):
             return
         support.verified = True
         await self._read_support(support)
