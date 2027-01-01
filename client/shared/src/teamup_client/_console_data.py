@@ -1310,6 +1310,14 @@ class ConsoleReader:
         except ClientError as exc:
             return {"state": exc.code}
 
+    async def session_remove(self, session_id: str) -> dict:
+        if self._lifecycle is None:
+            return {"state": "not_found"}
+        try:
+            return await self._lifecycle.console_remove_session(session_id)
+        except ClientError as exc:
+            return {"state": exc.code}
+
     async def retired_history(
         self,
         session_id: str,

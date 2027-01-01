@@ -519,10 +519,7 @@ const tasks = taskPanel({
   active: () => state.page === "room" && Boolean(state.reader) && state.roomView === "tasks",
 });
 
-function membershipEnded(session, room, result, membershipId) {
-  if (room?.id === state.room) members.reset({preserveNames: true});
-  const snapshot = state.workspace;
-  const retired = snapshot.retired_sessions ?? [];
+function withoutSession(snapshot, session, room, membershipId) {
   const sessions = room ? snapshot.sessions : snapshot.sessions.filter((item) => item.id !== session.id);
   const directory = snapshot.directory_available && sessions.some((item) => item.state === "ready");
   const rooms = snapshot.rooms.flatMap((item) => {
@@ -533,19 +530,29 @@ function membershipEnded(session, room, result, membershipId) {
     if (directory && item.history_policy) return [{...item, memberships, latest_message_id: null}];
     return [];
   });
+  return {sessions, rooms, directory_available: directory};
+}
+
+function membershipEnded(session, room, result, membershipId) {
+  if (room?.id === state.room) members.reset({preserveNames: true});
+  const snapshot = state.workspace;
+  const retired = snapshot.retired_sessions ?? [];
   applyWorkspace({
     ...snapshot,
-    sessions,
-    rooms,
-    directory_available: directory,
+    ...withoutSession(snapshot, session, room, membershipId),
     retired_sessions: room || retired.some((item) => item.id === session.id) ? retired
       : [...retired, {...session, role_description: result.role_description}],
   });
   return refresh();
 }
 
+function sessionRemoved(session) {
+  applyWorkspace({...state.workspace, ...withoutSession(state.workspace, session)});
+  return refresh();
+}
+
 const lifecycle = sessionControls({
-  request: read, changed: membershipEnded, roomCommandError, sessionFor, restoreSessionFocus,
+  request: read, changed: membershipEnded, removed: sessionRemoved, roomCommandError, sessionFor, restoreSessionFocus,
 });
 const sessionMenu = get("session-menu");
 const retireIdentity = get("retire-identity");
@@ -1164,13 +1171,19 @@ function renderWorkspace() {
   const rows = sessionButtons.flatMap((button, index) => {
     const session = view.sessions[index];
     const reason = session.wake_delivery?.reason;
+    const name = namesBySession.get(session.id);
+    const remove = node("button", "Remove", "remove-session");
+    remove.type = "button";
+    remove.setAttribute("aria-haspopup", "dialog");
+    remove.setAttribute("aria-label", "Remove " + name.label);
+    remove.addEventListener("click", () => lifecycle.confirmRemoval(session, name.label));
     if (!releaseOption.checked || readOnly() || !["turn_uncertain", "handling_pending"].includes(reason)) {
-      return [button];
+      return [button, remove];
     }
     const review = node("button", "Review blocked mentions", "review-wake");
     review.setAttribute("aria-haspopup", "dialog");
     review.addEventListener("click", () => reviewWake(session));
-    return [button, review];
+    return [button, review, remove];
   });
   get("sessions").replaceChildren(...(rows.length ? rows : [node("p", empty, "empty")]));
   sessionScroller.scrollTop = sessionScrollTop;
