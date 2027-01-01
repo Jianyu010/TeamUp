@@ -68,7 +68,37 @@ def _error(phase, detail, exc=None):
     # Never include exception text: it can contain paths or command arguments.
     if exc is not None and exc.errno is not None:
         detail += f" (errno {exc.errno})"
-    return _results.scenario_entry(f"scenarios-{phase}", f"Scenarios (NS) {phase}", "error", 0, detail)
+    # Keep the step ID for command outcomes, distinct from supervisor failures.
+    key = {"signal": "step", "waiting": "wait"}.get(phase, phase)
+    return _results.scenario_entry(f"scenarios-{key}", f"Scenarios (NS) {phase}", "error", 0, detail)
+
+
+def _run_command(command, limit, rows):
+    env = os.environ.copy()
+    env.pop("GITHUB_OUTPUT", None)
+    try:
+        _adopt_orphans()
+        child = subprocess.Popen(command, env=env)
+    except OSError as exc:
+        rows.append(_error("start", "Linux scenarios could not start.", exc))
+        return 1
+
+    try:
+        return _wait_for_command(child, limit)
+    except subprocess.TimeoutExpired:
+        rows.append(
+            _results.scenario_entry(
+                "scenarios-step",
+                "Scenarios (NS)",
+                "error",
+                limit,
+                f"Linux scenarios timed out at the {limit:g} second limit.",
+            )
+        )
+        return 124
+    except OSError as exc:
+        rows.append(_error("waiting", "Waiting for Linux scenarios failed.", exc))
+        return 1
 
 
 def run(command, limit, out):
@@ -76,47 +106,25 @@ def run(command, limit, out):
     rows = []
     no_children_left = False
     cleanup_error = None
-    code = 1
     output = os.environ.get("GITHUB_OUTPUT")
-    env = os.environ.copy()
-    env.pop("GITHUB_OUTPUT", None)
     try:
-        _adopt_orphans()
-        child = subprocess.Popen(command, env=env)
-    except OSError as exc:
-        rows.append(_error("start", "Linux scenarios could not start. Performance skipped.", exc))
-    else:
+        code = _run_command(command, limit, rows)
+    finally:
         try:
-            code = _wait_for_command(child, limit)
-        except subprocess.TimeoutExpired:
-            code = 124
-            rows.append(
-                _results.scenario_entry(
-                    "scenarios-step",
-                    "Scenarios (NS)",
-                    "error",
-                    limit,
-                    f"Linux scenarios timed out at the {limit:g} second limit.",
-                )
-            )
+            no_children_left = _stop_children()
         except OSError as exc:
-            rows.append(_error("wait", "Waiting for Linux scenarios failed.", exc))
-        finally:
-            try:
-                no_children_left = _stop_children()
-            except OSError as exc:
-                cleanup_error = exc
-        if not no_children_left:
-            if code < 0:
-                rows.append(_error("step", f"Linux scenarios ended by signal {-code}."))
-            rows.append(
-                _error(
-                    "cleanup",
-                    "Performance skipped because the end of all Linux scenario processes could not be verified.",
-                    cleanup_error,
-                )
+            cleanup_error = exc
+    if not no_children_left:
+        if code < 0:
+            rows.append(_error("signal", f"Linux scenarios ended by signal {-code}."))
+        rows.append(
+            _error(
+                "cleanup",
+                "Performance skipped because the end of all Linux scenario processes could not be verified.",
+                cleanup_error,
             )
-            code = code or 1
+        )
+        code = code or 1
     _results.write(out, _results.document("nightly", started, rows, []))
     if no_children_left and output:
         with open(output, "a", encoding="utf-8") as stream:
