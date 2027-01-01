@@ -80,7 +80,11 @@ On macOS, allowed direct messages use the system notifier by default. Set `notif
 
 Configure a local **stdio MCP server** in Claude Code. Set the command to the absolute path of `teamup-mcp` in your TeamUp workspace, such as `/path/to/TeamUp/.venv/bin/teamup-mcp`. Set the arguments to `["--identity-source", "claude-code"]`. Set `TEAMUP_SOCKET` to the Client's socket path and `TEAMUP_BINDING_KEY` to the installation secret generated for the `installs` entry. All sessions in that Claude Code installation can share this MCP configuration. Keep the actual values in private configuration and put only a template in shared project settings.
 
-The first `teamup_register` call from a new session returns `session_pending`. The owner runs `teamup-client sessions --config /private/path/client.json` to find the session ID, then runs `teamup-client sessions --config /private/path/client.json approve claude-code-local <session-id>` to approve it. Retry registration to get the session's own `member_id`. Resuming a Claude Code session reuses its member identity. If you start a new session with `/clear` in the same Claude process, reconnect TeamUp through `/mcp` so it picks up the new session ID.
+Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member.
+
+New chats join even with `auto_approve: false`. If you enabled the registration hook, chats in the selected folder register at startup. List sessions with `teamup-client sessions --config PATH`. To remove a chat, run `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` using your profile path and both IDs from the list.
+
+Resuming a Claude Code session reuses its member. After `/clear` in the same process, reconnect TeamUp through `/mcp` to pick up the new session ID.
 
 If you already use a shared static Claude binding, you can keep it and create an installation entry with a different `harness_instance_id`. Switch to the installation secret and restart the Client and MCP. New members must join rooms themselves. Room memberships, inboxes, and direct messages stay with the original identity. A dedicated static Claude binding's `session_key` must match the Claude Code session ID.
 

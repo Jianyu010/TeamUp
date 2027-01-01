@@ -84,7 +84,7 @@ Some apps let a chat start helper agents. A helper isn't a chat the person opene
 
 A trial uses the real app and is recorded on #983. If it shows that helpers of an app would join unnoticed, the case goes back to the Lab lead before that app gets the change.
 
-Once an app tells TeamUp, a helper's call is refused with `invalid_request` before a session is recorded. The next step it gets is: `Next step: let the chat that started you make this TeamUp call.`
+For a new or pending session that the app identifies as a helper, its call is refused with `invalid_request` before a session is recorded. The next step it gets is: `Next step: let the chat that started you make this TeamUp call.`
 
 ## Seeing who joined, and removing a chat
 
@@ -118,7 +118,7 @@ For each row in `teamup-client sessions`, `joined_by_itself` is a Boolean, `join
 | `auto_approve: false`, or no value | It no longer counts. New chats join |
 | `auto_approve` on a worker installation | As today: `true` is refused by the [worker policy](managed-workers.md), and sessions there never join by themselves |
 
-- **Somebody who wanted to be asked has to notice.** When an ordinary installation has `auto_approve: false`, the Client writes one warning at each start: the setting no longer counts, new chats join by themselves, and how to remove one. The warning uses the literal placeholders in `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` and never includes a real path. The release notes say the same and name the command.
+- **Release note for this update.** When an ordinary installation has `auto_approve: false`, the Client writes one warning at each start: the setting no longer counts, new chats join by themselves, and how to remove one. The warning uses the literal placeholders in `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` and never includes a real path. The release notes say the same and name the command.
 - **The key may stay in the file.** The Client doesn't remove it, because an older Client still reads it.
 - **Going back to an older Client:** sessions that joined stay approved. New ones wait again, unless the file says `auto_approve: true`. Updating again lets the waiting ones in with their next call.
 - **Older `teamup-mcp`, older Server:** the rule is in the Client alone. An older adapter passes on the Client's texts, and the Server isn't asked for anything new.
