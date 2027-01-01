@@ -173,6 +173,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
 | `gate/linux-st-identity-failed` | `3 · Linux ST · Identity` |
+| `gate/linux-st-chats-failed` | `3 · Linux ST · Chats` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
 | `gate/linux-st-workers-mentions-failed` | `3 · Linux ST · Workers · Mentions` |
 | `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
@@ -193,6 +194,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
 | `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
+| `gate/windows-st-chats-failed` | `3 · Windows ST · Chats` |
 | `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
