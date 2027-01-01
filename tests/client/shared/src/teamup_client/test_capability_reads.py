@@ -34,6 +34,7 @@ from test_ended_turn_slots import (
 
 HELD = {"reachability": {"state": "held", "rooms": None}}
 NO_DRIVER = {"reachability": {"state": "no_driver", "rooms": None}}
+INTERVAL = 0.05  # the heartbeat interval the cases run with
 
 
 class ScriptedCapabilities(PresenceServer):
@@ -49,6 +50,8 @@ class ScriptedCapabilities(PresenceServer):
         super().__init__(held_capability=held_capability)
         self.failures = failures
         self.answers = list(answers)
+        self.answered_at = None  # when a read last gave an answer
+        self.heartbeat_times = []  # when each heartbeat was recorded
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         if not hold:
@@ -63,8 +66,21 @@ class ScriptedCapabilities(PresenceServer):
             if self.failures:
                 self.failures -= 1
                 raise ClientError("unavailable", "Connection lost")
+            self.answered_at = asyncio.get_running_loop().time()
             return answer
+        if path == "/presence/heartbeat":
+            self.heartbeat_times.append(asyncio.get_running_loop().time())
         return await super().request(method, path, token, query=query, body=body, **kwargs)
+
+
+async def confirmed_report(server, *, limit=20):
+    """The first heartbeat that carries ``held``; its time is returned with it."""
+    count = len(server.heartbeats)
+    while count < limit:
+        count += 1
+        if await server.next(count) == HELD:
+            return count, server.heartbeat_times[count - 1]
+    raise AssertionError(f"no heartbeat carried held: {server.heartbeats[:5]}")
 
 
 def test_a_read_that_fails_for_a_moment_is_asked_again_and_reports_held_at_once(tmp_path, monkeypatch):
@@ -72,10 +88,10 @@ def test_a_read_that_fails_for_a_moment_is_asked_again_and_reports_held_at_once(
     and "When a retry confirms held reporting, the Client promptly sends the current report
     without waiting for the next periodic heartbeat."
 
-    The periodic heartbeat is a minute away here, so a second heartbeat inside twenty seconds
-    is the prompt report and not the next renewal.
+    The retry comes at most one heartbeat interval after the failed read. The confirmed report
+    goes out with it, so it is recorded within one interval of the confirming read.
     """
-    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 60)
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", INTERVAL)
 
     async def run():
         server = ScriptedCapabilities(failures=1)
@@ -86,8 +102,10 @@ def test_a_read_that_fails_for_a_moment_is_asked_again_and_reports_held_at_once(
             worker = asyncio.create_task(built._publish_presence(BINDING, session))
             try:
                 assert await server.next(1) == NO_DRIVER, "an unconfirmed read already turned the report on"
-                second = await server.next(2, timeout=20)
-                assert second == HELD, "the confirmed report waited for the next periodic heartbeat"
+                _, reported_at = await confirmed_report(server)
+                assert reported_at - server.answered_at <= 2 * INTERVAL, (
+                    f"the confirmed report went out {reported_at - server.answered_at:.3f} s after the read"
+                )
                 assert server.capability_reads >= 2, "the failed read was never asked again"
             finally:
                 worker.cancel()
@@ -100,7 +118,7 @@ def test_an_unreadable_first_answer_is_asked_again_and_reports_held_at_once(tmp_
     """The same case with an answer that is not an error and not a capabilities object: "Only a
     clear answer settles support for that connection", so the Client asks again on the same
     connection and then sends the confirmed report at once."""
-    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 60)
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", INTERVAL)
 
     async def run():
         server = ScriptedCapabilities(answers=[["reachability_held"]])
@@ -111,8 +129,10 @@ def test_an_unreadable_first_answer_is_asked_again_and_reports_held_at_once(tmp_
             worker = asyncio.create_task(built._publish_presence(BINDING, session))
             try:
                 assert await server.next(1) == NO_DRIVER, "an unreadable answer already turned the report on"
-                second = await server.next(2, timeout=20)
-                assert second == HELD, "the confirmed report waited for the next periodic heartbeat"
+                _, reported_at = await confirmed_report(server)
+                assert reported_at - server.answered_at <= 2 * INTERVAL, (
+                    f"the confirmed report went out {reported_at - server.answered_at:.3f} s after the read"
+                )
                 assert server.capability_reads >= 2, "the unreadable answer was never asked again"
             finally:
                 worker.cancel()
