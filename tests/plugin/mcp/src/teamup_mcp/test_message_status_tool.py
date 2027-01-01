@@ -125,6 +125,30 @@ def test_a_failed_send_carries_both_flags_as_data_and_says_the_state_in_the_text
         assert forbidden not in text
 
 
+@pytest.mark.parametrize(("code", "state", "reason", "can_retry"), [
+    ("forbidden", "refused", "access_lost", False),
+    ("board_ack_required", "refused", "board_ack_required", True),
+    ("unavailable", "temporary", "unavailable", True),
+    ("command_not_sent", "never_sent", "not_sent", True),
+    ("command_result_unavailable", "confirmed", "confirmed", False),
+])
+def test_only_an_unknown_send_points_to_the_status(monkeypatch, code, state, reason, can_retry):
+    """In every other state the text already says what to do, and a second advice would contradict it.
+    So the text is the same with and without a reference."""
+    texts = []
+    for reference in ({"operation_ref": REF}, {}):
+        disposition = {"state": state, "reason": reason, "holds_slot": False, "can_retry": can_retry,
+                       "can_withdraw": False, "can_stop_trying": False, **reference}
+        adapter(monkeypatch, ClientError(code, "What the Client says.", disposition=disposition))
+        result = asyncio.run(
+            tool("teamup_send_message", {"room_id": ROOM, "client_message_id": "wake-41", "text": "Private draft"}))
+        assert result.isError and result.meta["disposition"] == disposition
+        texts.append(result.content[0].text)
+    assert f"State: {state}." in texts[0]
+    assert "teamup_message_status" not in texts[0]
+    assert texts[0] == texts[1]
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
