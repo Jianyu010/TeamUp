@@ -8,6 +8,7 @@ the requests or the answers, and only the native CLI is a stand-in.
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from test_worker_early_mentions import (
     ask,
     ended,
     from_workers,
+    give_back,
     key_of,
     settled,
     the_end,
@@ -45,6 +47,7 @@ from test_worker_notice_recovery import (
     launched,
     launched_state,
     marks,
+    said,
     sent,
     turns,
     wait_until,
@@ -206,13 +209,60 @@ def test_an_open_notice_is_not_sent_without_permission(lab, relay, limits, ended
         assert notice.count == tried, "the message was sent without permission"
         assert from_workers(lab) == everything
         assert_redacted(lab, "after")
-        if ended_by == "wake":
+        if ended_by == "wake":  # The worker is still good: once it may be woken again, it goes on.
             may_wake(lab, task, True)
-    assert turns(lab.root / "dsh") == before
-    if ended_by == "wake":  # The worker is still good: once it may be woken again, it goes on.
-        with client(lab, "again", impatient=True):
             later = assert_next_mention_is_answered(lab, task, before)
-            assert [row["client_message_id"] for row in answers(lab, task)] == [key, later]
+            keys = [key, later] if lost == "answer" else [later]
+            assert [row["client_message_id"] for row in answers(lab, task)] == keys, "a refused message went out"
+            everything = from_workers(lab)
+    runs = turns(lab.root / "dsh")
+    with client(lab, "again", impatient=True):
+        settled(lab, "again")
+        time.sleep(2)
+        assert from_workers(lab) == everything and notice.count == tried, "a refused message went out later"
+    assert turns(lab.root / "dsh") == runs
+
+
+@pytest.mark.parametrize("lost", ["answer", "request"])
+def test_a_notice_stays_refused_when_the_same_policy_comes_back(lab, relay, limits, lost):
+    notice, task, key, before = stopped_with_an_open_notice(lab, relay, limits, lost)
+    policy, tried = lab.policy.read_bytes(), notice.count
+    with client(lab, "after", impatient=True):
+        wait_until(lambda: notice.count > tried, 30)  # The next Client tries again, and hears nothing either.
+        lab.policy.unlink()
+        wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
+        time.sleep(1)  # A try that had begun before that is lost as well.
+        notice.on, tried = False, notice.count
+        assert_redacted(lab, "after")
+    give_back(lab, policy)
+    with client(lab, "again", impatient=True):
+        later = assert_next_mention_is_answered(lab, task, before)
+        keys = [key, later] if lost == "answer" else [later]
+        assert [row["client_message_id"] for row in answers(lab, task)] == keys, "a refused message went out later"
+        assert notice.count == tried and no_open_message(lab)
+
+
+@pytest.mark.parametrize("unread", ["no answer", "incomplete"])
+def test_an_open_notice_outlasts_a_check_that_cannot_be_read(lab, relay, limits, unread):
+    """Nobody has refused the message, so it still goes out, once."""
+    notice, task, key, before = stopped_with_an_open_notice(lab, relay, limits, "request")
+    notice.on, tried = False, notice.count
+    this_task = re.compile(rb"GET \S*/tasks/" + task["task_id"].encode() + b" ")
+    if unread == "no answer":
+        relay.drop, relay.dropped = this_task, 0
+    else:
+        relay.spoil = this_task
+    with client(lab, "after", impatient=True):
+        if unread == "no answer":
+            wait_until(lambda: relay.dropped > 2, 30)
+            assert notice.count == tried and open_message(lab)["client_message_id"] == key
+            relay.drop = None
+        else:
+            wait_until(lambda: relay.spoiled, 30)
+        wait_until(lambda: key in sent(lab, task), 30)
+        later = assert_next_mention_is_answered(lab, task, before)
+        assert [row["client_message_id"] for row in answers(lab, task)] == [key, later]
+        assert notice.count == tried + 1 and no_open_message(lab)
 
 
 def may_wake(lab, task, allowed):
