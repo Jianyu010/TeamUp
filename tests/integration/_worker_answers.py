@@ -185,6 +185,13 @@ def first(step, act):
     return both
 
 
+class _RelayServer(ThreadingHTTPServer):
+    """The relay's listener: a Client start opens many connections at once, and the default
+    backlog of 5 loses the excess."""
+
+    request_queue_size = 128
+
+
 class Relay:
     def __init__(self, port, server, leader_token):
         self.port, self.server, self.leader = port, server, leader_token
@@ -193,7 +200,7 @@ class Relay:
         self.up()
 
     def up(self):
-        self.http = ThreadingHTTPServer(("127.0.0.1", self.port), _Handler)
+        self.http = _RelayServer(("127.0.0.1", self.port), _Handler)
         self.http.daemon_threads, self.http.block_on_close, self.http.relay = True, False, self
         Thread(target=self.http.serve_forever, args=(0.02,), daemon=True).start()
 

@@ -105,6 +105,8 @@ class _Relay(BaseHTTPRequestHandler):
 class _RelayServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
+    # A Client start opens many connections at once; the default backlog of 5 loses the excess.
+    request_queue_size = 128
 
 
 @contextmanager

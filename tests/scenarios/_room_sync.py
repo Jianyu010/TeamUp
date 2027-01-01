@@ -20,6 +20,14 @@ from tests.scenarios._stack import Api, Developer, Server, allow, new_secret, wa
 COMMANDS = "/v1/room-commands"
 
 
+def _backlog(server_class, address, handler):
+    """A listener whose backlog takes a Client start's burst of connections; the default is 5."""
+    class _Server(server_class):
+        request_queue_size = 128
+
+    return _Server(address, handler)
+
+
 class LoopbackRelay:
     """Keep Client HTTP online while deterministically withholding all SSE hints."""
 
@@ -58,11 +66,11 @@ class LoopbackRelay:
 
         self.socket_path = socket_path
         if socket_path is None:
-            self.listener = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.listener = _backlog(ThreadingHTTPServer, ("127.0.0.1", 0), Handler)
         else:
             from socketserver import ThreadingUnixStreamServer
 
-            self.listener = ThreadingUnixStreamServer(str(socket_path), Handler)
+            self.listener = _backlog(ThreadingUnixStreamServer, str(socket_path), Handler)
             self.listener.daemon_threads = True
             socket_path.chmod(0o600)
         self.thread = threading.Thread(target=self.listener.serve_forever, daemon=True)
