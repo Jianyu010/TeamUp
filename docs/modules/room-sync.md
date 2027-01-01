@@ -48,7 +48,9 @@ A verified reconnect can automatically attempt each eligible staged intent that 
 
 When recovery of an unknown `acknowledge_board` ends, the Client tells the caller to read the Board and acknowledge it again. The next explicit acknowledgement for that version starts a new operation under the usual access checks. Calls still share an open acknowledgement, and the Client preserves confirmed results.
 
-A confirmed `acknowledge_board` whose result can no longer be returned, because the Server was restored or the membership changed, gives way in the same way. The next explicit acknowledgement for that version starts a new operation.
+While a confirmed `acknowledge_board` result can still be returned, the Client returns it without sending another request. Once the result is permanently unavailable for any reason, the Client and MCP tell the authorized caller to read the Board and acknowledge it again. The next explicit acknowledgement for that version starts a new operation under the usual access checks.
+
+Only a new acknowledgement skips the closed operation. If a caller loses its binding during a call, the Client still reports `command_result_unavailable` for that call's own confirmed acknowledgement and hides the result. An older receipt never counts as confirmation of a newer unanswered attempt.
 
 Use the optional local `client_request_id` on Join and Leave to distinguish a new deliberate intent from an earlier interrupted one. Reuse that key for a retry. A new key after confirming the current membership creates a new intent and preserves the old outcome. On the durable path, a keyed Leave with no current membership records a blocked, unsent intent so that its key cannot end a later membership. The Client strips the local key on the legacy HTTP path. Local approval revocation or an identity mismatch blocks earlier captured work even if the original member later becomes available.
 
@@ -66,7 +68,7 @@ The [experimental core command journal](command-journal.md) records minimized re
 | `temporary` | A prerequisite check failed or refused the request before any possible dispatch. | Held if staged. An unstaged request reserves nothing. | Keep if staged. | Wait for the obstacle to clear, then retry the identical request or withdraw an eligible draft. |
 | `unknown` | Possible effect without a matching receipt or definitive resolution. | Held except during Board recovery. Free after confirmation, a final block or stopped recovery. | Keep only while recoverable. | Explicitly recover the original operation or stop trying. For a closed Board acknowledgement, read the Board and acknowledge it again. No automatic send or withdrawal. |
 | `refused` | Definitive rejection or permanent block before any possible send. | Free. | Erase except for reviewable drafts below. | Report the reason. Only a reviewable refusal permits resubmission. |
-| `confirmed` | Valid matching Server receipt, even if the result is unreadable. | Free upon durable confirmation. | Erase. | Return the authorized result or report the commit. Never dispatch again. |
+| `confirmed` | Valid matching Server receipt, even if the result is unreadable. | Free upon durable confirmation. | Erase. | Return the authorized result or report the commit. Never dispatch that operation again. For a permanently unavailable Board acknowledgement result, read the Board and acknowledge it again. |
 
 This is the proposed Client contract for #1001, required before [worker answer recovery](managed-workers.md) under #1003. It supersedes the earlier local recovery rules when implemented. No Server route, success payload or authorization changes. The shared Client owns the queue. All writers, including reconnect and invalidation, use that owner. Direct resource routes retain their [transport rules](communication.md#native-send-failure-classification-417).
 
