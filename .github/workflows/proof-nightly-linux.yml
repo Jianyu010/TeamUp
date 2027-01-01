@@ -6,7 +6,7 @@ name: Proof · Nightly Linux (throwaway)
 
 on:
   push:
-    branches: [proof/1078-linux]
+    branches: [proof/1078-linux-2]
 
 concurrency:
   group: proof-1078-linux
