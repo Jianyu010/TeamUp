@@ -150,9 +150,9 @@ class ReleaseServer:
 
 
 def manager_for(
-    store, server, *, legacy=False, auto_approve=True, account=ACCOUNT, installs=None, bindings=()
+    store, server, *, legacy=False, account=ACCOUNT, installs=None, bindings=()
 ):
-    install = Install("installer", "codex-mac", auto_approve=auto_approve)
+    install = Install("installer", "codex-mac")
     config = SimpleNamespace(
         server_url=SERVER,
         account_token=None if legacy else account,
@@ -177,6 +177,13 @@ def manager_for(
 
 async def resolve(manager, install):
     return await manager.resolve(IDENTITY, install, {"kind": "codex", "id": SESSION})
+
+
+async def waits(manager, install):
+    """The profile has only the old shared key, so a new session waits (docs/modules/joining.md)."""
+    with pytest.raises(ClientError) as pending:
+        await resolve(manager, install)
+    assert pending.value.code == "session_pending"
 
 
 async def enrolled(manager, install, server):
@@ -262,6 +269,9 @@ def test_a_release_that_cannot_be_made_stays_owed_and_never_delays_the_rejection
     async def scenario(store):
         server = ReleaseServer()
         manager, install = manager_for(store, server, legacy=obstacle == "legacy_enrollment_key")
+        if obstacle == "legacy_enrollment_key":
+            await waits(manager, install)
+            manager.decide_session(IDENTITY, "approved")
         session = await enrolled(manager, install, server)
         token = session.binding.member_token
         if obstacle == "account_disabled":
@@ -337,10 +347,10 @@ def test_rejecting_a_session_that_was_never_approved_owes_nothing(tmp_path, monk
 
     async def scenario(store):
         server = ReleaseServer()
-        manager, install = manager_for(store, server, auto_approve=False)
-        with pytest.raises(ClientError) as pending:
-            await resolve(manager, install)
-        assert pending.value.code == "session_pending"
+        # It has waited since before the person signed in, and goes on waiting until its own next call.
+        await waits(*manager_for(store, server, legacy=True))
+        manager, _ = manager_for(store, server)
+        assert store.session(*IDENTITY)["state"] == "pending"
         worker = asyncio.create_task(manager.release_rejected_sessions())
         try:
             # A pending session never reached the Server: nothing is owed or asked.
