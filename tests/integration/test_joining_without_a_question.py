@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from threading import Thread
@@ -21,9 +22,23 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, call
 from test_codex_registration import hook
-from test_member_origin_approval import desk  # noqa: F401 - the fixture of the rig
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    tcp_is_ready,
+    wait_for_start,
+)
+from test_member_origin_approval import (  # noqa: F401 - desk is a fixture
+    ENROLL,
+    PROVISION,
+    Desk,
+    desk,
+    install,
+)
 
-from tests._env import minimal_env
+from tests._env import minimal_env, short_socket_dir
 from tests._source import MCP_PYTHONPATH
 
 # Each app the way it really names its chat: the arguments of its teamup-mcp process, the
@@ -243,3 +258,90 @@ def test_the_registration_hook_makes_a_member_in_the_chosen_folder_only(desk):  
         asyncio.run(hook(desk.dev, in_folder, install="ordinary", cwd=chosen))
         assert desk.state(in_folder) == "approved", "the hook left a question open"
         assert desk.ask(in_folder, "binding_status")["state"] == "bound", "the chat is not a member"
+
+
+@pytest.fixture
+def key_only():
+    """A Client whose profile has only the old shared `enrollment_key`, and a Server that takes it."""
+    with short_socket_dir() as root:
+        port = available_port()
+        dev = Developer(root, "alice", port)
+        config = json.loads(dev.config_path.read_text())
+        config["installs"] = [install("ordinary")]
+        dev.config_path.write_text(json.dumps(config))
+        with process(
+            "teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
+            root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": dev.enrollment_key})},
+        ) as server:
+            wait_for_start(lambda: tcp_is_ready(port), server)
+            yield Desk(dev, None, port)
+
+
+def in_the_usual_shell(command):
+    """The command as the answer gives it, in the usual shell of the system."""
+    if sys.platform == "win32":
+        return subprocess.run(["powershell", "-NoProfile", "-Command", command],
+                              capture_output=True, text=True, timeout=120, check=False)
+    return subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=120, check=False)
+
+
+def test_with_auto_approve_false_the_chat_joins_and_one_warning_names_the_remove_command(desk):  # noqa: F811
+    """J7: `auto_approve: false` in the profile: the chat joins; one warning at the start of the
+    Client names the command to remove a chat.
+
+    The warning shows the command with its placeholders: no path of the profile is in the log.
+    """
+    config = json.loads(desk.dev.config_path.read_text())
+    config["installs"][0]["auto_approve"] = False
+    desk.dev.config_path.write_text(json.dumps(config))
+    session = str(uuid4())
+    with desk.client():
+        assert desk.ask(session, "register", name="New chat", description="Joins.")["member_id"]
+        log = desk.dev.log.read_text(errors="replace")
+        warnings = [line for line in log.splitlines() if "auto_approve" in line]
+        assert len(warnings) == 1, f"the warning must come once per start: {warnings}"
+        assert ("teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID"
+                in warnings[0]), warnings[0]
+        assert str(desk.dev.config_path) not in log, "a path of the profile is in the log"
+    with desk.client():  # a second start: one more warning, no more
+        assert desk.ask(session, "list_rooms")["rooms"] == []
+        warnings = [line for line in desk.dev.log.read_text(errors="replace").splitlines()
+                    if "auto_approve" in line]
+        assert len(warnings) == 2, f"the warning must come once per start: {warnings}"
+
+
+def test_a_profile_with_only_the_enrollment_key_waits_and_names_a_command_that_works(key_only):
+    """J12: A profile with only `enrollment_key`: `session_pending`, with a command that works
+    as it stands. The test takes the command out of the answer and runs it unchanged; after
+    that the chat joins."""
+    session = str(uuid4())
+    with key_only.client():
+        with pytest.raises(ClientError) as refused:
+            key_only.ask(session, "register", name="New chat", description="Joins.")
+        assert refused.value.code == "session_pending", refused.value
+        line = str(refused.value).strip().splitlines()[-1]
+        opening = 'Tell the person: "To let this chat into TeamUp, run: '
+        assert line.startswith(opening) and line.endswith('"'), line
+        command = line[len(opening):-1]
+        assert command.endswith(f" approve ordinary {session}"), command
+        assert "{" not in command and "}" not in command and "<" not in command, command
+        result = in_the_usual_shell(command)
+        assert result.returncode == 0, f"the command of the answer did not run: {result.stderr}"
+        assert key_only.ask(session, "register", name="New chat", description="Joins.")["member_id"]
+
+
+def test_a_register_the_server_cannot_answer_names_the_repeat_and_the_repeat_gives_one_member(desk):  # noqa: F811
+    """J16: The Server can't be reached at the first `teamup_register`: `unavailable` with its
+    next step. The repeat gives one member."""
+    session = str(uuid4())
+    with desk.client():
+        desk.relay.lost.update({("POST", ENROLL), ("POST", PROVISION)})
+        with pytest.raises(ClientError) as refused:
+            desk.ask(session, "register", name="New chat", description="Joins.")
+        assert refused.value.code == "unavailable", refused.value
+        assert str(refused.value).strip().splitlines()[-1] == (
+            "Next step: wait one minute, then call teamup_register again. Repeating it is safe."
+        ), str(refused.value)
+        desk.relay.lost.clear()
+        first = desk.ask(session, "register", name="New chat", description="Joins.")["member_id"]
+        assert desk.ask(session, "register", name="New chat", description="Joins.")["member_id"] == first
