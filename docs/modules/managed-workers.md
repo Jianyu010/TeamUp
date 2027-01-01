@@ -187,7 +187,8 @@ The owner controls the PATH and the home directories. See the guides for
 
 `teamup-client serve --config PROFILE --worker-policy POLICY` enables the
 supervisor for this Client process. Without the option it stays off. Use a
-dedicated dynamic installation with automatic approval disabled. Keep its
+dedicated dynamic installation with automatic approval disabled. Its sessions
+never [join by themselves](joining.md#who-can-and-cant-get-in). Keep its
 secret in the Client. Never distribute it to a harness. The owner selects
 one local controller (lead or receiver) by its installation, session, harness, member
 and binding epoch, one room, workspace, expiry and launch budget. Only the
