@@ -1516,6 +1516,16 @@ row never suffices. Mentions wait behind the first turn, including after
 restart. Never repeat the probe or approval. Keep one worker, one member
 and one budget slot for the request.
 
+The Client saves the registered member and its binding epoch together in
+the queued launch before setting wake permission for the room and the lead.
+If interrupted before that save, it registers the same session again to
+recover the same member. A saved epoch does not prove that permission was set.
+On each restart that resumes a queued first turn, the Client rechecks authority
+and the worker binding, then sets wake permission again. A temporary failure
+to set it retries under the same checks and time limit. Once the first turn
+has started, restoration and follow-up turns respect the owner’s current
+permission and never set it again.
+
 Recheck permission before each retry. Repeat the unanswered call itself
 with the same credential and keys, even when its effect is visible, to
 release its place in the [queue](room-sync.md). Never restore a removed
