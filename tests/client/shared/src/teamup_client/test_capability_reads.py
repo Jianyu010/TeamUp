@@ -1,15 +1,16 @@
 """A failed read of the Server's abilities is no answer (issue #1102, F4 and F8).
 
 docs/modules/mcp-client-v1.md, "Settlement and heartbeat fields (#1026)", as of
-1042dbdda458763ba946ecbf311c58429ef4eec8: "Only a clear answer settles support for that
+c9f2fa63fb545e59ad771f18b0c8d3ea484cc2a1: "Only a clear answer settles support for that
 connection. A valid response enables only the extensions explicitly advertised as true. An older
 Server that does not know the endpoint (`not_found`) supports neither. In either case the Client
 waits until reconnect to ask again. If the read fails, both extensions stay off and the Client
-retries on the same connection at a bounded rate, without holding up ordinary delivery or
-heartbeats. A delivery worker without a stream may retry a failed read on subsequent work at the
-same bounded rate. The Client ignores answers from a previous connection or binding. When a retry
-confirms held reporting, the Client promptly sends the current report without waiting for the next
-periodic heartbeat."
+retries on the same connection at most once per heartbeat interval (15 seconds) for both
+extensions together, while ordinary delivery and heartbeats continue. A delivery worker without a
+stream may retry a failed read on subsequent work, also at most once per heartbeat interval. The
+Client ignores answers from a previous connection or binding. When a retry confirms held
+reporting, the Client promptly sends the current report without waiting for the next periodic
+heartbeat."
 
 The cases run on the rig of test_ended_turn_slots: a real coordinator and delivery manager
 against a fake Server whose capability reads are scripted.
@@ -38,13 +39,16 @@ NO_DRIVER = {"reachability": {"state": "no_driver", "rooms": None}}
 class ScriptedCapabilities(PresenceServer):
     """A Server whose capability reads are scripted.
 
-    ``failures`` reads raise before any answer. With ``hold`` every read waits for ``release``,
-    and the answer is the one the Server would give when the read started.
+    ``failures`` reads raise before any answer. ``answers`` are returned by the reads in their
+    order, whatever they are; a read past the end answers with the Server's capabilities. With
+    ``hold`` every read waits for ``release``, and its answer is the one the Server would give
+    when the read started.
     """
 
-    def __init__(self, *, held_capability=True, failures=0, hold=False):
+    def __init__(self, *, held_capability=True, failures=0, answers=(), hold=False):
         super().__init__(held_capability=held_capability)
         self.failures = failures
+        self.answers = list(answers)
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         if not hold:
@@ -52,7 +56,7 @@ class ScriptedCapabilities(PresenceServer):
 
     async def request(self, method, path, token, *, query=None, body=None, **kwargs):
         if path == CAPABILITIES_PATH:
-            answer = dict(self.capabilities)
+            answer = self.answers.pop(0) if self.answers else dict(self.capabilities)
             self.capability_reads += 1
             self.entered.set()
             await self.release.wait()
@@ -92,6 +96,31 @@ def test_a_read_that_fails_for_a_moment_is_asked_again_and_reports_held_at_once(
     asyncio.run(run())
 
 
+def test_an_unreadable_first_answer_is_asked_again_and_reports_held_at_once(tmp_path, monkeypatch):
+    """The same case with an answer that is not an error and not a capabilities object: "Only a
+    clear answer settles support for that connection", so the Client asks again on the same
+    connection and then sends the confirmed report at once."""
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 60)
+
+    async def run():
+        server = ScriptedCapabilities(answers=[["reachability_held"]])
+        driver = FakeQueue()
+        async with console(tmp_path / "notices", server, driver) as (built, session):
+            await held_slot(built, session, driver)
+            session.presence_ready.set()
+            worker = asyncio.create_task(built._publish_presence(BINDING, session))
+            try:
+                assert await server.next(1) == NO_DRIVER, "an unreadable answer already turned the report on"
+                second = await server.next(2, timeout=20)
+                assert second == HELD, "the confirmed report waited for the next periodic heartbeat"
+                assert server.capability_reads >= 2, "the unreadable answer was never asked again"
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_a_clear_no_is_not_asked_again_in_the_same_connection(tmp_path, monkeypatch):
     """"Only a clear answer settles support for that connection" and "In either case the Client
     waits until reconnect to ask again": a Server that clearly says no is asked once, and its
@@ -116,26 +145,34 @@ def test_a_clear_no_is_not_asked_again_in_the_same_connection(tmp_path, monkeypa
     asyncio.run(run())
 
 
-def test_a_read_that_keeps_failing_is_retried_at_a_bounded_rate(tmp_path, monkeypatch):
+def test_a_read_that_keeps_failing_is_retried_at_a_bounded_rate_and_recovers(tmp_path, monkeypatch):
     """"If the read fails, both extensions stay off and the Client retries on the same connection
-    at a bounded rate, without holding up ordinary delivery or heartbeats."
+    at most once per heartbeat interval (15 seconds) for both extensions together, while ordinary
+    delivery and heartbeats continue."
 
-    The contract names no number for the rate. This holds the questions to no more than one per
-    heartbeat, which separates a retry from a loop that asks as fast as it can, and checks that
-    the heartbeats of the connection go on.
+    The heartbeat interval is a hundredth of a second here, so the questions must stay at or
+    below the heartbeats. After many failures the Server answers yes: the same connection then
+    reports `held`, which a Client that gives up after some tries would not do.
     """
     monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 0.01)
 
     async def run():
-        server = ScriptedCapabilities(failures=10**6)
+        server = ScriptedCapabilities(failures=20)
         driver = FakeQueue()
         async with console(tmp_path / "notices", server, driver) as (built, session):
             await held_slot(built, session, driver)
             session.presence_ready.set()
             worker = asyncio.create_task(built._publish_presence(BINDING, session))
             try:
-                for count in range(1, 401):
+                count = 0
+                while server.failures and count < 1000:
+                    count += 1
                     assert await server.next(count) == NO_DRIVER
+                assert not server.failures, "the Client did not ask again until the Server answered"
+                while server.heartbeats[-1] != HELD and count < 1200:
+                    count += 1
+                    await server.next(count)
+                assert server.heartbeats[-1] == HELD, "the same connection did not report held after the clear answer"
                 assert server.capability_reads > 1, "the failed read was never asked again"
                 assert server.capability_reads <= len(server.heartbeats), (
                     f"{server.capability_reads} questions for {len(server.heartbeats)} heartbeats"
@@ -177,9 +214,12 @@ def test_an_answer_that_arrives_after_the_binding_changed_has_no_effect(tmp_path
     asyncio.run(run())
 
 
-def test_a_failed_read_is_not_kept_as_no_by_the_delivery_worker(tmp_path):
-    """"A delivery worker without a stream may retry a failed read on subsequent work at the same
-    bounded rate." Until a clear answer it adds no `wake_settlement` to the inbox read."""
+def test_a_failed_read_is_not_kept_as_no_by_the_delivery_worker(tmp_path, monkeypatch):
+    """"A delivery worker without a stream may retry a failed read on subsequent work, also at
+    most once per heartbeat interval." Until a clear answer it adds no `wake_settlement` to the
+    inbox read; two calls inside one interval share the question."""
+    monkeypatch.setattr(_coordinator, "PRESENCE_INTERVAL", 0.05)
+
     async def run():
         server = ScriptedCapabilities(failures=1)
         driver = FakeQueue()
@@ -188,6 +228,10 @@ def test_a_failed_read_is_not_kept_as_no_by_the_delivery_worker(tmp_path):
             profile = {"wake_settlement": True, "binding_epoch": target.binding_epoch}
             await built.delivery._ensure_settlement(session, target, profile)
             assert built.delivery.inbox_options(session) == {}, "a failed read was kept as no"
+            await built.delivery._ensure_settlement(session, target, profile)
+            assert built.delivery.inbox_options(session) == {}, "two calls inside one interval asked twice"
+            assert server.capability_reads == 1
+            await asyncio.sleep(0.1)
             await built.delivery._ensure_settlement(session, target, profile)
             assert built.delivery.inbox_options(session) == {"wake_settlement": "true"}
             assert server.capability_reads == 2
