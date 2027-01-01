@@ -443,6 +443,9 @@ The listener relays the [focused room](focused-rooms.md) operations through the 
 
 ### Session list
 
+The session list always keeps room for at least one card, and the controls below
+it scroll when space runs out.
+
 Workspace initially lists registered sessions: those whose workspace read succeeds
 or returns a member identity. Unregistered and failed reads without a member
 identity remain available through **All sessions**. Each view shows every matching
