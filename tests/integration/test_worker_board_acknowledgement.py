@@ -23,6 +23,7 @@ from test_worker_notice_recovery import (
     wait_until,
 )
 from test_worker_notice_recovery import relay as _relay_fixture
+from test_worker_open_notice import no_open_message
 
 lab = _lab_fixture
 relay = _relay_fixture
@@ -58,6 +59,8 @@ def test_a_worker_answers_the_next_mention_after_a_closed_acknowledgement(lab, r
         event = int(key_of(lab, message)[5:])
         wait_until(lambda: marks(lab, task).get(event) in ("sent", "blocked"), 30)
         assert marks(lab, task)[event] == state, "a closed acknowledgement decides about this mention"
+        # A Client that stops before its notice is settled has its own cases, in test_worker_open_notice.py.
+        wait_until(lambda: f"wake-{event}" in sent(lab, task) and no_open_message(lab), 30)
         return sent(lab, task).get(f"wake-{event}")
 
     def next_mention_is_answered():
