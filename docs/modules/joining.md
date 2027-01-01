@@ -140,6 +140,7 @@ An agent that is stopped needs to know one thing: what to do now. A weaker model
 
 - The error codes stay as they are. Only the text changes, and programs go on reading the code.
 - It contains nothing the reader has to fill in. A command contains the full path of the `teamup-client` that belongs to the running Client, the full path of the profile, and the real IDs. It is quoted so that it runs as it stands in the usual shell of the system: `sh` on macOS and Linux, PowerShell on Windows.
+- A caller whose key isn't known gets no path, installation or session ID.
 - It never contains a key, a token or a password. Paths appear only in the answer to the agent on this computer, never in a log, on the Server or in a room.
 - It never suggests taking over another identity or using `force`. Only the person decides that.
 - The component that knows the cause writes the line: the Client for its own and the Server's refusals, `teamup-mcp` for its launch and for a Client it can't reach, and the DSH plugin for calls it refuses. None adds a second one.
@@ -155,7 +156,7 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | The Client can't be reached | `unavailable` | `Tell the person: "I can't reach TeamUp on this computer. Please open TeamUp, and sign in if it asks. Then tell me to go on."` |
 | The Client runs, but the Server can't be reached, on `teamup_register` | `unavailable` | `Next step: wait one minute, then call teamup_register again. Repeating it is safe.` |
 | The same, and the Client knows that no attempt can succeed with this profile | `unavailable` | `Tell the person: "TeamUp can't reach its Server."`, followed by the reason the Client already gives |
-| The key isn't known to this Client | `unauthorized` | `Tell the person: "The TeamUp entry in this app doesn't belong to the TeamUp that is running. Please set the entry up again with a key from {profile} and restart this app."` |
+| The key isn't known to this Client | `unauthorized` | `Tell the person: "The TeamUp entry in this app doesn't belong to the TeamUp that is running. Please set the entry up again with a key from the TeamUp profile on this computer, and restart this app."` |
 | The person removed this chat | `unauthorized` | `Tell the person: "You removed this chat from TeamUp. To bring it back, run: {client} sessions --config {profile} approve {installation} {chat}"` |
 | Waiting, with the old shared key | `session_pending` | `Tell the person: "To let this chat into TeamUp, run: {client} sessions --config {profile} approve {installation} {chat}"` |
 | Waiting, with the key of a worker installation | `session_pending` | `Tell the person: "This app uses a TeamUp key that is reserved for background workers. Please give it the key of an ordinary installation."` |
