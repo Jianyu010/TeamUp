@@ -190,6 +190,17 @@ class Supervisor:
     def ownership_pending(self, identity):
         return identity[0] == self.install_id and not self.opened.is_set()
 
+    def running_turns(self) -> int:
+        """How many worker turns this Supervisor records as running, for the owner's status.
+
+        A turn runs from the recorded process identity until its answer is saved,
+        which clears that identity. The read changes nothing and never waits for a
+        lock: a journal that is not open or cannot be read raises.
+        """
+        path = self.socket.with_name(self.socket.name + ".workers.sqlite3")
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            return db.execute("SELECT count(*) FROM launches WHERE pid IS NOT NULL").fetchone()[0]
+
     def _schedule(self, coroutine):
         task = asyncio.create_task(coroutine)
         self.tasks.add(task)

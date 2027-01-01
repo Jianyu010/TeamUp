@@ -203,6 +203,9 @@ async def _activate_client(
             )
 
         workers = Supervisor(config, worker_policy, run_turn) if worker_policy else None
+        if worker_manager is not None:
+            # The status counts the turns this activation's Supervisor runs (step 1: today's policy).
+            worker_manager.running_turns = None if workers is None else workers.running_turns
         coordinator = build_coordinator(
             config,
             upstream,
