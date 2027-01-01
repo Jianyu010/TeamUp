@@ -79,11 +79,11 @@ def harnesses(root):
 
 
 @contextmanager
-def launch(dev, policy, log, env=None):
+def launch(dev, policy, log, env=None, *, prepend=()):
     with process(
         "teamup_client.main", "client/shared/src",
         ["serve", "--config", dev.config_path, "--worker-policy", policy],
-        log, env=env, home=dev.config_path.parent,
+        log, env=env, home=dev.config_path.parent, prepend=prepend,
     ) as child:
         wait_for_start(
             lambda: client_is_ready(dev.socket_path, child) and '"ready"' in log.read_text(),
