@@ -83,19 +83,20 @@ def patch(module):
     child, owner, running = supervisor._child, supervisor._owner, supervisor.running
 
     @asynccontextmanager
-    async def _running(self, wake_allowed):
-        async with running(self, wake_allowed):
-            self.db = Journal(self.db)
+    async def _running(self, *args, **kwargs):
+        async with running(self, *args, **kwargs):
+            if getattr(self, "db", None) is not None:
+                self.db = Journal(self.db)
             yield
 
-    async def _child(self, worker, method, **params):
-        result = await child(self, worker, method, **params)
+    async def _child(self, worker, method, *args, **kwargs):
+        result = await child(self, worker, method, *args, **kwargs)
         if STOP == "after register" and method == "register":
             os.kill(os.getpid(), signal.SIGKILL)
         return result
 
-    async def _owner(self, method, **params):
-        result = await owner(self, method, **params)
+    async def _owner(self, method, *args, **kwargs):
+        result = await owner(self, method, *args, **kwargs)
         if STOP == "after set_wake" and method == "set_wake":
             os.kill(os.getpid(), signal.SIGKILL)
         return result
