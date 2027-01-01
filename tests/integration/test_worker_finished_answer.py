@@ -52,6 +52,7 @@ from _worker_answers import (
     relay,  # noqa: F401 - the fixture
     release,
     request,
+    save_a_lease_of_its_app,
     settled,
     spoken,
     swallow,
@@ -760,15 +761,6 @@ def open_answers(lab):  # noqa: F811
     """What the journal still has to send: saved answers, and messages about lost ones."""
     with journal(lab) as db:
         return db.execute("SELECT task FROM answers").fetchall()
-
-
-def save_a_lease_of_its_app(lab, task):  # noqa: F811
-    """What a Client leaves behind when it ends after it took the worker's chat for an ordinary
-    one. Clients before this repair did that, so their files can still hold it."""
-    session = launched(lab, task)["session"]
-    with closing(sqlite3.connect(f"{lab.dev.socket_path}.notices.sqlite3")) as db, db:
-        ((install,),) = db.execute("SELECT harness_instance_id FROM sessions WHERE session_key=?", (session,)).fetchall()
-        db.execute("INSERT OR REPLACE INTO session_leases VALUES (?, ?, 'dsh', ?)", (install, session, session))
 
 
 @pytest.mark.parametrize("saved_lease, read", [(False, 4), (True, 3)], ids=["first_start", "lease_from_before"])
