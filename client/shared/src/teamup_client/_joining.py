@@ -19,6 +19,10 @@ def _command(profile: Path, action: str, *args: str) -> str:
     if action == "sessions" and any(value.startswith("-") for value in args[1:]):
         args = (args[0], "--", *args[1:])
     command.extend([action, "--config", str(profile), *args])
+    return _quote_command(command)
+
+
+def _quote_command(command: list[str]) -> str:
     if any(any(c in word for c in "\r\n\0") for word in command):
         raise ClientError("invalid_request", "Invalid session command")
     if os.name == "nt":
@@ -33,10 +37,15 @@ def _command(profile: Path, action: str, *args: str) -> str:
 
 
 def sign_in(profile: Path | None, app: bool) -> ClientError:
-    instruction = "Please open TeamUp and sign in."
-    if profile and not app:
-        instruction = f"Please run this and sign in: {_command(profile, 'login')}."
-    return ClientError("unauthorized", f'Sign-in required.\nTell the person: "{instruction} Then tell me to go on."')
+    if app or profile is None:
+        instruction = "Please open TeamUp and sign in. Then tell me to go on."
+    else:
+        instruction = (
+            "Please stop the TeamUp Client on this computer, then run this and sign in: "
+            f"{_command(profile, 'login')}. Then start the Client again the way you started it before, "
+            "and tell me to go on."
+        )
+    return ClientError("unauthorized", f'Sign-in required.\nTell the person: "{instruction}"')
 
 
 def approval(profile: Path | None, identity: tuple[str, str], *, removed: bool) -> ClientError:
@@ -46,3 +55,109 @@ def approval(profile: Path | None, identity: tuple[str, str], *, removed: bool) 
         "unauthorized" if removed else "session_pending",
         f'Approval required.\nTell the person: "{action}, run: {command}"',
     )
+
+
+def helper() -> ClientError:
+    return ClientError(
+        "invalid_request", "Helper sessions cannot join.\n"
+        "Next step: let the chat that started you make this TeamUp call.",
+    )
+
+
+def worker_install() -> ClientError:
+    return ClientError(
+        "session_pending", 'Worker installation.\nTell the person: "This app uses a TeamUp key '
+        'that is reserved for background workers. Please give it the key of an ordinary installation."',
+    )
+
+
+def unknown_key() -> ClientError:
+    return ClientError(
+        "unauthorized",
+        "Unknown local binding. Check that TEAMUP_SOCKET and TEAMUP_BINDING_KEY "
+        "match the same Client profile. If the install key changed, update the "
+        "private MCP launcher entry and restart the MCP process.\n"
+        "Tell the person: \"The TeamUp entry in this app doesn't belong to the TeamUp that is running. "
+        "Please set the entry up again with a key from the TeamUp profile on this computer, "
+        "and restart this app.\"",
+    )
+
+
+def missing_chat() -> ClientError:
+    return ClientError(
+        "invalid_request",
+        "This install needs a session ID from its harness.\n"
+        "Tell the person: \"This app didn't tell TeamUp which chat I am. "
+        "Please check the TeamUp entry in this app.\"",
+    )
+
+
+def held(profile: Path, identity: tuple[str, str]) -> ClientError:
+    command = _command(profile, "sessions", "release", *identity)
+    return ClientError(
+        "conflict",
+        "This Server already holds a binding for this session under another credential.\n"
+        f'Tell the person: "An old TeamUp connection of this chat is in the way. To end it, run: {command}"',
+    )
+
+
+_REGISTER = "Next step: call teamup_register."
+_OWN_MEMBER = _REGISTER + " You get an identity of your own."
+
+
+def _with_line(error: ClientError, text: str, line: str) -> ClientError:
+    return ClientError(
+        error.code, f"{text}\n{line}", reason=error.reason, disposition=error.disposition,
+    )
+
+
+def named_member_retired(error: ClientError) -> ClientError:
+    return _with_line(error, "This is about the member you named, not about you.", _OWN_MEMBER)
+
+
+def answer(method: str, error: ClientError) -> ClientError:
+    """Finish only the joining refusals. Preserve a more specific answer from the binding owner."""
+    code = error.code
+    if error.message.rpartition("\n")[2].startswith(("Next step: ", "Tell the person: ")):
+        return error
+    if code == "not_registered":
+        return _with_line(error, "This chat has no member.", _REGISTER)
+    if code == "unavailable" and method == "register":
+        retryable = getattr(error, "server_retryable", None)
+        if retryable is True:
+            return _with_line(
+                error, error.message,
+                "Next step: wait one minute, then call teamup_register again. Repeating it is safe.",
+            )
+        if retryable is False:
+            return _with_line(
+                error, "Registration unavailable.",
+                f'Tell the person: "TeamUp can\'t reach its Server. {error.message}"',
+            )
+    if code == "member_retired":
+        return _with_line(
+            error, "This is about this chat only. This TeamUp identity has been retired.",
+            'Tell the person: "The TeamUp identity of this chat was retired for good. Please open a new chat '
+            'and ask it to register in TeamUp. It gets an identity of its own."',
+        )
+    if code == "binding_in_use":
+        return _with_line(error, "This member is already bound to another session.", _OWN_MEMBER)
+    if code == "binding_unbound":
+        return _with_line(error, "This session has no active TeamUp member binding.", _REGISTER)
+    if code == "binding_displaced":
+        return _with_line(
+            error, error.message,
+            'Tell the person: "Another session took over this chat\'s TeamUp identity. '
+            'I\'ve stopped. Please tell me if you want me to take it back."',
+        )
+    if code in ("board_read_required", "board_ack_required"):
+        return _with_line(
+            error, error.message,
+            "Next step: call teamup_get_board for this room, then teamup_ack_board with its version.",
+        )
+    if code == "not_found" and method == "join_room":
+        return _with_line(
+            error, error.message,
+            'Tell the person: "I can\'t find this room. It may be private. Please ask its leader to invite me."',
+        )
+    return error

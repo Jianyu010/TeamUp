@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from random import uniform
 
-from . import _hidden_rooms
+from . import _hidden_rooms, _joining
 from ._antigravity_tickets import Tickets
 from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession, expected_actor, require_expected_actor
@@ -321,17 +321,10 @@ class Coordinator:
         try:
             return await self._execute(key, method, params, session_ref)
         except ClientError as exc:
-            if exc.code == "not_registered":
-                raise ClientError(
-                    exc.code, "This chat has no member.\nNext step: call teamup_register.",
-                    reason=exc.reason, disposition=exc.disposition,
-                ) from None
-            if method == "register" and exc.code == "unavailable" and getattr(exc, "server_retryable", False):
-                raise ClientError(
-                    exc.code, f"{exc.message}\nNext step: wait one minute, then call teamup_register again. "
-                    "Repeating it is safe.",
-                ) from None
-            raise
+            answer = _joining.answer(method, exc)
+            if answer is exc:
+                raise
+            raise answer from None
 
     async def _execute(self, key, method, params, session_ref):
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
@@ -341,7 +334,7 @@ class Coordinator:
             # Answered by the Client alone: no Server, no approved session and nothing
             # about the session in it (member-origin.md#the-value-between-adapter-and-client).
             if not self.bindings.knows_key(key):
-                raise ClientError("unauthorized", "Unknown local binding")
+                raise _joining.unknown_key()
             return {"id_source": True}
         if method in {"message_controls", "messages", "message_status"}:
             try:
@@ -822,7 +815,7 @@ class Coordinator:
             raise ClientError("invalid_request", "Owner requests cannot select a chat session")
         if not is_owner and session_ref is None:
             if not self.bindings.knows_key(key):
-                raise ClientError("unauthorized", "Unknown local binding")
+                raise _joining.unknown_key()
             if method == "message_controls" and not params:
                 return {"methods": []}
             raise ClientError("not_found", "No matching local message.")

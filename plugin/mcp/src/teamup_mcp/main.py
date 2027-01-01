@@ -630,6 +630,28 @@ TOOLS = [
 ]
 
 
+class _MissingChat(ClientError):
+    """The selected launcher did not identify a chat."""
+
+
+def _guidance(error: ClientError) -> tuple[str, str]:
+    """Keep the Client's instruction last, even after adding disposition details."""
+    text, sep, last = error.message.rpartition("\n")
+    if sep and last.startswith(("Next step: ", "Tell the person: ")):
+        return text, last
+    if isinstance(error, _MissingChat):
+        return error.message, (
+            "Tell the person: \"This app didn't tell TeamUp which chat I am. "
+            "Please check the TeamUp entry in this app.\""
+        )
+    if error.code == "unavailable" and error.message == "TeamUp Client is unavailable":
+        return error.message, (
+            "Tell the person: \"I can't reach TeamUp on this computer. Please open TeamUp, "
+            "and sign in if it asks. Then tell me to go on.\""
+        )
+    return error.message, ""
+
+
 def claude_code_session(environ=os.environ) -> dict[str, str] | None:
     session_id = environ.get("CLAUDE_CODE_SESSION_ID")
     if not session_id:
@@ -666,7 +688,7 @@ def zcode_session(meta: Any) -> dict[str, str]:
         or ZCODE_SESSION.fullmatch(native) is None
         or ("session_id" in extra and top != native)
     ):
-        raise ClientError(
+        raise _MissingChat(
             "invalid_request",
             "ZCode must provide a consistent native session_id matching (sess|session)_...",
         )
@@ -696,7 +718,7 @@ def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str]
         )
         or len({v.lower() for v in values}) != 1
     ):
-        raise ClientError(
+        raise _MissingChat(
             "invalid_request",
             "Antigravity needs one consistent conversation UUID. Remove global pins "
             "and launch a dedicated MCP process with ANTIGRAVITY_CONVERSATION_ID.",
@@ -1163,7 +1185,7 @@ def create_mcp(
             if name not in methods:
                 raise ClientError("invalid_request", "Unknown TeamUp tool")
             if require_claude_session and claude is None:
-                raise ClientError(
+                raise _MissingChat(
                     "invalid_request",
                     "Claude Code did not provide a session ID. Reconnect TeamUp from a "
                     "local Claude Code version that provides CLAUDE_CODE_SESSION_ID, or "
@@ -1188,7 +1210,7 @@ def create_mcp(
             elif identity_source == "codex":
                 session = codex_session(server.request_context.meta)
                 if session is None:
-                    raise ClientError(
+                    raise _MissingChat(
                         "invalid_request",
                         "Codex did not provide a thread ID with this tool call. "
                         "Launch teamup-mcp with --identity-source codex only from a "
@@ -1279,11 +1301,15 @@ def create_mcp(
                 # The answer may be stale: an older Client, or one that was away. Ask again
                 # before the next call. This call is never repeated.
                 supports_source = None
-            detail = error.message
+            detail, instruction = _guidance(error)
             reason = refusal_reason(error.reason)
             if reason is not None:
                 detail += f" (reason: {reason})"
-            if error.code == "member_retired" and session and session["kind"] == "antigravity":
+            own_retirement = error.code == "member_retired" and not instruction.startswith("Next step:")
+            if own_retirement and session and session["kind"] == "antigravity":
+                # Only this adapter knows whether another chat would reach the same pin.
+                if instruction:
+                    detail, instruction = "This TeamUp identity has been retired", ""
                 if identity_source == "antigravity-per-call":
                     detail += (
                         " A retired conversation cannot be reused. Start a fresh Antigravity "
@@ -1297,16 +1323,17 @@ def create_mcp(
                         "remove any global conversation pin and reconnect with its own dedicated "
                         "launch and the existing installation key."
                     )
-            if error.code == "member_retired" and session and session["kind"] == "dsh":
+            if own_retirement and session and session["kind"] == "dsh":
                 if shared_dsh:
+                    instruction = ""
                     detail = dsh_pin_notice(session["id"]) + (
                         " The pin is the cause. The pinned identity was retired and cannot be reused. "
                         "Reloading MCP changes nothing. Use one teamup-mcp process per chat "
                         "from TeamUp's DSH plugin."
                     )
                 else:
-                    detail = (
-                        "This chat's TeamUp identity was retired. A retired identity cannot be reused. "
+                    detail += (
+                        " This chat's TeamUp identity was retired. A retired identity cannot be reused. "
                         "Start a new chat."
                     )
             if error.disposition:
@@ -1326,6 +1353,8 @@ def create_mcp(
                 detail += " " + DISPOSITION_UNKNOWN
             detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
+            if instruction:
+                detail += "\n" + instruction
             return CallToolResult(
                 isError=True,
                 _meta={"disposition": error.disposition} if error.disposition else None,

@@ -217,6 +217,7 @@ class BindingManager:
         drivers,
         *,
         signed_in_console: bool = False,
+        console_mode: bool = False,
         dsh_connect=None,
         dsh_state_reader=None,
         worker_history: Callable[[], set[tuple[str, str]] | None] | None = None,
@@ -228,7 +229,7 @@ class BindingManager:
         self._signed_in_console = signed_in_console and config.account_token is not None
         self.account_token = config.account_token
         self._profile_path = getattr(config, "profile_path", None)
-        self._has_app = signed_in_console
+        self._has_app = console_mode or signed_in_console
         self._account_verification = asyncio.Lock()
         self._account_verified = False
         self.account_owner: str | None = None
@@ -635,6 +636,8 @@ class BindingManager:
 
     def held_error(self, session: Session) -> ClientError:
         """The Server holds this session's place under a credential that is not in use here."""
+        if self._profile_path and self.account_token:
+            return _joining.held(self._profile_path, session.identity)
         return ClientError(
             "conflict",
             "This Server already holds a binding for this session under another credential. Stop "
@@ -1630,16 +1633,9 @@ class BindingManager:
             now = monotonic()
             if self._launcher_warning_until is None or now >= self._launcher_warning_until:
                 self._launcher_warning_until = now + 300
-            raise ClientError(
-                "unauthorized",
-                "Unknown local binding. Check that TEAMUP_SOCKET and TEAMUP_BINDING_KEY "
-                "match the same Client profile. If the install key changed, update the "
-                "private MCP launcher entry and restart the MCP process.",
-            )
+            raise _joining.unknown_key()
         if session_ref is None:
-            raise ClientError(
-                "invalid_request", "This install needs a session ID from its harness"
-            )
+            raise _joining.missing_chat()
         identity = (install.harness_instance_id, session_ref["id"])
         if session_ref["kind"] == "antigravity":
             # Never create a new approval or credential for a case variant.
@@ -1700,10 +1696,7 @@ class BindingManager:
             raise ClientError("unauthorized", "The session harness kind has changed")
         if row is None or row["state"] == "pending":
             if session_ref.get("helper"):
-                raise ClientError(
-                    "invalid_request", "Helper sessions cannot join.\n"
-                    "Next step: let the chat that started you make this TeamUp call.",
-                )
+                raise _joining.helper()
             if not self.registration_token:
                 raise _joining.sign_in(self._profile_path, self._has_app)
             if self.account_token and self._admission_reservation(identity[0]) is False:
@@ -1736,10 +1729,7 @@ class BindingManager:
             self.set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
             if self._admission_reservation(identity[0]) is True:
-                raise ClientError(
-                    "session_pending", 'Worker installation.\nTell the person: "This app uses a TeamUp key '
-                    'that is reserved for background workers. Please give it the key of an ordinary installation."',
-                )
+                raise _joining.worker_install()
             raise _joining.approval(self._profile_path, identity, removed=False)
         return self.sessions.get(identity) or self._add_session(
             self._session_binding(row),
@@ -2593,7 +2583,12 @@ class BindingManager:
     async def _request_bind(self, session, path, account, body) -> dict:
         """Bind; a conflict over a place that no active member holds means a retired one."""
         async def bind():
-            return await self._offer(body["member_token"], path, account, body)
+            try:
+                return await self._offer(body["member_token"], path, account, body)
+            except ClientError as exc:
+                if exc.code == "member_retired":
+                    raise _joining.named_member_retired(exc) from None
+                raise
 
         try:
             return await bind()
