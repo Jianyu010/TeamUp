@@ -694,7 +694,7 @@ def unsent(lab, relay, *, keep_streams=True):  # noqa: F811
 
 def assert_next_answer(lab, task):  # noqa: F811
     """The task is free again: a new question gets its answer."""
-    wait_until(lambda: launched(lab, task)["pid"] is None)
+    wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
     assert "running" not in marks(lab, task).values()
     following = ask(lab, task, f"two-{task['task_number']}")
     wait_until(lambda: marks(lab, task)[following] in ("sent", "blocked"))
@@ -913,7 +913,9 @@ def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noq
 
 @pytest.mark.parametrize("turn", ["first", "later"])
 def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay, turn):  # noqa: F811
-    """The answer never arrives, and the Client can't know that. It sends nothing in its place."""
+    """The answer never reached the Server, and the Client can't know that. After the restart the
+    Client sends the saved answer once and nothing in its place, and the other task is not harmed.
+    The name is from before #1003, when such an answer was given up."""
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
         other = answered(lab, codex, "codex")
@@ -931,16 +933,22 @@ def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay
         assert relay.swallowed.wait(15), "the answer was never sent"
         ran = turns(dsh)
         kill_client(proc, [dsh, codex])
+
+    def reported():
+        return [row[0] for row in said(lab, "after")
+                if row[1] == task["task_number"] and row[0].startswith("interrupted")]
+
     with client(lab, "after", impatient=True):
         wait_until(lambda: notices(lab, other) == [f"wake-{waiting_event}"])
-        wait_until(lambda: launched(lab, task)["pid"] is None)
-        assert "running" not in marks(lab, task).values()
+        wait_until(lambda: key in sent(lab, task) or reported())
+        assert key in sent(lab, task), "the Client reported an interruption instead of sending the answer"
+        assert ("FIRST" if turn == "first" else "SECOND") in sent(lab, task)[key]["text"]
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
         time.sleep(2.5)  # Nothing more comes, neither a message nor a line.
-        assert key not in sent(lab, task) and notices(lab, task) == []
+        assert notices(lab, task) == []
         assert relay.notices == 1
-        lines = [row[0] for row in said(lab, "after")
-                 if row[1] == task["task_number"] and row[0].startswith("interrupted")]
-        assert lines == ["interrupted_conflict"]
+        assert reported() == []
         assert_redacted(lab, "after")
         assert_nothing_ran_again(lab, "after", {dsh: ran, codex: 3})
 
@@ -1000,7 +1008,7 @@ def test_a_task_that_cannot_be_settled_waits_for_the_next_start(lab, two, table)
         # The answer that had to wait comes now, and the lead isn't told a second time.
         wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
-        wait_until(lambda: launched(lab, stuck)["pid"] is None)
+        wait_until(lambda: launched(lab, stuck)["pid"] is None and "running" not in marks(lab, stuck).values())
         assert "running" not in marks(lab, stuck).values()
         assert notices(lab, stuck) == [f"wake-{interrupted}"]
         assert notices(lab, other) == [f"wake-{others}"]
@@ -1044,7 +1052,7 @@ def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, t
         # The answer that had to wait comes now, and the lead isn't told a second time.
         wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
-        wait_until(lambda: launched(lab, stuck)["pid"] is None)
+        wait_until(lambda: launched(lab, stuck)["pid"] is None and "running" not in marks(lab, stuck).values())
         assert "running" not in marks(lab, stuck).values()
         assert notices(lab, stuck) == [f"wake-{interrupted}"]
         assert notices(lab, other) == keys
