@@ -1,5 +1,11 @@
 # Switching connection profiles in the desktop window (#575)
 
+> **This page describes today's behavior.** [One Client on a device](one-client-per-device.md) will change it, but isn't
+> built yet ([#991](https://github.com/Jianyu010/TeamUp/issues/991)). A switch will then warn every time, stop the Client
+> of the connection that was shown and start the Client of the other one. The chats of the connection that is left will
+> be offline until the person switches back, and the native Windows shell will show one Client. Until then, everything
+> below applies unchanged.
+
 **Status:** contract for [#575](https://github.com/Jianyu010/TeamUp/issues/575), macOS app and Windows (WSL2) app.
 It replaces the relaunch that followed every selection since [#359](client-console.md#settings-and-connection-profiles-359).
 The native Windows shell shows several Clients at once, publishes no connection types and keeps its relaunch.
