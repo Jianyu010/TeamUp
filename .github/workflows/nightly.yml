@@ -79,14 +79,19 @@ jobs:
           uv pip install --python .venv/bin/python playwright==1.65.2
           .venv/bin/python -m playwright install --with-deps --only-shell chromium
       - name: Scenarios (NS)
-        timeout-minutes: 20
-        continue-on-error: true # the report judges; perf still runs
+        id: scenarios
+        timeout-minutes: 35
+        continue-on-error: true # the report judges the scenario and step results
         env:
           TEAMUP_SCENARIOS: nightly
           TEAMUP_REQUIRE_BROWSER: "1"
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
+        run: |
+          set -o pipefail
+          python3 -E -s -m scripts.ci.limited_step --limit 2040 --out results/nightly/step.json -- \
+            uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
       - name: Performance (NP)
+        if: ${{ steps.scenarios.outputs.stopped == 'true' }}
         timeout-minutes: 30
         continue-on-error: true
         run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json --budget 1680
@@ -94,7 +99,7 @@ jobs:
         if: ${{ always() }}
         run: |
           python3 -E -s -m scripts.ci.results merge --suite nightly --out results/nightly/summary.json \
-            results/nightly/scenarios.json results/nightly/perf.json
+            results/nightly/scenarios.json results/nightly/perf.json results/nightly/step.json
           python3 -E -s -m scripts.ci.results status results/nightly/summary.json || true
       - name: Clean up scenario databases and browser profiles
         if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
