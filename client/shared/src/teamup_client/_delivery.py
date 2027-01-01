@@ -144,6 +144,19 @@ def _observed_revision(slot: DispatchSlot, observation: WakeObservation) -> str 
     return "candidate" if initial_write or slot.candidate_writing else None
 
 
+def _valid_capabilities(caps: object) -> bool:
+    if not isinstance(caps, dict):
+        return False
+    flags = ("reachability_held", "wake_settlement")
+    if any(key in caps and not isinstance(caps[key], bool) for key in flags):
+        return False
+    # A complete legacy envelope can omit both optional flags. A response
+    # containing only the explicit wake flags also answers the question.
+    if "version" in caps or "server_generation" in caps:
+        return is_integer(caps.get("version"), 1, 1) and is_string(caps.get("server_generation"), 1024)
+    return any(key in caps for key in flags)
+
+
 @dataclass
 class _WakeSupport:
     """One answer for both extensions, scoped to a binding on one connection."""
@@ -700,8 +713,11 @@ class DeliveryManager:
                 if exc.code != "not_found":
                     return
                 caps = {}
+            else:
+                if not _valid_capabilities(caps):
+                    return
             self._bindings.require_session_binding(target.identity, target.revision)
-            if not isinstance(caps, dict) or not self._current_support(support):
+            if not self._current_support(support):
                 return
             support.held = caps.get("reachability_held") is True
             support.settlement = caps.get("wake_settlement") is True
