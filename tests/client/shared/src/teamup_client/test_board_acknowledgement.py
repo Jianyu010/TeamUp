@@ -164,29 +164,93 @@ def test_a_confirmed_acknowledgement_is_not_sent_again_while_its_result_waits(tm
     assert len(server.operations()) == 1, "a confirmed acknowledgement was sent again"
 
 
+STALE = {"restored": "server_restored", "joined again": "membership_changed", "capability lost": "capability_lost"}
+
+
 @pytest.mark.parametrize("restart", [False, True], ids=["same Client", "Client restarted"])
-@pytest.mark.parametrize("ending", ["restored", "joined again"])
+@pytest.mark.parametrize("ending", STALE)
 def test_a_confirmed_acknowledgement_that_no_longer_counts_gives_way(tmp_path, ending, restart):
     """Nobody received its result, and the Server asks for the acknowledgement again (#1071)."""
     server = GatedServer()
-    server.revoke_after_commit = True
     with open_room_store(tmp_path / "client.sock") as store:
-        assert refused(acknowledge, server, store).code == "command_result_unavailable"
-        server.valid_binding, server.revoke_after_commit, server.acknowledged = True, False, False
+        confirm_unseen(server, store)
+        server.valid_binding, server.acknowledged, commands = True, False, server.commands
         if ending == "restored":
             server.generation = "generation-2"
-        else:
+        elif ending == "joined again":
             server.membership = "2" * 32
-        try:
-            acknowledge(server, store)
-        except ClientError as error:  # It may still report the old result, but not advise against a new try.
-            advice = told(error, "teamup_ack_board").lower()
-            assert "do not resend" not in advice, advice
+        else:
+            server.commands = [kind for kind in commands if kind != "acknowledge_board"]
+        # One answer still reports the old result, and it says what to do now.
+        first = refused(acknowledge, server, store)
+        server.commands = commands
+        assert first.code == "command_result_unavailable"
+        outcome = first.disposition
+        assert (outcome["state"], outcome["reason"], outcome["can_retry"]) == ("confirmed", STALE[ending], False)
+        advice = told(first, "teamup_ack_board").lower()
+        assert "read the board" in advice and "acknowledge it again" in advice, advice
+        assert not [wrong for wrong in ("do not post", "do not resend") if wrong in advice], advice
+        assert len(server.operations()) == 1
         if not restart:
             assert_free(server, store)
     if restart:
         with open_room_store(tmp_path / "client.sock") as store:
             assert_free(server, store)
+
+
+def confirm_unseen(server, store):
+    """The Server confirms the acknowledgement, and the session is gone before it gets the result."""
+    server.revoke_after_commit = True
+    assert refused(acknowledge, server, store).code == "command_result_unavailable"
+    server.revoke_after_commit = False
+
+
+def test_a_session_that_is_gone_still_hears_that_its_acknowledgement_was_confirmed(tmp_path):
+    """room-sync.md#command-and-session-contract (#874), also after the Client closed the acknowledgement."""
+    server = GatedServer()
+    with open_room_store(tmp_path / "client.sock") as store:
+        confirm_unseen(server, store)
+        server.client(store).invalidate_member("profile", "account", MEMBER)
+        for _ in range(2):
+            assert refused(acknowledge, server, store).code == "command_result_unavailable"
+        assert len(server.operations()) == 1
+        # Back in the room, it isn't held up by the closed one.
+        server.valid_binding, server.acknowledged = True, False
+        assert_free(server, store)
+
+
+@pytest.fixture(params=["older first", "newer first"])
+def numbered(request, monkeypatch):
+    """Operation IDs are random, so the store can find either of two acknowledgements first."""
+    order = "12" if request.param == "older first" else "21"
+    ids = [f"{digit}0000000-0000-4000-8000-000000000000" for digit in order]
+    monkeypatch.setattr("teamup_client._room_commands.uuid4", lambda: ids.pop(0))
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["newer one open", "both closed"])
+def test_an_older_confirmation_never_stands_in_for_a_newer_attempt_without_an_answer(tmp_path, numbered, closed):
+    """The session that is gone asks about the newer one, and nobody knows what became of that."""
+    server = GatedServer()
+    with open_room_store(tmp_path / "client.sock") as store:
+        confirm_unseen(server, store)
+        server.client(store).invalidate_member("profile", "account", MEMBER)
+        server.valid_binding, server.acknowledged, server.fail_before_commit = True, False, True
+        assert refused(acknowledge, server, store).code == "command_outcome_unknown"
+        assert len(set(server.operations())) == 2
+        server.valid_binding = False
+        if closed:
+            server.client(store).invalidate_member("profile", "account", MEMBER)
+        assert refused(acknowledge, server, store).code == "not_found"
+        assert len(server.operations()) == 2
+
+
+def test_an_older_attempt_without_an_answer_does_not_hide_a_newer_confirmation(tmp_path, numbered):
+    server = GatedServer()
+    with open_room_store(tmp_path / "client.sock") as store:
+        close(server, store, "restored")
+        confirm_unseen(server, store)
+        assert refused(acknowledge, server, store).code == "command_result_unavailable"
+        assert len(server.operations()) == 2
 
 
 @pytest.mark.parametrize("lost_access", ["refused", "no longer in the room"])
