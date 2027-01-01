@@ -13,10 +13,15 @@ the caller key, a receipt, credentials or a private path.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 from teamup_client import main
+
+from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
+from tests._source import CLIENT_PYTHONPATH
 
 MEMBER = "12345678-1234-4567-abcd-123456789abc"
 ROOM = "11111111-2222-4333-8444-555555555555"
@@ -308,3 +313,232 @@ def test_a_probe_answer_without_the_method_means_not_supported_and_no_second_cal
     assert code == 1
     assert json.loads(shown.err)["error"]["code"] == "unsupported_capability"
     assert calls == [("message_controls", {})]
+
+
+# --- a row of an older Client (mcp-client-v1.md, "Results") ------------------------------------
+
+
+def _row(**flags):
+    """One valid unknown row of the owner's list, with the action flags the case names."""
+    return {
+        "room_id": ROOM,
+        "member_id": MEMBER,
+        "binding_epoch": 2,
+        "created_at": "2026-12-31T00:00:00Z",
+        "origin_known": True,
+        "state": "unknown",
+        "reason": "outcome_unknown",
+        "holds_slot": True,
+        "can_retry": True,
+        "operation_ref": REF,
+        **flags,
+    }
+
+
+@pytest.mark.parametrize("flags", [
+    {"can_withdraw": False, "can_stop_trying": False},
+    {"can_withdraw": False},
+    {"can_stop_trying": False},
+    {},
+], ids=["both", "without-withdraw", "without-stop", "without-both"])
+def test_the_owner_list_shows_a_row_that_lacks_an_old_flag(
+    monkeypatch, capsys, tmp_path, flags
+):
+    """Results: in part A both flags are false, and a reader treats either flag missing from an
+    older Client as false. The same valid row is shown in all four combinations."""
+    row = _row(**flags)
+    code, shown, calls = run(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        {"args": ["messages", "install", "thread"], "answer": {"messages": [row]}},
+    )
+    assert code == 0
+    assert json.loads(shown.out) == {
+        "messages": [{**row, "can_withdraw": False, "can_stop_trying": False}]
+    }
+    assert calls == [
+        ("message_controls", {}),
+        ("messages", {"harness_instance_id": "install", "session_key": "thread"}),
+    ]
+
+
+@pytest.mark.parametrize("bad", ["false", 0, None, True], ids=["string", "number", "null", "true"])
+def test_the_owner_list_refuses_a_flag_that_is_not_false(monkeypatch, capsys, tmp_path, bad):
+    """A flag that is there but not false is malformed, or an action that part A never offers.
+    An incomplete list is `unavailable`, with nothing of the row on stdout."""
+    code, shown, _calls = run(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        {
+            "args": ["messages", "install", "thread"],
+            "answer": {"messages": [_row(can_withdraw=bad, can_stop_trying=False)]},
+        },
+    )
+    assert code == 1
+    assert shown.out == ""
+    assert json.loads(shown.err)["error"]["code"] == "unavailable"
+
+
+def test_message_status_shows_both_flags_when_the_client_sends_none(
+    monkeypatch, capsys, tmp_path
+):
+    """The same rule for one status: the two flags missing from an older Client are false."""
+    known = {
+        name: value
+        for name, value in DISPOSITION.items()
+        if name not in {"can_withdraw", "can_stop_trying"}
+    }
+    code, shown, calls = run(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        {"args": ["message-status"], "answer": known},
+        stdin=json.dumps({"operation_ref": REF}),
+    )
+    assert code == 0
+    assert json.loads(shown.out) == DISPOSITION
+    assert calls == [("message_controls", {}), ("message_status", {"operation_ref": REF})]
+
+
+# --- the real parser and the real profile loader (mcp-client-v1.md, "Errors") ------------------
+
+ENROLLMENT = "A" * 43
+BINDING_KEY = "B" * 42 + "A"
+MEMBER_TOKEN = "C" * 42 + "A"
+
+
+def _profile(tmp_path):
+    """A profile the real loader accepts, with secrets that must never come back."""
+    path = tmp_path / "client.json"
+    path.write_text(
+        json.dumps(
+            {
+                "server_url": "http://127.0.0.1:1",
+                "socket_path": str(tmp_path / "client.sock"),
+                "enrollment_key": ENROLLMENT,
+                "bindings": [
+                    {
+                        "binding_key": BINDING_KEY,
+                        "member_token": MEMBER_TOKEN,
+                        "harness_instance_id": "install",
+                        "session_key": "thread",
+                    }
+                ],
+                "notify_command": [],
+                "codex_command": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    return path
+
+
+def _cli(tmp_path, *arguments, profile=None, stdin=""):
+    """``teamup-client sessions`` in a process of its own, without a Client to talk to."""
+    return subprocess.run(
+        [
+            sys.executable, "-m", "teamup_client.main", "sessions", "--config",
+            str(tmp_path / "no-such-profile.json" if profile is None else profile),
+            *arguments,
+        ],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=tmp_path),
+        check=False,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=allow(PROCESS_START_TIMEOUT),
+    )
+
+
+def _v1_error(result):
+    """The documented v1 error, as the whole of stderr, with exit 1 and nothing else."""
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    body = json.loads(result.stderr)
+    assert set(body) == {"error"}
+    assert isinstance(body["error"].get("code"), str) and body["error"]["code"]
+    assert isinstance(body["error"].get("message"), str) and body["error"]["message"]
+    return body["error"]
+
+
+@pytest.mark.parametrize("arguments, stdin", [
+    (["messages", "desktop", "thread"], ""),
+    (["message-status"], json.dumps({"operation_ref": REF})),
+], ids=["messages", "message-status"])
+def test_a_profile_that_does_not_exist_answers_with_the_v1_error(tmp_path, arguments, stdin):
+    """Errors: a local read failure is `unavailable`, in the v1 envelope and with exit 1."""
+    result = _cli(tmp_path, *arguments, stdin=stdin)
+    error = _v1_error(result)
+    assert error["code"] == "unavailable"
+    assert str(tmp_path) not in result.stderr, "a private path came back"
+
+
+def test_a_missing_member_argument_answers_with_the_v1_error(tmp_path):
+    """Errors: malformed input is `invalid_request`, never an argparse usage text with exit 2."""
+    error = _v1_error(_cli(tmp_path, "messages", "--member"))
+    assert error["code"] == "invalid_request"
+
+
+def test_a_wrong_member_argument_answers_with_the_v1_error_and_no_secret(tmp_path):
+    """The real profile loader reads the profile; no secret of it comes back in the answer."""
+    profile = _profile(tmp_path)
+    result = _cli(tmp_path, "messages", "--member", "not-a-uuid", profile=profile)
+    error = _v1_error(result)
+    assert error["code"] == "invalid_request"
+    for secret in (ENROLLMENT, BINDING_KEY, MEMBER_TOKEN, str(profile)):
+        assert secret not in result.stdout + result.stderr, secret
+
+
+def test_a_reference_on_the_command_line_answers_with_the_v1_error(tmp_path):
+    """The reference never belongs on the command line, and the answer does not echo it."""
+    result = _cli(tmp_path, "message-status", REF, profile=_profile(tmp_path))
+    error = _v1_error(result)
+    assert error["code"] == "invalid_request"
+    assert REF not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("stdin", [
+    "",
+    "{}",
+    json.dumps({"operation_ref": "not-a-uuid"}),
+    json.dumps({"operation_ref": REF, "extra": 1}),
+], ids=["empty", "no-reference", "not-a-uuid", "extra-field"])
+def test_a_malformed_operation_reference_answers_with_the_v1_error(tmp_path, stdin):
+    """Errors: malformed input is `invalid_request`, and the answer does not echo what came in."""
+    result = _cli(tmp_path, "message-status", profile=_profile(tmp_path), stdin=stdin)
+    error = _v1_error(result)
+    assert error["code"] == "invalid_request"
+    assert "not-a-uuid" not in result.stdout + result.stderr
+    assert REF not in result.stdout + result.stderr
+
+
+def test_a_readable_profile_without_an_owner_key_answers_with_the_v1_error(tmp_path):
+    """The contract names no code for this profile; the envelope and exit 1 are the rule."""
+    profile = _profile(tmp_path)
+    data = json.loads(profile.read_text(encoding="utf-8"))
+    del data["enrollment_key"]
+    profile.write_text(json.dumps(data), encoding="utf-8")
+    result = _cli(tmp_path, "messages", "desktop", "thread", profile=profile)
+    _v1_error(result)
+    for secret in (BINDING_KEY, MEMBER_TOKEN, str(profile)):
+        assert secret not in result.stdout + result.stderr, secret
+
+
+@pytest.mark.parametrize("command", ["messages", "message-status"])
+def test_the_help_of_the_two_commands_stays_as_it_is(tmp_path, command):
+    result = _cli(tmp_path, command, "--help")
+    assert result.returncode == 0
+    assert "usage:" in result.stdout
+    assert result.stderr == ""
+
+
+def test_another_sessions_command_keeps_its_present_error(tmp_path):
+    """The envelope rule is for the two message commands only."""
+    result = _cli(tmp_path, "approve", "install", "thread")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr and "Traceback" not in result.stderr
