@@ -563,6 +563,25 @@ def test_a_path_that_cannot_be_saved_does_not_undo_a_reconnect(how, fault):
     run(scenario)
 
 
+@pytest.mark.parametrize("fault", ["changed", "no space"])
+def test_a_path_that_cannot_be_saved_does_not_stop_a_first_registration(fault):
+    """The Client starts to receive mentions only when it has finished the registration."""
+    async def scenario(root):
+        old, chat = pinned(root)
+        faults = Faults(root, chat)
+        with running_app(old) as app, server(chat), chat.alice.daemon(), faults.client():
+            faults.start(fault)
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert faults.attempts() >= 1, "the path was never saved, so nothing was tested"
+                text = "For a new member."
+                await chat.arrive(app, agent, {await chat.mention(sender, text): text})
+                assert await readiness(agent) == READY
+                assert chat.config()["dsh_state_pinned"] == str(old)
+
+    run(scenario)
+
+
 @pytest.mark.parametrize("how", ["connect_binding", "register"])
 def test_reconnecting_with_the_same_session_key_writes_the_new_path(how):
     """The chat kept its key and its member; only the app's files moved."""
