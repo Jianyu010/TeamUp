@@ -1589,7 +1589,12 @@ class DeliveryManager:
                 return False
             return self._keep_dispatch_slot(target.lease.dispatch_key, slot)
         # A read on the old binding does not settle a failed control for the new one.
-        if status == "retracted" or (slot.kind == "control" and different_binding and status == "failed_turn"):
+        if slot.kind == "control" and different_binding and status == "failed_turn":
+            # Local settlement only. Persisting "waiting" first would lose the
+            # reason for retrying if the Client stopped before clearing the slot.
+            self._notices.clear_dispatch_slot(target.lease.dispatch_key, slot, "retry_control")
+            return False
+        if status == "retracted":
             await self._finish_slot(target, slot, "waiting")
             return False
         untracked_observation = untracked and (
