@@ -3407,16 +3407,14 @@ class BindingManager:
         )
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
+        admitted = self._notices.admissions()
         listed = []
         for identity, session in sorted(self.sessions.items()):
             if self.suspended(session) or session.unbound or session.displaced_info is not None:
                 continue
-            admission = self._notices.admission_report(identity, session)
-            seen = admission.pop("seen")  # The Workspace row shows `new`, not the stored mark.
-            admission["new"] = admission["joined_by_itself"] and not seen
             # A chat that joined by itself has no member yet, so its identity isn't ready
             # in a signed-in Console. It is listed as joined, without a member (joining.md).
-            if not (session.identity_ready.is_set() or admission["joined_by_itself"] and session.member_id is None):
+            if not (session.identity_ready.is_set() or identity in admitted and session.member_id is None):
                 continue
             listed.append(ConsoleSession(
                 self.console_id(identity),
@@ -3425,9 +3423,17 @@ class BindingManager:
                 session.binding.member_token,
                 session.revision,
                 session.member_id,
-                admission,
+                # Read when the row is described: this list is built for every read.
+                partial(self._workspace_admission, identity, session),
             ))
         return tuple(listed)
+
+    def _workspace_admission(self, identity, session) -> dict:
+        """What a Workspace row says about how the chat joined: the five fields and `new`."""
+        report = self._notices.admission_report(identity, session)
+        report["new"] = report["joined_by_itself"] and not self._notices.admission_seen(identity)
+        return report
+
     def _history_warning(self, filename: str) -> None:
         if not self._history_warned:
             logging.getLogger(__name__).warning(

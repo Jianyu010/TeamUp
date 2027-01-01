@@ -311,8 +311,8 @@ class ConsoleSession:
     token: str = field(repr=False)
     revision: int = 0
     member_id: str | None = None
-    # How the chat joined, as `admission_report` gives it (joining.md).
-    admission: dict = field(default_factory=dict)
+    # How the chat joined, read when its row is described (joining.md).
+    admission: Callable[[], dict] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -939,7 +939,7 @@ class ConsoleReader:
             "harness": session.harness,
             "state": "ready",
             "member_id": None,
-            **session.admission,
+            **(session.admission() if session.admission is not None else {}),
         }
         try:
             member = await self._read(session, "/members/me")
