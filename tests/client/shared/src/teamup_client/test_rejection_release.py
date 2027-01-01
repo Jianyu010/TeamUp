@@ -1447,6 +1447,71 @@ def test_rejecting_again_keeps_the_release_owed_for_a_credential_still_watched(
     run(scenario, tmp_path)
 
 
+@pytest.mark.parametrize("path", ["/members/me", f"/account/members/{MEMBER}/release", "the answer"])
+def test_rejecting_again_does_not_interrupt_a_release_that_is_under_way(tmp_path, path):
+    """A repeat is no new decision (joining.md, "Removing a chat is one step", #983)."""
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        await enrolled(manager, install, server)
+        manager.decide_session(IDENTITY, "rejected")
+        repeats = []
+
+        def repeat():
+            repeats.append(manager.decide_session(IDENTITY, "rejected"))
+
+        if path == "the answer":  # The Server has released the member, and its answer is on the way.
+            server.answer_gate.clear()
+            attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+            await server.release_started.wait()
+            while server.bound:
+                await asyncio.sleep(0)
+            repeat()
+            server.answer_gate.set()
+        else:
+            server.on_request = lambda asked: asked == path and repeat()
+            attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+        assert await attempt == "released"
+        assert repeats == [{"state": "rejected", "server_release": "pending"}]
+        assert owing(store) == [] and len(server.releases) == 1
+
+        asked = list(server.requests)
+        assert manager.decide_session(IDENTITY, "rejected") == {"state": "rejected", "server_release": "none"}
+        assert await manager.release_rejected(IDENTITY) == "none"
+        assert owing(store) == [] and server.requests == asked
+
+    run(scenario, tmp_path)
+
+
+def test_rejecting_again_during_a_refused_attempt_starts_the_quiet_period_again(tmp_path, monkeypatch):
+    """The attempt would have been the last one. An enrollment that lands after the repeat is still released."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(_bindings, "monotonic", lambda: clock.now)
+    quiet = _bindings.REJECTED_RELEASE_QUIET_SECONDS
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await enrolled(manager, install, server)
+        server.bound.clear()  # The Server has not seen the enrollment yet.
+        manager.decide_session(IDENTITY, "rejected")
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        clock.now += quiet + 1
+
+        # The Client asks for the account last, after the refusals.
+        server.on_request = lambda path: path == "/auth/capabilities" and manager.decide_session(IDENTITY, "rejected")
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        server.on_request = None
+        clock.now += quiet - 1
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        assert owing(store) == [IDENTITY]
+        server.bound[session.binding.member_token] = MEMBER
+        assert await manager.release_rejected(IDENTITY) == "released"
+        assert server.bound == {} and owing(store) == []
+
+    run(scenario, tmp_path)
+
+
 def test_a_read_that_gets_no_answer_is_not_a_refusal_however_long_it_lasts(tmp_path, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(_bindings, "monotonic", lambda: clock.now)
