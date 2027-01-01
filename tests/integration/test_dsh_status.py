@@ -25,6 +25,7 @@ from test_dsh_wake import (
 from test_loop import (
     Developer,
     available_port,
+    client_is_ready,
     private_data_dir,
     process,
     seed_accounts,
@@ -441,6 +442,123 @@ def test_a_chat_that_connects_again_clears_an_old_refusal(how):
                 # If the app still refuses, the next mention finds out again.
                 app.close_chat()
                 await assert_not_ready_after(chat, sender, agent, "Refused again.")
+
+    run(scenario)
+
+
+#: Loaded by the Client at its start. While the marker exists, saving the profile fails in the way it names.
+FAILING_WRITES = """
+import errno, os
+from pathlib import Path
+from teamup_client import _config
+
+save = _config._write_contents
+
+
+def fail(path, contents, *, previous=None, create=False):
+    marker = Path(os.environ["DSH_TEST_WRITE_FAULT"])
+    how = marker.read_text() if marker.exists() else ""
+    if how:
+        with marker.with_name("write-attempts").open("a") as attempts:
+            attempts.write("1")
+    if how == "no space":
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+    if how == "changed":
+        # Another program saves the profile between our reading and our writing.
+        path.write_bytes(previous + b"\\n")
+    return save(path, contents, previous=previous, create=create)
+
+
+_config._write_contents = fail
+"""
+
+
+class Faults:
+    """Makes the Client fail to save the DSH path, from ``start`` to ``stop``."""
+
+    def __init__(self, root, chat):
+        self.marker = root / "fault" / "write-fault"
+        self.marker.parent.mkdir()
+        (self.marker.parent / "sitecustomize.py").write_text(FAILING_WRITES)
+        self.chat = chat
+        # Only a path that differs from the saved one is written.
+        self.new = root / "bob" / ".dsh" / "teamup-wake.state.json"
+        self.new.parent.mkdir(parents=True)
+        self.new.write_text("{}")
+
+    @contextmanager
+    def client(self):
+        bob = self.chat.bob
+        with process(
+            "teamup_client.main", "client/shared/src", ["serve", "--config", bob.config_path], bob.log,
+            {"DSH_TEST_WRITE_FAULT": str(self.marker)}, home=bob.config_path.parent,
+            prepend=(self.marker.parent,),
+        ) as child:
+            wait_for_start(lambda: client_is_ready(bob.socket_path, child), child)
+            yield
+
+    def start(self, how):
+        self.marker.write_text(how)
+        self.logged = len(self.chat.bob.log.read_text())
+
+    def stop(self):
+        self.marker.unlink()
+
+    def attempts(self):
+        path = self.marker.with_name("write-attempts")
+        return len(path.read_text()) if path.exists() else 0
+
+    def log(self):
+        """What the Client logged since ``start``, without the line it writes for every mention."""
+        lines = self.chat.bob.log.read_text()[self.logged:].splitlines()
+        return [line for line in lines if not line.startswith('{"event_id"')]
+
+
+def pinned(root, *, installed=False):
+    """A chat whose profile holds the saved path of the app, as a profile without its own setting does."""
+    old = root / "dsh" / "teamup-wake.state.json"
+    settings = {"dsh_state": None, "dsh_state_pinned": str(old), "dsh_pin_migrated": True}
+    return old, Chat(root, settings, installed=installed)
+
+
+@pytest.mark.parametrize("fault", ["changed", "no space"])
+@pytest.mark.parametrize("how", ["connect_binding", "register"])
+def test_a_path_that_cannot_be_saved_does_not_undo_a_reconnect(how, fault):
+    async def scenario(root):
+        old, chat = pinned(root, installed=how == "connect_binding")
+        faults = Faults(root, chat)
+        with running_app(old) as app, server(chat), chat.alice.daemon(), faults.client():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                faults.new.unlink()  # It appears later, so that the first connection saves nothing.
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                app.close_chat()
+                message = await assert_not_ready_after(chat, sender, agent, "Answered by hand.")
+                await chat.answer(agent, message)
+                app.close_chat(False)
+
+                faults.new.write_text("{}")
+                faults.start(fault)
+                await chat.reconnect(agent, how)  # Fails here if the call answers with an error.
+                assert faults.attempts() == 1, "the path was never saved, so nothing was tested"
+                assert chat.config()["dsh_state_pinned"] == str(old)
+                assert await readiness(agent) == READY  # The old refusal is gone.
+                text = "After the failed save."
+                await chat.arrive(app, agent, {await chat.mention(sender, text): text})
+                assert app.turns_with(text) == 1
+
+                with away(app, "file gone") as token:
+                    await chat.reconnect(agent, how)
+                    assert faults.attempts() == 2
+                    assert_unavailable(await readiness(agent), app, token)
+                said = faults.log()
+                assert len(said) <= 2, said  # At most one line for each failure.
+                for private in (str(root), chat.session, chat.member, token):
+                    assert private not in "".join(said)
+
+                faults.stop()
+                await chat.reconnect(agent, how)
+                assert chat.config()["dsh_state_pinned"] == str(faults.new)
 
     run(scenario)
 
