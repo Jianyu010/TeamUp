@@ -273,6 +273,7 @@ class Supervisor:
             self.recovering = {row[0]: asyncio.Event() for row in interrupted}
             self._retire_unlinked_marks()
             pending = answers.pending(db)
+            claims = {worker.session for worker, _ in self._restorable(report=False)}
             db.execute("PRAGMA busy_timeout = 5000")
         except (sqlite3.Error, LocalError, OSError, ValueError) as exc:
             stack.close()
@@ -280,6 +281,9 @@ class Supervisor:
                 return False
             raise
 
+        # A managed worker has no standalone driver. Publish all local claims
+        # before wake_allowed can be asked, even after a deferred journal open.
+        self.owned.update(claims)
         self.opened.set()
         self.enabled = True
         self._schedule(self._monitor_policy())
@@ -516,23 +520,28 @@ class Supervisor:
             if pending:
                 await asyncio.sleep(30)
 
-    async def _restore(self):
+    def _restorable(self, *, report):
         rows = self.db.execute("""
             SELECT task, number, kind, session, member, epoch, pid, state FROM launches
             WHERE grant_id=? AND state IN ('active', 'queued')
         """, (self.policy.digest,)).fetchall()
-        # Snapshot with the rows. A notice may settle while we await a
-        # different worker's authority check below.
-        recovering = set(self.recovering)
-        temporary = None
         for row in rows:
             worker = Worker(*row[:6])
             if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
                     and worker.kind in self.policy.harnesses
                     and ((is_uuid(worker.member) and is_integer(worker.epoch, 1))
                          or (row[7] == "queued" and worker.member is None and worker.epoch is None))):
-                _log("restore_refused")
+                if report:
+                    _log("restore_refused")
                 continue
+            yield worker, row
+
+    async def _restore(self):
+        # Snapshot with the rows. A notice may settle while we await a
+        # different worker's authority check below.
+        recovering = set(self.recovering)
+        temporary = None
+        for worker, row in self._restorable(report=True):
             if worker.session in self.active:
                 continue
             # The Client delivers this worker's mentions from the claim on, also when
