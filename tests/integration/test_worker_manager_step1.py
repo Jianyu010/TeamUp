@@ -1,24 +1,29 @@
 """Workers inside the one normal Client, step 1 (#993; docs/modules/managed-workers.md at
-92491b916df0affa76f66d7aeabee7bd4e6dc735, "Workers inside the one normal Client").
+3f350fe159a6c01a95f0d2a0497a9b2873cf9c20 merged into experimental
+772d5ebb88f93b8ffd026eec2174ba7142b023f4, "Workers inside the one normal Client (#993)").
 
-The four use cases the contract marks as step 1, through public interfaces with a real
-isolated Client and Server:
+The rows the contract marks as step 1 in "Simple use cases for #993", through public
+interfaces with a real isolated Client and Server:
 
-1. A normally started Client, without the option: the manager exists; ``manager_id`` is new
+1. "A normally started Client, without the option": the manager exists; ``manager_id`` is new
    at this start and stays the same until the Client ends; ``teamup-client workers status``
-   shows it.
-2. The same Client with no permission: no process, no thread, no timer and no file;
-   ``<socket>.workers.sqlite3`` does not exist; nothing new is said in a room.
-3. A member joins or leaves a room: the manager is not created, ended or restarted, and
-   ``manager_id`` stays the same.
-4. Native Windows: no journal, no permission record and no process; the status says the
-   platform is not supported. That row belongs to a Windows run and is not here.
+   shows it ("Seeing the manager").
+2. "The same Client, with no permission": no process, no thread, no timer and no file;
+   ``<socket>.workers.sqlite3`` does not exist; nothing new is said in a room ("Next to
+   nothing").
+3. "A member joins or leaves a room": the worker manager is not created, ended or restarted,
+   and ``manager_id`` stays the same (rule 1 of "The three parts and what each one owns").
+4. "Native Windows": no journal file, no permission record and no process; the status works
+   and says that the platform is not supported. That row needs a native Windows run and is in
+   test_worker_manager_step1_windows.py.
 
-The harness is the isolated Client and Server of test_worker_client_loss. Its fixture ends
-with ``workers authorize``, which today stops the running Client so that the owner starts it
-again with the policy; the tests here then start the owner's normal Client, ``serve --config``
-without any worker option, and wait for its socket. The harness is POSIX-only, as the
-fixture's stand-in harness is.
+"No thread and no timer" of row 2 cannot be seen from outside a Client process, so nothing
+here asserts them; the process, the file and the room are seen.
+
+The harness is the isolated Client and Server of test_worker_client_loss. Its fixture runs a
+Client only around ``workers authorize`` and stops it when that block ends; the tests here then
+start the owner's normal Client, ``serve --config`` without any worker option, and wait for its
+socket. The harness is POSIX-only, as the fixture's stand-in harness is.
 """
 
 from __future__ import annotations
@@ -70,7 +75,7 @@ def workers_status(lab) -> dict:
     result = subprocess.run(
         [sys.executable, "-m", "teamup_client.main", "workers", "status", "--config", lab.dev.config_path],
         env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
@@ -86,10 +91,10 @@ def assert_nothing_started(lab):
 
 
 def test_a_normal_client_has_a_manager_whose_id_lives_as_long_as_the_client(lab):
-    """Row 1: the manager exists in a Client started without the option; its id is new at
-    this start, survives a task that would launch a worker, and is new again after a restart."""
-    home = lab.root / "dsh"
-    with normal_client(lab, "first") as (proc, log):
+    """Row 1 and "Seeing the manager": the manager exists in a Client started without the
+    option; its id is new at this start, survives a task that would launch a worker, and is new
+    again after a restart."""
+    with normal_client(lab, "first") as (_proc, log):
         first = workers_status(lab)
         assert first["manager"] is True and first["manager_id"]
         assert first["platform"] == sys.platform and first["supported"] is True
@@ -99,17 +104,19 @@ def test_a_normal_client_has_a_manager_whose_id_lives_as_long_as_the_client(lab)
         assert_nothing_started(lab)
         assert lab.call("get_task", task_id=task["task_id"])["status"] == "open"
         assert "Traceback" not in log.read_text()
-    with normal_client(lab, "second") as (proc, _):
+    with normal_client(lab, "second") as (_proc, _):
         again = workers_status(lab)
         assert again["manager"] is True
         assert again["manager_id"] != first["manager_id"], "the id survived a restart of the Client"
 
 
 def test_without_a_permission_the_manager_starts_nothing_and_says_nothing(lab):
-    """Row 2: no permission: no process, no journal file, nothing new in the room."""
-    home = lab.root / "dsh"
-    journal = lab.dev.socket_path.with_suffix(".workers.sqlite3")
-    with normal_client(lab, "normal") as (proc, log):
+    """Row 2 and "Next to nothing": no permission: no process, no journal file, nothing new in
+    the room."""
+    # "<socket>.workers.sqlite3 next to the Client's socket": the socket's own name plus the
+    # suffix, which is how the Client names the file (client/shared/src/teamup_client/_workers.py).
+    journal = lab.dev.socket_path.with_name(lab.dev.socket_path.name + ".workers.sqlite3")
+    with normal_client(lab, "normal") as (_proc, log):
         said_before = [m["message_id"] for m in messages(lab)]
         lab.create("dsh")
         time.sleep(2)
@@ -120,9 +127,9 @@ def test_without_a_permission_the_manager_starts_nothing_and_says_nothing(lab):
 
 
 def test_a_member_leaving_and_joining_keeps_the_same_manager(lab):
-    """Row 3: a member joins or leaves a room: the manager is not created, ended or restarted."""
-    home = lab.root / "dsh"
-    with normal_client(lab, "normal") as (proc, _):
+    """Row 3 and rule 1 of "The three parts and what each one owns": a member joins or leaves a
+    room: the manager is not created, ended or restarted."""
+    with normal_client(lab, "normal") as (_proc, _):
         before = workers_status(lab)["manager_id"]
         lab.call("leave_room", client_request_id="leave-1")
         lab.call("join_room", client_request_id="join-1")
