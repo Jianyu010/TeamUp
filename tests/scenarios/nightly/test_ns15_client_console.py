@@ -15,6 +15,7 @@ from _stack import (
     _wait_for_windows_client,
     allow,
     new_secret,
+    wait_for,
 )
 
 from tests.scenarios._scenario_browser import (
@@ -432,6 +433,97 @@ def test_browser_retires_the_session_from_its_context_menu(client_workspace):
         expect(page.locator("#retired-summary")).to_have_text("Retired sessions (1)")
         expect(reviewer).to_have_attribute("aria-pressed", "true")
         assert retirement_posts == [editor_id]
+
+
+# The rectangle in which an element can be seen: the viewport, cut by every ancestor
+# that clips. ``room`` is the space that the focus outline needs around the element.
+VISIBLE = """(element) => {
+  const style = getComputedStyle(element), box = element.getBoundingClientRect();
+  const room = style.outlineStyle === "none" ? 0
+    : Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+  const seen = {left: 0, top: 0, right: innerWidth, bottom: innerHeight};
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    if (getComputedStyle(node).overflow === "visible") continue;
+    const outer = node.getBoundingClientRect();
+    const left = outer.left + node.clientLeft, top = outer.top + node.clientTop;
+    seen.left = Math.max(seen.left, left);
+    seen.top = Math.max(seen.top, top);
+    seen.right = Math.min(seen.right, left + node.clientWidth);
+    seen.bottom = Math.min(seen.bottom, top + node.clientHeight);
+  }
+  const cut = Math.max(seen.left - box.left, seen.top - box.top,
+    box.right - seen.right, box.bottom - seen.bottom);
+  return {id: element.id, outline: room, cut: Math.round(cut * 10) / 10};
+}"""
+
+
+@pytest.mark.parametrize("client_workspace", [{"bindings": 4}], indirect=True)
+@pytest.mark.scenario("NS-15.18", "Browser keeps a session card in reach in a small window")
+def test_browser_keeps_a_session_card_in_reach_in_a_small_window(client_workspace):
+    """The list keeps room for one card; the controls below it give way (#1056)."""
+    api, developer, console, url, password, _local, _peer = client_workspace
+    enrollment = api.call(
+        "POST",
+        "/v1/auth/login",
+        json={"username": "alice", "password": password},
+    )["access_token"]
+    for index, binding in enumerate(developer.bindings[1:], 1):
+        api.enroll(
+            enrollment,
+            f"Reviewer {index}",
+            harness=binding["harness_instance_id"],
+            session=binding["session_key"],
+            token=binding["member_token"],
+        )
+    console_login(console, "alice", password)
+    with browser_page(
+        str(console.base_url), redact=(password, url.split("#", 1)[1])
+    ) as (page, expect):
+        page.goto(url, wait_until="domcontentloaded")
+        cards = page.locator("#sessions button[data-session]")
+        retired = page.locator("#retired-sessions")
+        expect(cards).to_have_count(len(developer.bindings))
+        # Every control below the list takes its height before anything is measured.
+        controls = ["open-retention", "wake-on-mention", "codex-owner-release", "retired-summary"]
+        for control in controls:
+            expect(page.locator(f"#{control}")).to_be_visible()
+
+        # Two small browser windows, and about the smallest app window at 150% zoom.
+        for width, height in ((860, 350), (640, 360), (480, 347)):
+            size = f"{width} x {height}"
+            page.set_viewport_size({"width": width, "height": height})
+            for card in (cards.last, cards.first):
+                card.scroll_into_view_if_needed()
+                # Read again and again: a refresh replaces the cards.
+                wait_for(
+                    lambda card=card: card.evaluate(VISIBLE)["cut"] <= 0.5,
+                    timeout=3,
+                    what=f"a whole session card in view at {size}",
+                )
+                card.click(timeout=3000)
+                expect(card).to_have_attribute("aria-pressed", "true")
+
+            # The keyboard reaches every control, and nothing cuts its focus outline.
+            cards.last.focus()
+            reached = []
+            for _ in controls:
+                page.keyboard.press("Tab")
+                focused = page.evaluate(f"({VISIBLE})(document.activeElement)")
+                assert focused["outline"] > 0, f"no focus outline at {size}: {focused}"
+                assert focused["cut"] + focused["outline"] <= 0.5, (
+                    f"the focus outline is cut at {size}: {focused}"
+                )
+                reached.append(focused["id"])
+            assert reached == controls, size
+
+            # Opening the last one takes no room from the card either.
+            page.keyboard.press("Enter")
+            expect(retired).to_have_attribute("open", "")
+            cards.first.scroll_into_view_if_needed()
+            assert cards.first.evaluate(VISIBLE)["cut"] <= 0.5, size
+            expect(page.locator("#retired-summary")).to_be_focused()
+            page.keyboard.press("Enter")
+            expect(retired).not_to_have_attribute("open", "")
 
 
 @pytest.mark.parametrize("client_workspace", [{"bindings": 3}], indirect=True)
@@ -1066,9 +1158,11 @@ def test_browser_connections_follow_both_scroll_panels(ws):
         with browser_page(
             str(console.base_url), redact=(password, url.split("#", 1)[1])
         ) as (page, expect):
-            # Sized so revealing the wake control clips exactly one session card; the
-            # Private room retention button (#349) sits below the session list.
-            page.set_viewport_size({"width": 1000, "height": 480})
+            # Sized so that revealing the wake control clips exactly one session card.
+            # The other controls below the list take their height too: Private room
+            # retention (#349) and the owner release checkbox (#951). A new control
+            # there moves this height by its own.
+            page.set_viewport_size({"width": 1000, "height": 507})
             wake_requests = []
             page.route(
                 "**/api/wake-settings", lambda route: wake_requests.append(route)
