@@ -244,7 +244,8 @@ It neither enables new launches nor changes existing policy behavior.
   checks still apply. Without a valid grant there are two cases, kept apart.
   "Not imported yet" is checked first. The Client recognises it by the absence
   of a stored mark that the import for this Server, account and room has
-  finished, and not by the missing permission alone. Where that mark is
+  finished, and not by the missing permission alone. Adding a permission
+  without an import sets the same mark, in the same write. Where that mark is
   missing, or where the Client cannot read the stored permissions, nothing is
   sent and nothing is deleted, and the answer waits for the seven days at
   most. Where the mark is there, the stored permission for this Server,
@@ -507,7 +508,9 @@ notice is still due. A normal confirmation creates no entry.
 - Keep the first `reason`: the queue's reason or the Server code for another
   refusal. Where the Client decides the ending itself, `reason` is one of
   `permission_withdrawn`, `permission_expired`, `task_closed`, `lead_left`,
-  `seven_days`, `later_turn` and `no_confirmation`.
+  `seven_days`, `later_turn`, `no_confirmation`, `binding_ended` when the
+  worker's binding ends and `board_changed` when the Board changes while a
+  fixed reply or a notice is being recovered.
 - For an answer that required a failure notice, `notice` starts at `due` and
   may change once, to `sent`, `not_sent` or `unknown`. Otherwise it is `null`.
 
@@ -931,7 +934,8 @@ Never launch a real worker for those steps or a second Client on the device.
 | 2 | Permission ends while the fixed reply is uncertain | Zero further sends, free slot, unknown delivery and one owner status entry |
 | 2 | Receipt arrives after cleanup | Confirmed, zero sends, no change to the next operation |
 | 2 | Board changes during notice recovery | Zero Board repairs, slot free, no claim of failed delivery without evidence |
-| 2 | Interruption or failure notice loses all responses | Each allows at most three exact repeats across restarts. Slot free afterwards, zero follow-on notices. |
+| 2 | Interruption notice loses all responses | It allows at most three exact repeats across restarts. Slot free afterwards, zero follow-on notices. |
+| 2 | The message about a lost answer loses all responses | It is repeated under the same key until it is settled, also after more than three repeats and after seven days. |
 | 2 | Seven days offline from the refusal record | No repeats spent offline. Local cleanup frees the slot and no reconnect sends the reply. |
 | 2 | Native turn reaches 15 minutes before #980 | Execution times out. Recheck queued questions before starting another turn. |
 | 2 | Client shuts down with an unreviewed interactive request | Zero stored requests and zero charges. The requester can ask again. |
