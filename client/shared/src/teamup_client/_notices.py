@@ -370,6 +370,35 @@ class NoticeStore:
                 db.execute(
                     "UPDATE sessions SET server_release = 'upgrade' WHERE state = 'rejected'"
                 )
+            # Rotate on rejection even when a still-open older Client records
+            # the decision. Reconnects and duplicate approvals keep their ID.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS message_approvals (
+                    harness TEXT NOT NULL, session TEXT NOT NULL, incarnation TEXT NOT NULL,
+                    PRIMARY KEY (harness, session)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS forget_message_approval AFTER UPDATE OF state ON sessions
+                WHEN NEW.state != 'approved'
+                BEGIN
+                    DELETE FROM message_approvals
+                    WHERE harness = NEW.harness_instance_id AND session = NEW.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS new_message_approval AFTER INSERT ON sessions
+                BEGIN
+                    DELETE FROM message_approvals
+                    WHERE harness = NEW.harness_instance_id AND session = NEW.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS message_owners (
+                    profile TEXT NOT NULL, credential TEXT NOT NULL, member TEXT NOT NULL, account TEXT NOT NULL,
+                    PRIMARY KEY (profile, credential, member, account)
+                ) WITHOUT ROWID
+            """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS wake_permissions (
                     harness_instance_id TEXT NOT NULL,
@@ -1782,6 +1811,31 @@ class NoticeStore:
                 (harness_instance_id, session_key),
             )
         }
+
+    def message_approval(self, identity, *, create=False):
+        if create:
+            with self._db:
+                self._db.execute("""
+                    INSERT OR IGNORE INTO message_approvals
+                    SELECT harness_instance_id, session_key, lower(hex(randomblob(16)))
+                    FROM sessions WHERE harness_instance_id = ? AND session_key = ? AND state = 'approved'
+                """, identity)
+        row = self._db.execute("""
+            SELECT incarnation FROM message_approvals WHERE harness = ? AND session = ?
+        """, identity).fetchone()
+        return row[0] if row else None
+
+    def remember_message_owner(self, profile, owner_key, member, account):
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO message_owners VALUES (?, ?, ?, ?)",
+                             (profile, _credential_id(owner_key), member, account))
+
+    def message_owner_scopes(self, profile, owner_key):
+        return set(self._db.execute(
+            "SELECT member, account FROM message_owners WHERE profile = ? AND credential = ?",
+            (profile, _credential_id(owner_key)),
+        ))
+
 
     def session(self, harness_instance_id, session_key):
         row = self._db.execute(
