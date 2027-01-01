@@ -1168,8 +1168,10 @@ class Coordinator:
             return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return
-        self.delivery.connecting(session)
-        for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
+        # Install the first gate before any delivery worker can begin waiting.
+        ready = self.delivery.connecting(session)
+        self._start_worker(session, self._watch(session.binding, session, ready))
+        for worker in (self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
             self._start_worker(session, worker(session.binding, session))
 
     def stop_session(self, session):
@@ -1199,7 +1201,7 @@ class Coordinator:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
-    async def _watch(self, binding, session):
+    async def _watch(self, binding, session, ready=None):
         delay = 0.25
         rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
         while True:
@@ -1220,12 +1222,14 @@ class Coordinator:
                         watch_marks = getattr(self._room_commands, "watch_marks", None)
                         marks = watch_marks(self._binding(session)) if watch_marks else nullcontext()
                         async with marks as report_marks:
-                            ready = self.delivery.connecting(session)
+                            if ready is None:
+                                ready = self.delivery.connecting(session)
                             probe = asyncio.create_task(self._negotiate(session, ready, profile, report_marks))
                             try:
                                 await self._watch_stream(binding, session, signals)
                             finally:
                                 self.delivery.disconnected(session, ready)
+                                ready = None
                                 probe.cancel()
                                 await asyncio.gather(probe, return_exceptions=True)
                     delay = 0.25
@@ -1242,11 +1246,15 @@ class Coordinator:
                         await self.bindings.learn_end(session, self.lifecycle.sync_retirement)
             except (OSError, OverflowError, sqlite3.Error):
                 pass
+            finally:
+                # A first attempt can end before the stream opens.
+                if ready is not None:
+                    self.delivery.disconnected(session, ready)
+                    ready = None
             if session.identity in self.bindings.retired or (
                 (session.unbound or session.displaced_info is not None) and session.pending_bind is None
             ):
                 return
-            self.delivery.disconnected(session)
             wait = delay
             if rejected:
                 wait = rejected_delay

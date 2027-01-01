@@ -2864,15 +2864,6 @@ class BindingManager:
         """
         if identity[0] not in self._install_harnesses:
             raise ClientError("not_found", "Unknown session")
-        history_available = state == "approved" and self.worker_history_available(recheck=True)
-        if owner_decision and not history_available:
-            raise ClientError("unavailable", "Worker history cannot be read. No approval was recorded.")
-        if owner_decision and self._worker_reserved(identity[0]):
-            raise ClientError(
-                "conflict",
-                "This installation is or was set up for background workers, so the owner "
-                "cannot approve one of its sessions as their own.",
-            )
         session = self.sessions.get(identity)
         if (
             state == "rejected"
@@ -2884,6 +2875,15 @@ class BindingManager:
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
             return {"state": state, "server_release": self._reject(identity)}
+        history_available = self.worker_history_available(recheck=True)
+        if owner_decision and not history_available:
+            raise ClientError("unavailable", "Worker history cannot be read. No approval was recorded.")
+        if owner_decision and self._worker_reserved(identity[0]):
+            raise ClientError(
+                "conflict",
+                "This installation is or was set up for background workers, so the owner "
+                "cannot approve one of its sessions as their own.",
+            )
         if not self._notices.decide_session(
             *identity, state, server_url=self.state_profile, owner_decision=owner_decision
         ):

@@ -67,7 +67,7 @@ def _stop_children():
 def run(command, limit, out):
     started = _results.utc_now()
     rows = []
-    stopped = False
+    no_children_left = False
     code = 1
     output = os.environ.get("GITHUB_OUTPUT")
     env = os.environ.copy()
@@ -88,11 +88,11 @@ def run(command, limit, out):
                     f"Linux scenarios timed out at the {limit:g} second limit.",
                 )
             )
-        stopped = _stop_children()
+        no_children_left = _stop_children()
     except OSError as exc:
         # Keep paths and command arguments out of the report.
         print(f"Scenario supervision failed (errno {exc.errno})", file=sys.stderr)
-    if not stopped:
+    if not no_children_left:
         rows.append(
             _results.scenario_entry(
                 "scenarios-cleanup",
@@ -104,9 +104,9 @@ def run(command, limit, out):
         )
         code = code or 1
     _results.write(out, _results.document("nightly", started, rows, []))
-    if stopped and output:
+    if no_children_left and output:
         with open(output, "a", encoding="utf-8") as stream:
-            print("stopped=true", file=stream)
+            print("no_children_left=true", file=stream)
     return code
 
 
