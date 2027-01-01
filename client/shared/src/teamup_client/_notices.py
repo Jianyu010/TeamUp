@@ -2158,7 +2158,12 @@ class NoticeStore:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             row = self.session(*identity)
-            if self.worker_installation(identity[0]):
+            try:
+                if self.worker_installation(identity[0]):
+                    return row
+            except sqlite3.Error:
+                # A reservation read can fail between the initial check and this lock.
+                # Leave admission undecided. Errors writing the session still propagate.
                 return row
             if row is None:
                 self._db.execute(

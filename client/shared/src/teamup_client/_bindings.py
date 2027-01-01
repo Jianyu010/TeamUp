@@ -316,7 +316,8 @@ class BindingManager:
             notices.reserve_worker_installation(self._workers.install_id)
 
         if any(
-            getattr(item, "explicit_false", False) and not self._worker_reserved(item.harness_instance_id)
+            getattr(item, "explicit_false", False)
+            and self._admission_reservation(item.harness_instance_id) is False
             for item in config.installs
         ):
             logging.getLogger(__name__).warning(
@@ -1703,7 +1704,7 @@ class BindingManager:
                 )
             if not self.registration_token:
                 raise _joining.sign_in(self._profile_path, self._has_app)
-            if self.account_token and not self._worker_reserved(identity[0]):
+            if self.account_token and self._admission_reservation(identity[0]) is False:
                 row = self._notices.admit_session(
                     identity, row["member_token"] if row else self._new_credential(),
                     session_ref["kind"], self.state_profile,
@@ -1730,7 +1731,7 @@ class BindingManager:
         if self.managed_session(identity) or session_ref["kind"] in PERSISTED_LEASE_KINDS:
             self.set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
-            if self._worker_reserved(identity[0]):
+            if self._admission_reservation(identity[0]) is True:
                 raise ClientError(
                     "session_pending", 'Worker installation.\nTell the person: "This app uses a TeamUp key '
                     'that is reserved for background workers. Please give it the key of an ordinary installation."',
@@ -3432,11 +3433,21 @@ class BindingManager:
             return False
         return True
 
-    def _worker_reserved(self, install: str) -> bool:
+    def _admission_reservation(self, install: str) -> bool | None:
+        """Unknown permits waiting for approval only. Proof checks stay strict."""
+        if self._workers is not None and self._workers.install_id == install:
+            return True
         try:
             return self._notices.worker_installation(install)
         except sqlite3.Error:
-            raise unavailable() from None
+            self._history_warning(self._journal_basename + ".notices.sqlite3 (worker_installations)")
+            return None
+
+    def _worker_reserved(self, install: str) -> bool:
+        reserved = self._admission_reservation(install)
+        if reserved is None:
+            raise unavailable()
+        return reserved
 
     def _enrollment_origin(self, session: Session) -> dict:
         identity = session.identity
