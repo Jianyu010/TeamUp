@@ -45,6 +45,10 @@ from tests._source import CLIENT_PYTHONPATH
 lab = _lab_fixture  # the isolated Client and Server fixture this module runs on
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker harness")
 STATUS_KEYS = {"manager", "manager_id", "platform", "supported", "running_turns"}
+# Pull request 1005, "Recovery endings in owner status": the same command also answers these two
+# when finished-answer recovery lands, before or after step 1, and neither change removes the
+# other's fields. No other field belongs to step 1; "permissions" comes with step 2.
+RECOVERY_KEYS = {"endings", "endings_total"}
 
 
 @contextmanager
@@ -79,7 +83,7 @@ def workers_status(lab) -> dict:
     )
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
-    assert set(answer) == STATUS_KEYS, answer
+    assert STATUS_KEYS <= set(answer) <= STATUS_KEYS | RECOVERY_KEYS, answer
     return answer
 
 
