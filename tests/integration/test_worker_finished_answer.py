@@ -502,3 +502,111 @@ def test_a_journal_from_v0_5_3_gets_the_new_table_at_the_first_start_with_the_op
         assert before <= tables(lab), "a table of v0.5.3 is gone"
         assert {name: launched(lab, task)[name] for name in ("task", "session", "member", "state")} == {
             name: row[name] for name in ("task", "session", "member", "state")}
+
+
+# --- A storage error while the Client cleans up old answers (#1079) ------------------------------
+
+
+def problem_lines(lab, name):  # noqa: F811
+    """The supervisor's lines of one Client's log that carry a reason; a healthy start writes none."""
+    log = (lab.root / f"{name}.log").read_text(errors="replace")
+    return [line for line in log.splitlines() if '"worker_supervisor"' in line and '"reason"' in line]
+
+
+def test_a_storage_error_while_cleaning_up_does_not_stop_a_start_without_the_option(lab, relay):  # noqa: F811
+    """The journal cannot be written while an old answer is cleaned up. The Client starts anyway,
+    says so once, keeps the answer, and the next start cleans up."""
+    home = lab.root / "dsh"
+    relay.on(answer, swallow)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(relay.answers, 30)
+        kill(proc)
+    text = answer_text(lab, task, "FIRST")
+    wait_for(lambda: "journal" in held_in(lab, text), "the answer was not saved in the journal", 10)
+    assert held_in(lab, text) == ["queue", "journal"]
+    make_older(lab, "FIRST", WEEK)
+    with journal(lab) as db:
+        db.execute("CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON answers "
+                   "BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    start = relay.now()
+    with plain_client(lab, "plain"):
+        wait_for(lambda: held_in(lab, text) == ["journal"], "the journal no longer holds the answer", 30)
+        quiet()
+        assert relay.said(start) == [], "a Client without the option sent something"
+        lines = problem_lines(lab, "plain")
+        assert len(lines) == 1, lines
+        assert_redacted_line(lab, lines[0], task)
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse_cleanup")
+    with worker_client(lab, "after", impatient=True):
+        assert_given_up_once(lab, relay, task, f"answer-{task['task_id']}", absent=(key(task),))
+        assert held_in(lab, text) == [] and turns(home) == 2
+
+
+def test_a_storage_error_while_cleaning_up_does_not_stop_a_start_with_the_option(lab, relay):  # noqa: F811
+    """The same with the worker option: the Client starts, nothing goes out, and the answer
+    waits in the journal until a start can write it."""
+    home = lab.root / "dsh"
+    relay.on(answer, swallow)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(relay.answers, 30)
+        kill(proc)
+    text = answer_text(lab, task, "FIRST")
+    wait_for(lambda: "journal" in held_in(lab, text), "the answer was not saved in the journal", 10)
+    make_older(lab, "FIRST", WEEK)
+    with journal(lab) as db:
+        db.execute("CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON answers "
+                   "BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    start = relay.now()
+    with worker_client(lab, "first", impatient=True):
+        wait_for(lambda: held_in(lab, text) == ["journal"], "the journal no longer holds the answer", 30)
+        quiet()
+        assert relay.said(start) == [], "the answer went out although its cleanup failed"
+        lines = problem_lines(lab, "first")
+        assert lines, "no line names the problem"
+        for line in lines:
+            assert_redacted_line(lab, line, task)
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse_cleanup")
+    with worker_client(lab, "after", impatient=True):
+        assert_given_up_once(lab, relay, task, f"answer-{task['task_id']}", absent=(key(task),))
+        assert held_in(lab, text) == [] and turns(home) == 2
+
+
+def test_a_storage_error_after_the_queue_confirmed_the_answer_keeps_it_for_the_next_start(lab, relay):  # noqa: F811
+    """The queue has the receipt and the journal has the text, and the journal cannot be written.
+    The Client starts, the answer stays and is not marked as sent, and the next start settles it."""
+    home = lab.root / "dsh"
+    relay.on(answer, hold_reply)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(lambda: relay.answers() and relay.answers()[0].status == 200, 30)
+        confirm(lab, relay.answers()[0])  # The queue has the receipt; the journal has the text.
+        kill(proc)
+    text = answer_text(lab, task, "FIRST")
+    assert held_in(lab, text) == ["journal"], f"the answer is in {held_in(lab, text)}"
+    before = messages_at(relay, task)
+    with journal(lab) as db:
+        db.execute("CREATE TRIGGER refuse_cleanup BEFORE DELETE ON answers "
+                   "BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    start = relay.now()
+    with plain_client(lab, "plain"):
+        quiet()
+        assert held_in(lab, text) == ["journal"], "the confirmed answer was deleted although the write failed"
+        assert relay.said(start) == [], "a message went out for an answer the queue had confirmed"
+        lines = problem_lines(lab, "plain")
+        assert len(lines) == 1, lines
+        assert_redacted_line(lab, lines[0], task)
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse_cleanup")
+    restarted = relay.now()
+    with worker_client(lab, "after", impatient=True):
+        wait_for(lambda: held_in(lab, text) == [], "the confirmed answer stays in the journal", 30)
+        quiet()
+        assert relay.said(restarted) == [], "a message went out for an answer the Client had confirmed"
+        assert spoken(lab) == before and turns(home) == 2
