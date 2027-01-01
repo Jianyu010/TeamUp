@@ -24,6 +24,23 @@ def _adopt_orphans():
         raise OSError(ctypes.get_errno(), "Could not supervise scenario processes")
 
 
+def _wait_for_command(child, limit):
+    """Reap adopted orphans promptly without extending the command's deadline."""
+    deadline = time.monotonic() + limit
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # Check the command itself once more, even during a flood of exits.
+            return child.wait(timeout=0)
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if pid == child.pid:
+            # We consumed Popen's wait status. Preserve its negative signal codes.
+            child.returncode = os.waitstatus_to_exitcode(status)
+            return child.returncode
+        if not pid:
+            time.sleep(min(0.05, remaining))
+
+
 def _stop_children():
     """Reap each generation until the kernel says there are no children."""
     start = time.monotonic()
@@ -59,7 +76,7 @@ def run(command, limit, out):
         _adopt_orphans()
         child = subprocess.Popen(command, env=env)
         try:
-            code = child.wait(timeout=limit)
+            code = _wait_for_command(child, limit)
         except subprocess.TimeoutExpired:
             code = 124
             rows.append(
