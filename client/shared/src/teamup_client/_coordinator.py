@@ -1213,14 +1213,17 @@ class Coordinator:
                         if binding is not session.binding:
                             return
                         self._reachability_supported = True
-                        ready = self.delivery.connecting(session)
-                        probe = asyncio.create_task(self._negotiate(session, ready, profile))
-                        try:
-                            await self._watch_stream(binding, session, signals)
-                        finally:
-                            self.delivery.disconnected(session, ready)
-                            probe.cancel()
-                            await asyncio.gather(probe, return_exceptions=True)
+                        watch_marks = getattr(self._room_commands, "watch_marks", None)
+                        marks = watch_marks(self._binding(session)) if watch_marks else nullcontext()
+                        async with marks as report_marks:
+                            ready = self.delivery.connecting(session)
+                            probe = asyncio.create_task(self._negotiate(session, ready, profile, report_marks))
+                            try:
+                                await self._watch_stream(binding, session, signals)
+                            finally:
+                                self.delivery.disconnected(session, ready)
+                                probe.cancel()
+                                await asyncio.gather(probe, return_exceptions=True)
                     delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
@@ -1259,8 +1262,8 @@ class Coordinator:
                     delay = min(delay * 2, 5)
             session.registered.clear()
 
-    async def _negotiate(self, session, ready, profile):
-        await self.delivery.negotiate(session, ready, profile.get("binding_epoch"))
+    async def _negotiate(self, session, ready, profile, report_marks=None):
+        await self.delivery.negotiate(session, ready, profile.get("binding_epoch"), report_marks)
         session.reachability_changed.set()
 
     async def _watch_stream(self, binding, session, signals):
@@ -1270,14 +1273,12 @@ class Coordinator:
             await self._drain_with_hints(binding, session, signals, request, contact)
             return
         actor = self._binding(session)
-        watch_marks = getattr(self._room_commands, "watch_marks", None)
-        async with watch_marks(actor) if watch_marks else nullcontext():
-            recovery = asyncio.create_task(self._room_commands.retry_pending(actor))
-            try:
-                await self._drain_with_hints(binding, session, signals, request, contact)
-            finally:
-                recovery.cancel()
-                await asyncio.gather(recovery, return_exceptions=True)
+        recovery = asyncio.create_task(self._room_commands.retry_pending(actor))
+        try:
+            await self._drain_with_hints(binding, session, signals, request, contact)
+        finally:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
 
     def reachability(self, session):
         return self.bindings.reachability(session)

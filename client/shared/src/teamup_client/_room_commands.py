@@ -361,6 +361,11 @@ class _MarkSupport:
     offered: bool = False
     version: int = 0
 
+    def initial_answer(self, offered: bool) -> None:
+        # A room preflight or marked rejection may have superseded the probe.
+        if self.version == 0:
+            self.observe(offered)
+
     def observe(self, offered: bool) -> None:
         self.version += 1
         self.offered = offered
@@ -389,13 +394,13 @@ class RoomCommands[ActiveBinding: Binding]:
 
     @asynccontextmanager
     async def watch_marks(self, binding: ActiveBinding):
-        """One independent probe per connection. Late replies cannot update its successor."""
+        """Subscribe to this connection’s shared probe only for eligible chats."""
         if not self._may_mark or not self._may_mark(binding):
             yield
             return
         support = self._marks[binding.token] = _MarkSupport()
         try:
-            yield
+            yield support.initial_answer
         finally:
             if self._marks.get(binding.token) is support:
                 del self._marks[binding.token]
@@ -612,9 +617,7 @@ class RoomCommands[ActiveBinding: Binding]:
             binding.server_profile, binding.account_id, binding.member_id, ""
         )
         queue = self._store.reconnect_queue(actor, RECONNECT_LIMIT)
-        # This background task also probes for direct messages. On reconnect
-        # one read serves both purposes, even with commands in several rooms.
-        if not queue and binding.token not in self._marks:
+        if not queue:
             return
         try:
             generation, supported, task_outcomes, hidden_rooms = await self._capabilities(binding)
@@ -960,11 +963,11 @@ class RoomCommands[ActiveBinding: Binding]:
         try:
             result = await self._read(binding, "/sync/capabilities")
         except ClientError as exc:
-            if support and version == support.version:
-                support.observe(False)
             if exc.code != "not_found":
                 raise
             self._check_binding(binding)
+            if support and version == support.version:
+                support.observe(False)
             return None, [], False, False
         generation = result.get("server_generation")
         commands = result.get("commands", [])
@@ -975,8 +978,6 @@ class RoomCommands[ActiveBinding: Binding]:
             or not isinstance(commands, list)
             or not all(is_string(kind, 64) for kind in commands)
         ):
-            if support and version == support.version:
-                support.observe(False)
             raise unavailable()
         if support and version == support.version:
             support.observe(result.get("message_chat_marks") is True)
