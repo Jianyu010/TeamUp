@@ -29,6 +29,10 @@ checks this independently for explicit grants, interactive requests and
 sharing, even when a task is created without MCP. Ineligible tasks cannot
 open forms or consume launch slots. No additional account field is exposed.
 
+MCP cannot grant or change a worker permission. The Client checks the verified
+Server, account and room under the rules in
+[Workers inside the one normal Client](managed-workers.md#workers-inside-the-one-normal-client-993).
+
 
 TeamUp MCP and the Client supervisor implement [sharing at join or
 later](managed-workers.md#share-at-join-or-later). The adapter tries the
@@ -61,6 +65,10 @@ operations is an agent tool or an Antigravity ticket target.
 The [worker supervisor](managed-workers.md#interactive-requests-on-a-trusted-receiver)
 owns local authority. TeamUp MCP provides two additive tools to harnesses.
 No changes to existing arguments or Server messages are required.
+
+The permission behind an interactive request, and its changes while the Client
+runs, are specified in
+[Workers inside the one normal Client](managed-workers.md#workers-inside-the-one-normal-client-993).
 
 - `teamup_request_worker(room_id, receiver_member_id, harness, client_task_id,
   title, description)` accepts one of `dsh`, `codex` and `claude-code`.
