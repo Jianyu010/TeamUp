@@ -235,8 +235,8 @@ def _utc_timestamp(value):
 def _owner_message(row):
     status = command_disposition(row)
     if (not status or not {"binding_epoch", "created_at"} <= row.keys() or not is_uuid(row.get("room_id")) or not is_uuid(row.get("member_id"))
-            or type(row.get("origin_known")) is not bool or row.get("can_withdraw") is not False
-            or row.get("can_stop_trying") is not False
+            or type(row.get("origin_known")) is not bool or row.get("can_withdraw", False) is not False
+            or row.get("can_stop_trying", False) is not False
             or (row.get("binding_epoch") is not None and type(row["binding_epoch"]) is not int)
             or (row.get("created_at") is not None and not _utc_timestamp(row["created_at"]))
             or (row.get("operation_ref") is not None and "operation_ref" not in status)):

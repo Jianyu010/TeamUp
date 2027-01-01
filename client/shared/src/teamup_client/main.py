@@ -561,14 +561,6 @@ def _status_reference():
 
 
 async def _owner(args):
-    if args.config.is_dir():
-        raise ConfigError("--config must name a Client profile file, not a directory")
-    config = read_config(args.config)
-    socket_path, key = config.socket_path, owner_key(config)
-    if key is None:
-        raise ConfigError("Owner commands need account_token or enrollment_key")
-    if args.command == "sessions" and args.decision == "message-status":
-        return await message_control(call, socket_path, key, "message_status", _status_reference())
     if args.command == "sessions" and args.decision == "messages":
         if is_uuid(args.member) and args.harness_instance_id is None and args.session_key is None:
             selector = {"member_id": args.member}
@@ -578,6 +570,15 @@ async def _owner(args):
             selector = {"harness_instance_id": args.harness_instance_id, "session_key": args.session_key}
         else:
             raise ClientError("invalid_request", "Select one binding or one member")
+    if args.config.is_dir():
+        raise ConfigError("--config must name a Client profile file, not a directory")
+    config = read_config(args.config)
+    socket_path, key = config.socket_path, owner_key(config)
+    if key is None:
+        raise ConfigError("Owner commands need account_token or enrollment_key")
+    if args.command == "sessions" and args.decision == "message-status":
+        return await message_control(call, socket_path, key, "message_status", _status_reference())
+    if args.command == "sessions" and args.decision == "messages":
         return await message_control(call, socket_path, key, "messages", selector)
     if args.command == "wake":
         method, params = (
@@ -964,6 +965,14 @@ def _storage_failure_detail(exc: OSError | sqlite3.Error) -> str:
     return " ".join(parts)
 
 
+class _SessionDecisionParser(argparse.ArgumentParser):
+    def error(self, message):
+        if self.get_default("message_control"):
+            # argparse diagnostics can contain private arguments.
+            raise ClientError("invalid_request", "Invalid message command arguments")
+        super().error(message)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="teamup-client")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1092,12 +1101,14 @@ def main(argv=None):
     sessions = commands.add_parser(
         "sessions", parents=[session_options], help="List and manage agent sessions",
     )
-    decisions = sessions.add_subparsers(dest="decision")
+    decisions = sessions.add_subparsers(dest="decision", parser_class=_SessionDecisionParser)
     messages = decisions.add_parser("messages", parents=[session_options], help="List unfinished local room messages")
     messages.add_argument("harness_instance_id", nargs="?")
     messages.add_argument("session_key", nargs="?")
     messages.add_argument("--member", help="Member ID for older work without chat origin")
-    decisions.add_parser("message-status", parents=[session_options], help="Read one local status by reference")
+    status = decisions.add_parser("message-status", parents=[session_options], help="Read one local status by reference")
+    for command in (messages, status):
+        command.set_defaults(message_control=True)
     for decision in ("approve", "reject", "leave", "retire", "release", "bind"):
         action = decisions.add_parser(decision, parents=[session_options])
         action.add_argument("harness_instance_id")
@@ -1152,17 +1163,15 @@ def main(argv=None):
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
-    args, extra = parser.parse_known_args(argv)
-    if extra:
-        if args.command == "sessions" and getattr(args, "decision", None) in ("message-status", "messages"):
-            print(json.dumps({"error": {"code": "invalid_request", "message": "Unexpected argument"}}),
-                  file=sys.stderr)
-            return 1
-        parser.error("unrecognized arguments: " + " ".join(extra))
-    if args.command == "sessions" and not hasattr(args, "config"):
-        sessions.error("the following arguments are required: --config")
-
     try:
+        args, extra = parser.parse_known_args(argv)
+        if getattr(args, "message_control", False) and (extra or not hasattr(args, "config")):
+            raise ClientError("invalid_request", "Invalid message command arguments")
+        if extra:
+            parser.error("unrecognized arguments: " + " ".join(extra))
+        if args.command == "sessions" and not hasattr(args, "config"):
+            sessions.error("the following arguments are required: --config")
+
         if args.command == "init-binding":
             print(
                 json.dumps(
@@ -1206,7 +1215,13 @@ def main(argv=None):
         elif args.command == "sessions" and getattr(args, "decision", None) == "origin":
             return asyncio.run(_record_origin(args))
         elif args.command in ("sessions", "wake", "dm-wake"):
-            print(json.dumps(asyncio.run(_owner(args)), ensure_ascii=False, indent=2))
+            try:
+                result = asyncio.run(_owner(args))
+            except (ConfigError, LocalError, OSError, sqlite3.Error):
+                if not getattr(args, "message_control", False):
+                    raise
+                raise ClientError("unavailable", "Could not read local messages. Check message status again.") from None
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "server-moved":
             print(json.dumps(_server_moved(args), ensure_ascii=False, indent=2))
         elif args.command == "members":
