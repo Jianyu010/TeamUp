@@ -150,11 +150,15 @@ class _Refusals:
         return self._by_chat.get(address) == endpoint.identity
 
 
-def _unusable_reason(state_path: str, refusals: _Refusals, address: str) -> str | None:
+def _unusable_reason(
+    state_path: str, refusals: _Refusals, address: str, *, require_tracked: bool = False,
+) -> str | None:
     """Why a wake to `address` cannot be submitted now. Reads the state file, never the network."""
     try:
         endpoint = _dsh_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return "state"
+    if require_tracked and not endpoint.tracked:
         return "state"
     return "app" if refusals.stands(address, endpoint) else None
 
@@ -268,7 +272,7 @@ class DshQueueDriver:
         self._refusals = _Refusals()
 
     def unusable_reason(self, address: str) -> str | None:
-        return _unusable_reason(self._state_path, self._refusals, address)
+        return _unusable_reason(self._state_path, self._refusals, address, require_tracked=True)
 
     def forget_refusal(self, address: str) -> None:
         self._refusals.forget(address)
