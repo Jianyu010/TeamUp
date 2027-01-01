@@ -1,8 +1,8 @@
 # THROWAWAY, never merged: is the scenario wrapper the cause of 11 failed window cases? (#1078)
-name: Proof · Wrapper and orphans (throwaway)
+name: Proof · Wrapper of the new head (throwaway)
 on:
   push:
-    branches: [proof/1078-reap]
+    branches: [proof/1078-head]
 permissions: {}
 jobs:
   cases:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [wrapper, plain, repaired]
+        variant: [head]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -54,13 +54,11 @@ jobs:
         run: |
           uv pip install --python .venv/bin/python playwright==1.65.2
           .venv/bin/python -m playwright install --with-deps --only-shell chromium
-      - name: Repair (throwaway)
-        if: ${{ matrix.variant == 'repaired' }}
-        run: python3 .github/proof_repair.py
       - name: Tests of the wrapper
         if: ${{ matrix.variant != 'plain' }}
-        continue-on-error: true
-        run: uv run --no-sync pytest tests/scripts/ci/test_limited_step.py -q -p no:cacheprovider 2>&1 | tail -15
+        run: |
+          set -o pipefail
+          uv run --no-sync pytest tests/scripts/ci/test_limited_step.py -q -p no:cacheprovider 2>&1 | tail -15
       - name: The 11 window cases
         timeout-minutes: 20
         env:
@@ -77,4 +75,4 @@ jobs:
           for x in json.load(open("results/nightly/scenarios.json"))["scenarios"]:
               print(x["id"], x["status"], x["duration_s"], "still running" if "Clients still running" in (x["detail"] or "") else "")
           PY
-          tail -1 "$RUNNER_TEMP/out.log"; echo "exit code $code"
+          tail -1 "$RUNNER_TEMP/out.log"; echo "exit code $code"; cat results/nightly/step.json | head -c 600; exit "$code"
