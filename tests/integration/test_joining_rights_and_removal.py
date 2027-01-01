@@ -234,11 +234,6 @@ def test_r3_it_is_in_no_room_and_a_private_one_needs_an_invitation(desk):
 # R4: the list
 
 
-def shows(row, words):
-    """The page doesn't say under which name the list has the member's name and responsibility."""
-    return any(value == words for value in row.values())
-
-
 def test_r4_the_list_shows_who_joined_by_itself(desk):
     before = time.time()
     chat, _ = desk.joins()
@@ -248,7 +243,7 @@ def test_r4_the_list_shows_who_joined_by_itself(desk):
     def check():
         row = desk.row(chat)
         assert (row["harness"], row["state"]) == ("codex", "approved")
-        assert shows(row, PROFILE["name"]) and shows(row, PROFILE["description"]), row
+        assert (row["member_name"], row["member_description"]) == (PROFILE["name"], PROFILE["description"])
         assert row["joined_by_itself"] is True
         joined = datetime.fromisoformat(row["joined_at"])
         assert joined.tzinfo, "a time without its zone can be read wrongly"
@@ -260,6 +255,16 @@ def test_r4_the_list_shows_who_joined_by_itself(desk):
     check()
     desk.restart()
     check()
+
+
+def test_r4_a_chat_that_has_not_registered_has_no_member_in_the_list(desk):
+    chat = str(uuid4())
+    with pytest.raises(Refused) as refused:
+        desk.tool(chat, "list_rooms")  # It is let in, and has to register next.
+    assert refused.value.text.startswith("not_registered")
+    row = desk.row(chat)
+    assert (row["state"], row["joined_by_itself"]) == ("approved", True)
+    assert (row["member_name"], row["member_description"]) == (None, None)
 
 
 def test_r4_the_list_shows_the_folder_that_the_hook_reported(desk):
