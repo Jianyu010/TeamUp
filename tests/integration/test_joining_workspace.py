@@ -304,6 +304,24 @@ def test_the_route_refuses_what_retire_refuses(desk):
     desk.is_out(chat)
 
 
+def test_the_shown_member_is_checked_for_a_chat_that_left_the_list_without_being_removed(desk):
+    """Another chat took its member over. The list leaves it out, and it was never removed."""
+    chat, member = desk.joins()
+    row = desk.shown(member)
+    other, _ = desk.approved(name="Release Lead")
+    desk.tool(other, "release_binding")
+    desk.tool(other, "connect_binding", member_id=member, force=True)
+    eventually(lambda: row not in [session["id"] for session in desk.sessions()], "the chat is still listed")
+    assert desk.row(chat)["state"] == "displaced"
+
+    answer = desk.removes(row, headers={"X-TeamUp-Expected-Member": str(uuid4())})
+    assert answer.status_code == 409, answer.text
+    assert desk.row(chat)["state"] == "displaced"
+    assert_removed(desk.removes(row))
+    desk.is_out(chat)
+    assert desk.member_of(other) == member
+
+
 def test_only_an_unknown_chat_is_not_found(desk):
     chat, member = desk.joins()
     desk.shown(member)
