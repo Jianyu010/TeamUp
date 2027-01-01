@@ -223,7 +223,11 @@ Worker mentions stay `waiting` without consuming their restore time. Interactive
 requests during the delay get the existing temporary `unavailable` error.
 
 A damaged or unreadable journal that prevents initialization still stops a
-Client started with the option. Without the option, a failed cleanup still
+Client started with the option. If the supervisor discovers the damage only
+after the lock clears, the Client keeps running, but the supervisor logs
+`journal_unavailable`, stops retrying and leaves worker mentions waiting
+until the Client restarts with a usable journal.
+Without the option, a failed cleanup still
 logs one redacted diagnostic and the Client starts without workers.
 
 ## Ownership and failure semantics
