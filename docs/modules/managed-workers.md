@@ -207,6 +207,36 @@ The Server's task creator, current binding and grant determine eligibility.
 A task cannot supply launch flags, an executable, native ID, workspace, grant
 or permission. The supervisor never changes the owner's installation defaults.
 
+### When the worker journal is locked at startup
+
+With `--worker-policy`, a SQLite busy or locked result while opening the
+journal delays workers only. The Client starts, writes one redacted line to
+stderr without paths or journal contents, and retries every two seconds.
+Rooms and other chats continue to work. Once the journal opens, the supervisor
+checks for leftover processes before it starts any worker or sends a saved
+answer. No Client restart is needed.
+
+The supervisor can read the end of the room's task history while it waits.
+As on a normal start, tasks through that initial scan are history. New launch
+requests after the scan wait for the journal and the usual permission checks.
+Worker mentions stay `waiting` without consuming their restore time. Interactive
+requests during the delay get the existing temporary `unavailable` error.
+
+While the worker history cannot be read, an approval with `owner_decision`
+returns `unavailable` and writes neither approval nor proof, `record_session_origin`
+and the list of origins return `unavailable` without contacting the Server, and
+the owner's `sessions` report carries `worker_history_unavailable: true`.
+Ordinary approvals, rooms and other chats continue, and the CLI still permits
+approval without proof.
+
+A damaged or unreadable journal that prevents initialization at the first
+attempt still stops a Client started with the option. If another storage error
+appears after a startup lock, the Client logs `journal_unavailable` once,
+leaves a damaged file unchanged and retries every 30 seconds with the same
+waiting rules until workers can resume without a restart.
+Without the option, a failed cleanup still logs one redacted diagnostic
+and the Client starts without workers.
+
 ## Ownership and failure semantics
 
 - Collaboration continues to authorize ordinary registration, invitations,
@@ -352,8 +382,8 @@ For an entry missing any of the three IDs, keep its record for the next
 start if stopping a proven group fails. Otherwise settle that entry locally
 after the process check. Clear the process record and reply link and mark its
 running replies `blocked` in one transaction. Write one redacted line to
-stderr. The launch still counts and the worker can answer new mentions
-after the usual checks. Keep a complete record for a different installation
+stderr. The launch still counts. A worker interrupted on a follow-up can answer new
+mentions after the usual checks. An interrupted first turn ends the worker. Keep a complete record for a different installation
 or room. In the same installation and room, a different lead means silent
 settlement. Complete records that reach the notice check follow normal
 settlement even if stopping the group failed.
@@ -375,6 +405,31 @@ again sends no second notice.
   later mentions, so this says only that this answer will not come.
 - *No member yet,* for example during the identity probe: nobody can speak for
   the worker. Only a redacted line on stderr shows it.
+
+**When the first turn ends with the Client ([#1095](https://github.com/Jianyu010/TeamUp/issues/1095)).**
+After checking for leftover processes, the supervisor never restores or repeats
+an ambiguous `starting` launch. A saved answer follows its own delivery rule.
+For a recorded first-turn process the interruption notice above is the only
+message. Without a process record the first answer may already be in the
+room. In that case the worker tells its lead once under `ended-<task>`:
+
+> TeamUp · the worker for task #N ended when its Client stopped. If its answer isn't above, it will not come. It can't answer further messages. Please create a new task.
+
+This separate message requires the same installation and policy, the worker's
+binding, current authority, and an open task with the worker as a participant.
+For a pre-keeper launch without origin fields, the exact grant and any required
+saved consent identify the requester, who must still be the task creator.
+This does not authorize an interruption notice for a process with missing
+origin fields. Without a member, only a redacted diagnostic is possible.
+
+After the notice is settled, the journal records the launch as `ended` and
+closes its queued and running replies in the same transaction. The task stays
+open and the launch still counts. The Client keeps the session only to mark
+waiting and later mentions `failed`, including after another restart. It never
+starts another turn or sends a separate refusal for those mentions.
+If permission is withdrawn or expires during the first turn, the supervisor
+records the launch as `ended` when it stops the worker and applies the same
+mention rule without sending a Client interruption notice.
 
 **Delivery limit.** A finished answer follows
 [its own rule](#a-finished-answer-is-delivered) and never leads to this notice.
@@ -436,7 +491,7 @@ columns. Rows they insert also have nulls.
 
 | Journal entry | What happens on restart |
 | --- | --- |
-| Before the keeper, without a process record | There is no group to check and no interruption notice. |
+| Before the keeper, without a process record | There is no group to check. An unfinished first launch with a member gets the separate end message above when authorized. There is no process interruption notice. |
 | Process recorded with any ID missing | Check the process and settle silently as above, even under the same policy. |
 | All three IDs recorded | A new Client applies the rules above. An older Client follows its existing rules for process records and notices. |
 
@@ -479,7 +534,22 @@ turn is finished: no interruption notice goes out for it. If the write fails,
 for example because the disk is full, the Client keeps the answer in memory and
 repeats the write every 30 seconds while it runs. Later mentions for this worker
 wait. Only if the Client ends before the write succeeds does the turn count as
-interrupted.
+interrupted. The journal holds one saved answer per task. A later turn of the
+same task does not start until the first answer is settled, so two answers of
+one task are never in the journal at the same time.
+
+**Restart.** When the journal opens, even after a lock clears, the Client
+claims all validated worker sessions before it judges a saved answer or its
+failure notice. In the same step, the Client replaces any fallback lease
+loaded for a claimed session with the managed worker lease and removes the
+saved fallback. Until the journal identifies which sessions belong to the
+supervisor, mentions for that installation stay `waiting` and cannot go to
+a fallback driver. Other installations continue as usual.
+
+Each worker can send without waiting for another worker's
+network checks. A session that is still being restored has not refused the
+answer. Only confirmed delivery or a final reason listed under *Give up*
+ends recovery.
 
 **Send.** Before every attempt the Client checks the policy and any required
 consent, the bindings, the worker's and the lead's membership and the open
@@ -521,7 +591,10 @@ journal, `<socket>.workers.sqlite3`, and while it is being sent also in the
 are private to the local account and overwrite deleted text (`secure_delete`).
 Another program with that account's rights can read them, including a worker
 ([#1008](https://github.com/Jianyu010/TeamUp/issues/1008)). The text never
-appears in a log, on stderr or in a status.
+appears in a log, on stderr or in a status. The lead's local notification store
+keeps a preview of the posted message, up to its first 140 characters, in
+`<socket>.notices.sqlite3` for as long as that notice exists; that file is
+private to the local account too and does not overwrite deleted text.
 
 - Every start of a Client with this rule deletes, in both files, the text of
   settled answers and of answers older than seven days, with or without
@@ -529,6 +602,10 @@ appears in a log, on stderr or in a status.
   in the same order: the message stays due, and one line on stderr says so. The
   next start with the option checks as usual and sends it. If the task is closed
   by then, nothing is sent.
+- If a storage error interrupts startup cleanup, the Client stops that cleanup
+  pass, writes one redacted diagnostic to stderr and continues starting, with
+  or without `--worker-policy`. The error never counts as delivery. The journal
+  keeps unfinished entries for cleanup at the next start.
 - A Client started without `--worker-policy` has no permission to send. It
   leaves younger answers in the journal for a later start with the option.
 - If no such Client starts again, nobody deletes the text. Copies of the profile

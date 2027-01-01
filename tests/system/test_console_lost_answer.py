@@ -192,7 +192,12 @@ def page_relay(console, *, answer=None, edit=None, after=None):
                 self.end_headers()
                 self.wfile.write(payload)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as listener:
+    class _Server(ThreadingHTTPServer):
+        # A Client connects to this as its Server, and a start opens many connections at once;
+        # the default backlog of 5 loses the excess.
+        request_queue_size = 128
+
+    with _Server(("127.0.0.1", 0), Handler) as listener:
         listener.daemon_threads = True
         thread = Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()

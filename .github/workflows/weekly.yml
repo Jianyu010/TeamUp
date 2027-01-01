@@ -56,6 +56,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
     permissions:
       contents: read
     env:
@@ -73,7 +75,8 @@ jobs:
           python -m pip install uv==0.11.14
           uv sync --frozen --all-packages
       - name: Prepare Chromium for the browser benchmarks
-        timeout-minutes: 5
+        id: chromium
+        timeout-minutes: 10
         continue-on-error: true # browser benchmarks report setup failure with their own IDs
         run: |
           uv pip install --python .venv/bin/python playwright==1.65.2
@@ -100,6 +103,8 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 130
+    outputs:
+      chromium: ${{ steps.chromium.outcome }}
     permissions:
       contents: read
     env:
@@ -118,11 +123,16 @@ jobs:
           python -m pip install uv==0.11.14
           uv sync --frozen --all-packages
       - name: Prepare Chromium for the browser benchmarks
+        id: chromium
         timeout-minutes: 5
         continue-on-error: true # browser benchmarks report setup failure with their own IDs
         run: |
-          uv pip install --python ./.venv/Scripts/python.exe playwright==1.65.2
-          ./.venv/Scripts/python.exe -m playwright install --only-shell chromium
+          for attempt in 1 2; do
+            echo "Preparing Chromium (attempt $attempt of 2)"
+            uv pip install --python ./.venv/Scripts/python.exe playwright==1.65.2 &&
+              ./.venv/Scripts/python.exe -m playwright install --only-shell chromium && exit 0
+          done
+          exit 1
       - name: Read reviewed weekly exclusions
         id: exclusions
         run: |
@@ -208,6 +218,8 @@ jobs:
       - name: Publish and judge
         id: judge
         env:
+          TEAMUP_CHROMIUM_LINUX: ${{ needs.performance.outputs.chromium }}
+          TEAMUP_CHROMIUM_WINDOWS: ${{ needs.windows.outputs.chromium }}
           GITHUB_TOKEN: ${{ github.token }}
           TEAMUP_SHA: ${{ github.sha }}
           WINDOWS_CONCLUSION: ${{ needs.windows.result }}

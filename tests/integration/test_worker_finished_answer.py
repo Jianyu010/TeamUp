@@ -10,7 +10,9 @@ by moving the saved time back.
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from _worker_answers import (
@@ -50,6 +52,7 @@ from _worker_answers import (
     relay,  # noqa: F401 - the fixture
     release,
     request,
+    save_a_lease_of_its_app,
     settled,
     spoken,
     swallow,
@@ -57,6 +60,7 @@ from _worker_answers import (
     unsent,
     wait_for,
     worker_client,
+    worker_token,
 )
 from teamup_core._room_changes import rotate_generation
 from test_worker_client_loss import messages, turns, wait_until
@@ -502,3 +506,311 @@ def test_a_journal_from_v0_5_3_gets_the_new_table_at_the_first_start_with_the_op
         assert before <= tables(lab), "a table of v0.5.3 is gone"
         assert {name: launched(lab, task)[name] for name in ("task", "session", "member", "state")} == {
             name: row[name] for name in ("task", "session", "member", "state")}
+
+
+# --- A storage error while the Client cleans up old answers (#1079) ------------------------------
+
+
+def problem_lines(lab, name):  # noqa: F811
+    """The supervisor's lines of one Client's log that carry a reason; a healthy start writes none."""
+    log = (lab.root / f"{name}.log").read_text(errors="replace")
+    return [line for line in log.splitlines() if '"worker_supervisor"' in line and '"reason"' in line]
+
+
+def test_a_storage_error_while_cleaning_up_does_not_stop_a_start_without_the_option(lab, relay):  # noqa: F811
+    """The journal cannot be written while an old answer is cleaned up. The Client starts anyway,
+    says so once, keeps the answer, and the next start cleans up."""
+    home = lab.root / "dsh"
+    relay.on(answer, swallow)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(relay.answers, 30)
+        kill(proc)
+    text = answer_text(lab, task, "FIRST")
+    wait_for(lambda: "journal" in held_in(lab, text), "the answer was not saved in the journal", 10)
+    assert held_in(lab, text) == ["queue", "journal"]
+    make_older(lab, "FIRST", WEEK)
+    with journal(lab) as db:
+        db.execute("CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON answers "
+                   "BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    start = relay.now()
+    with plain_client(lab, "plain"):
+        wait_for(lambda: held_in(lab, text) == ["journal"], "the journal no longer holds the answer", 30)
+        quiet()
+        assert relay.said(start) == [], "a Client without the option sent something"
+        lines = problem_lines(lab, "plain")
+        assert len(lines) == 1, lines
+        assert_redacted_line(lab, lines[0], task)
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse_cleanup")
+    with worker_client(lab, "after", impatient=True):
+        assert_given_up_once(lab, relay, task, f"answer-{task['task_id']}", absent=(key(task),))
+        assert held_in(lab, text) == [] and turns(home) == 2
+
+
+def test_a_storage_error_while_cleaning_up_does_not_stop_a_start_with_the_option(lab, relay):  # noqa: F811
+    """The same with the worker option: the Client starts, nothing goes out, and the answer
+    waits in the journal until a start can write it."""
+    home = lab.root / "dsh"
+    relay.on(answer, swallow)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(relay.answers, 30)
+        kill(proc)
+    text = answer_text(lab, task, "FIRST")
+    wait_for(lambda: "journal" in held_in(lab, text), "the answer was not saved in the journal", 10)
+    make_older(lab, "FIRST", WEEK)
+    with journal(lab) as db:
+        db.execute("CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON answers "
+                   "BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    start = relay.now()
+    with worker_client(lab, "first", impatient=True):
+        wait_for(lambda: held_in(lab, text) == ["journal"], "the journal no longer holds the answer", 30)
+        quiet()
+        assert relay.said(start) == [], "the answer went out although its cleanup failed"
+        lines = problem_lines(lab, "first")
+        assert lines, "no line names the problem"
+        for line in lines:
+            assert_redacted_line(lab, line, task)
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse_cleanup")
+    with worker_client(lab, "after", impatient=True):
+        assert_given_up_once(lab, relay, task, f"answer-{task['task_id']}", absent=(key(task),))
+        assert held_in(lab, text) == [] and turns(home) == 2
+
+
+def test_a_storage_error_after_the_queue_confirmed_the_answer_keeps_it_for_the_next_start(lab, relay):  # noqa: F811
+    """The queue has the receipt and the journal has the text, and the journal cannot be written.
+    The Client starts, the answer stays and is not marked as sent, and the next start settles it."""
+    home = lab.root / "dsh"
+    relay.on(answer, hold_reply)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(lambda: relay.answers() and relay.answers()[0].status == 200, 30)
+        confirm(lab, relay.answers()[0])  # The queue has the receipt; the journal has the text.
+        kill(proc)
+    text = answer_text(lab, task, "FIRST")
+    assert held_in(lab, text) == ["journal"], f"the answer is in {held_in(lab, text)}"
+    before = messages_at(relay, task)
+    with journal(lab) as db:
+        db.execute("CREATE TRIGGER refuse_cleanup BEFORE DELETE ON answers "
+                   "BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    start = relay.now()
+    with plain_client(lab, "plain"):
+        quiet()
+        assert held_in(lab, text) == ["journal"], "the confirmed answer was deleted although the write failed"
+        assert relay.said(start) == [], "a message went out for an answer the queue had confirmed"
+        lines = problem_lines(lab, "plain")
+        assert len(lines) == 1, lines
+        assert_redacted_line(lab, lines[0], task)
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse_cleanup")
+    restarted = relay.now()
+    with worker_client(lab, "after", impatient=True):
+        wait_for(lambda: held_in(lab, text) == [], "the confirmed answer stays in the journal", 30)
+        quiet()
+        assert relay.said(restarted) == [], "a message went out for an answer the Client had confirmed"
+        assert spoken(lab) == before and turns(home) == 2
+
+
+# --- The Client has not taken every worker back yet (#1108) ---------------------------------------
+
+
+@pytest.fixture
+def both(lab):  # noqa: F811
+    """A permission for two workers. It is made before the relay moves the Server."""
+    lab.dev.socket_path.unlink(missing_ok=True)
+    with lab.dev.daemon():
+        lab.policy.unlink()
+        lab.authorize(["codex", "dsh"])
+
+
+@contextmanager
+def first_worker_held(relay, token):  # noqa: F811
+    """The Server answers nothing that the first worker's session asks, so the restarted Client
+    waits for it while it takes its workers back. Yields what lets everything through."""
+    asked, let_go = Event(), Event()
+
+    def hold(handler, seen):
+        asked.set()
+        let_go.wait(60)
+        forward(handler, seen)
+
+    rule = relay.on(lambda seen: seen.token == token, hold, None)
+    try:
+        yield SimpleNamespace(asked=asked, let_go=let_go.set)
+    finally:
+        rule[0] = lambda seen: False
+        let_go.set()
+
+
+def unsent_answer_of_the_second(lab, relay):  # noqa: F811
+    """Two workers, and the Client ended while it sent the second one's answer.
+    The second one has no app that is running, as a worker never has."""
+    with worker_client(lab, "before") as proc:
+        ahead = lab.create("codex")
+        wait_until(lambda: settled(lab, ahead), 30)
+        task, name, word = pending_answer(lab, "first")
+        relay.on(answer, swallow)
+        start = relay.now()
+        release(lab)
+        wait_until(lambda: relay.answers(start), 30)
+        token = worker_token(lab, ahead)
+        kill(proc)
+    return task, name, word, token, start
+
+
+def taking_back(lab, name):  # noqa: F811
+    """Whether the Client is still in its first attempt to take its workers back."""
+    log = (lab.root / f"{name}.log").read_text(errors="replace")
+    return '"ready"' not in log and '"waiting"' not in log
+
+
+@pytest.mark.parametrize("journal_opens", ["at once", "late"])
+def test_a_saved_answer_is_sent_while_another_worker_is_still_being_taken_back(lab, both, relay, journal_opens):  # noqa: F811
+    """The Client is not ready yet, and that is no refusal: the answer is neither dropped nor held
+    up by the other worker."""
+    task, name, word, token, start = unsent_answer_of_the_second(lab, relay)
+    restarted, ran = relay.now(), turns(lab.root / "dsh")
+    with first_worker_held(relay, token) as held, ExitStack() as lock:
+        if journal_opens == "late":
+            db = lock.enter_context(journal(lab))
+            db.execute("BEGIN EXCLUSIVE")
+        with worker_client(lab, "after", impatient=True, ready=False):
+            if journal_opens == "late":
+                wait_for(lambda: "journal_locked" in (lab.root / "after.log").read_text(),
+                         "the Client did not find the journal locked", 20)
+                assert relay.answers(restarted) == []
+                db.execute("ROLLBACK")
+            wait_for(lambda: relay.answers(restarted) or answer_lines(lab, task, "after", 0),
+                     "nothing became of the saved answer", 20)
+            assert relay.answers(restarted), "the saved answer was dropped although nothing had refused it"
+            assert_delivered_once(lab, relay, task, name, word)
+            assert held.asked.is_set() and taking_back(lab, "after"), "the other worker was not held up"
+            held.let_go()
+            wait_for(lambda: '"ready"' in (lab.root / "after.log").read_text(), "the Client never got ready", 30)
+            quiet()
+            assert_one_operation(relay.answers(start))
+            assert len(relay.answers(restarted)) == 1 and turns(lab.root / "dsh") == ran
+            assert_no_text_kept(lab, task)
+            assert_next_answer(lab, relay, task)
+
+
+@pytest.mark.parametrize("what", ["permission_taken_back", "task_closed"])
+def test_a_real_refusal_ends_a_saved_answer_while_another_worker_is_taken_back(lab, both, relay, what):  # noqa: F811
+    """Waiting for the Client itself must not turn into waiting for a permission that is gone."""
+    task, _, _, token, _ = unsent_answer_of_the_second(lab, relay)
+    text, own = answer_text(lab, task, "FIRST"), worker_token(lab, task)
+    assert "journal" in held_in(lab, text)
+    checked, go_on = Event(), Event()
+
+    def withdrawn_first(handler, seen):
+        checked.set()
+        go_on.wait(60)
+        forward(handler, seen)
+
+    # The Client's checks for this answer wait until the permission is really gone.
+    relay.on(lambda seen: seen.token == own and seen.reads(rf"/tasks/{task['task_id']}"), withdrawn_first)
+    restarted = relay.now()
+    with first_worker_held(relay, token), worker_client(lab, "after", impatient=True, ready=False):
+        try:
+            wait_for(checked.is_set, "the Client never checked the saved answer", 20)
+            if what == "permission_taken_back":
+                lab.policy.unlink()
+                wait_for(lambda: '"revoked"' in (lab.root / "after.log").read_text(), "the Client kept the permission", 10)
+            else:
+                request(relay, "POST", f"/rooms/{task['room_id']}/tasks/{task['task_id']}/finish")
+        finally:
+            go_on.set()
+        wait_for(lambda: held_in(lab, text) == [], "the text stays in a file", 30)
+        quiet()
+        assert relay.said(restarted) == [], "something was sent"
+        lines = answer_lines(lab, task, "after", 0)
+        assert len(lines) == 1, lines
+        assert_redacted_line(lab, lines[0], task)
+
+
+def test_the_message_about_a_lost_answer_is_sent_while_another_worker_is_taken_back(lab, both, relay):  # noqa: F811
+    """The answer was given up by a start without the option, and its message is still due. It is
+    neither dropped nor held up by the other worker."""
+    task, _, _, token, _ = unsent_answer_of_the_second(lab, relay)
+    text = answer_text(lab, task, "FIRST")
+    make_older(lab, "FIRST", WEEK)
+    with plain_client(lab, "plain"):
+        wait_for(lambda: held_in(lab, text) == [], "the old text stays in a file", 30)
+    restarted, name = relay.now(), f"answer-{task['task_id']}"
+    with first_worker_held(relay, token) as held, worker_client(lab, "after", impatient=True, ready=False):
+        wait_for(lambda: relay.said(restarted) or not open_answers(lab),
+                 "nothing became of the message about the lost answer", 20)
+        assert relay.said(restarted), "the message about the lost answer was dropped although nothing had refused it"
+        assert_given_up_once(lab, relay, task, name, absent=(key(task),))
+        assert held.asked.is_set() and taking_back(lab, "after"), "the other worker was not held up"
+        held.let_go()
+        wait_for(lambda: '"ready"' in (lab.root / "after.log").read_text(), "the Client never got ready", 30)
+        quiet()
+        assert_given_up_once(lab, relay, task, name, absent=(key(task),))
+        assert relay.answers(restarted) == [], "the answer was sent after all"
+        assert open_answers(lab) == []
+        assert_next_answer(lab, relay, task)
+
+
+def open_answers(lab):  # noqa: F811
+    """What the journal still has to send: saved answers, and messages about lost ones."""
+    with journal(lab) as db:
+        return db.execute("SELECT task FROM answers").fetchall()
+
+
+@pytest.mark.parametrize("saved_lease, read", [(False, 4), (True, 3)], ids=["first_start", "lease_from_before"])
+def test_a_mention_during_the_restart_with_a_saved_answer_is_answered(lab, relay, saved_lease, read):  # noqa: F811
+    """A mention arrives while the Client takes the worker back and looks after its saved answer.
+
+    The Client reads the lead's binding several times meanwhile. The mention arrives at the read
+    with the given number, and that read gets its answer only after the mention had time to go
+    wrong: the worker's chat was still registered as an ordinary one of its app then, and the
+    mention went to an app that isn't there.
+    """
+    home = lab.root / "dsh"
+    relay.on(answer, swallow)
+    with worker_client(lab, "before") as proc:
+        task = finished(lab)
+        release(lab)
+        wait_until(relay.answers, 30)
+        kill(proc)
+    relay.down()
+    request(relay, "POST", f"/rooms/{task['room_id']}/messages",
+            {"client_message_id": "two", "text": "follow-up marker", "mention_member_id": launched(lab, task)["member"]})
+    if saved_lease:
+        save_a_lease_of_its_app(lab, task)
+    own, reads, arrived, go_on = worker_token(lab, task), [], Event(), Event()
+
+    def lead_binding(handler, seen):
+        reads.append(seen)
+        if len(reads) == read:
+            arrived.set()
+            go_on.wait(40)
+        forward(handler, seen)
+
+    def inbox(handler, seen):
+        arrived.wait(40)
+        forward(handler, seen)
+
+    relay.on(lambda seen: seen.token == relay.leader and seen.path.startswith("/v1/members/me"), lead_binding, None)
+    relay.on(lambda seen: seen.token == own and seen.path.startswith("/v1/inbox?"), inbox, None)
+    relay.up()
+    with worker_client(lab, "after", impatient=True, ready=False):
+        try:
+            wait_for(arrived.is_set, f"the Client never read the lead's binding {read} times", 30)
+            quiet(3)
+            assert taking_back(lab, "after"), "the worker was already back"
+        finally:
+            arrived.set()
+            go_on.set()
+        assert_delivered_once(lab, relay, task)
+        wait_for(lambda: "sent" in marks(lab, task).values(), "the mention got no answer", 30)
+        (event,) = marks(lab, task)
+        assert "SECOND" in sent(lab, task)[f"wake-{event}"]["text"]
+        assert turns(home) == 3
+        assert_no_text_kept(lab, task)
