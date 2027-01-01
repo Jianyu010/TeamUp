@@ -1,0 +1,71 @@
+# THROWAWAY, never merged: repeats one worker case of #1126 on Linux, before and after the set.
+name: Proof · Worker restart repeats (throwaway)
+on:
+  push:
+    branches: [proof/1126-restart]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: ${{ matrix.side }} · ${{ matrix.load }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+        load: [quiet, busy, busy-2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.side == 'before' && '6f95406d6b0ac2739688d3baa9053732a18e6e8c' || '2d6494e545ae86350a444d5107dd4dace6e2f7a7' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv==0.11.14
+      - run: uv sync --frozen --all-packages
+      - name: Repeat the case
+        env:
+          LOAD: ${{ matrix.load }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/plug"
+          cat > "$RUNNER_TEMP/plug/dump_lab.py" <<'PY'
+          import re, sqlite3
+          import pytest
+
+          def clean(text):
+              return re.sub(r"[A-Za-z0-9_-]{24,}", lambda m: m[0][:6] + "~", str(text))
+
+          @pytest.hookimpl(hookwrapper=True)
+          def pytest_runtest_makereport(item, call):
+              yield
+              lab = item.funcargs.get("lab") if hasattr(item, "funcargs") else None
+              if call.when != "call" or call.excinfo is None or lab is None:
+                  return
+              for log in sorted(lab.root.glob("*.log")):
+                  print("DUMP LOG", log.name)
+                  for line in log.read_text(errors="replace").splitlines()[-60:]:
+                      print("DUMP  ", clean(line)[:400])
+              for path in sorted(lab.root.rglob("*.sqlite3")):
+                  db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                  for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                      if table not in ("launches", "replies", "room_commands", "notices", "wake_marks", "meta"):
+                          continue
+                      names = [c[1] for c in db.execute(f"PRAGMA table_info({table})")]
+                      keep = [c for c in names if not re.search("token|key|secret|request|text|body", c)]
+                      for row in db.execute(f"SELECT {','.join(keep)} FROM {table} ORDER BY rowid DESC LIMIT 12"):
+                          print("DUMP", path.name, table, clean(dict(zip(keep, row)))[:500])
+          PY
+          if [ "$LOAD" != quiet ]; then
+            for _ in 1 2 3 4 5 6; do (timeout 840 python -c "while True: pass" &) ; done
+          fi
+          ok=0 bad=0 end=$((SECONDS + 780))
+          while [ $SECONDS -lt $end ]; do
+            if PYTHONPATH="$RUNNER_TEMP/plug" uv run --no-sync python -m pytest -q -p dump_lab --durations=1 \
+              "tests/integration/test_worker_board_acknowledgement.py" -k "restarted" > "$RUNNER_TEMP/out" 2>&1
+            then ok=$((ok + 1)); grep -E "s call" "$RUNNER_TEMP/out" || true
+            else bad=$((bad + 1)); echo "FAILED number $bad"; grep -E "DUMP|^E  |^FAILED|passed|failed" "$RUNNER_TEMP/out" || tail -40 "$RUNNER_TEMP/out"; fi
+          done
+          echo "RESULT ok=$ok bad=$bad"
+          [ "$bad" = 0 ]
