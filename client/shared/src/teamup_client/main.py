@@ -235,7 +235,7 @@ async def _activate_client(
         )
         coordinator.set_room_invalidator(room_sync.invalidate)
         coordinator.set_saved_room_eraser(partial(forget_saved_room, config.socket_path))
-        commands = RoomCommands(room_store, upstream.request, coordinator.binding_current)
+        commands = RoomCommands(room_store, upstream.request, coordinator.binding_current, coordinator.bindings.may_mark_chat)
         coordinator.set_room_commands(commands)
         await coordinator.verify_console_bindings()
         renewal = (
