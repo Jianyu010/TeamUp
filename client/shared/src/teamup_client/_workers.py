@@ -1318,10 +1318,15 @@ class Supervisor:
         async with self.locks.setdefault(answer.task, asyncio.Lock()):
             if interrupted := self.recovering.get(answer.task):
                 await interrupted.wait()
+            # A v0.5.3 launch has no origin columns. A later turn saved its own
+            # origin in answers, checked at startup and before each send.
             row = self.db.execute("""
                 SELECT task, number, kind, session, member, epoch FROM launches
-                WHERE task=? AND install_id=? AND room_id=? AND lead_id=? AND member=?
-            """, (answer.task, answer.install, answer.room, answer.lead, answer.member)).fetchone()
+                WHERE task=:task AND number=:number AND member=:member AND (
+                    (install_id=:install AND room_id=:room AND lead_id=:lead)
+                    OR (:event > 0 AND install_id IS NULL AND room_id IS NULL AND lead_id IS NULL)
+                )
+            """, vars(answer)).fetchone()
             if row is None:
                 await self._give_up(answer, notify=False)
                 return
