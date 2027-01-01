@@ -232,7 +232,7 @@ test("relays named reads and writes with the main process credential", async (t)
     [notice, "GET", ""],
     [archive, "GET", ""],
     [leave, "POST", ""],
-    [retire, "POST", ""],
+    [retire, "POST", ""], [removal, "POST", ""], [seen, "POST", ""],
     ["/api/codex-owner-release", "GET", ""],
     ["/api/codex-owner-release", "POST", JSON.stringify({ enabled: true })],
     [releaseReview, "POST", "{}"],
