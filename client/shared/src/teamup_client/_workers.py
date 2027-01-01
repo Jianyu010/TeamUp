@@ -62,18 +62,21 @@ def _locked(error):
     return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
-async def clean_answers(socket, commands, *, defer_locked=False) -> bool:
+async def clean_answers(socket, commands, *, defer_locked=False, retrying=False) -> bool:
     """Clean under the Client lock before reconnect. Return True only for a deferred lock retry."""
     path = socket.with_name(socket.name + ".workers.sqlite3")
     try:
         try:
             os.close(private_file(path))
         except FileNotFoundError:
+            if retrying:  # Never replace a missing journal during repair.
+                raise
             return False
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as check:
             if not check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='answers'").fetchone():
                 return False
-        with closing(sqlite3.connect(path, autocommit=True, timeout=0 if defer_locked else 5)) as db:
+        uri = path.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, autocommit=True, timeout=0 if defer_locked else 5)) as db:
             db.execute("PRAGMA secure_delete = ON")
             for answer in answers.pending(db):
                 if answer.text is None:
@@ -91,6 +94,8 @@ async def clean_answers(socket, commands, *, defer_locked=False) -> bool:
     except (LocalError, OSError, sqlite3.Error) as exc:
         if defer_locked and _locked(exc):
             return True
+        if retrying:
+            raise  # The retry loop owns the single diagnostic and backoff.
         _log("answer_journal_unavailable", error=exc)
     return False
 
@@ -213,22 +218,28 @@ class Supervisor:
                     )
 
     async def _retry_open(self, stack):
+        reported = False
+        delay = 2
         while True:
-            await asyncio.sleep(2)
-            if await clean_answers(self.socket, self.commands, defer_locked=True):
-                continue
+            await asyncio.sleep(delay)
+            delay = 2
             try:
-                if self._open(stack):
+                if await clean_answers(self.socket, self.commands, defer_locked=True, retrying=True):
+                    continue
+                if self._open(stack, create=False):
                     return
             except (LocalError, OSError, sqlite3.Error, ValueError) as exc:
-                _log("journal_unavailable", error=exc)
-                return
+                if not reported:
+                    _log("journal_unavailable", error=exc)
+                    reported = True
+                delay = 30
 
-    def _open(self, stack):
+    def _open(self, stack, *, create=True):
         path = self.socket.with_name(self.socket.name + ".workers.sqlite3")
-        os.close(private_file(path, create=True))
+        os.close(private_file(path, create=create))
         try:
-            db = stack.enter_context(closing(sqlite3.connect(path, autocommit=True, timeout=0)))
+            uri = path.absolute().as_uri() + "?mode=rw"
+            db = stack.enter_context(closing(sqlite3.connect(uri, uri=True, autocommit=True, timeout=0)))
             self.db = db
             answers.initialize(db)
             db.executescript("""
