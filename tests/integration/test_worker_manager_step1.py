@@ -16,6 +16,11 @@ Row 2 needs the POSIX worker harness to see that no worker process ran; it is in
 test_worker_manager_step1_posix.py. Row 4 is native Windows; it is in
 test_worker_manager_step1_windows.py.
 
+Two cases of #1120 ("Bounded waits", and "An older Client that is already running"): a number
+that can't be read is never printed as a count of zero. No Client answers on the profile, or a
+running older Client doesn't know the operation: the command says so, the older Client stays as
+it is, and no second profile is created.
+
 The Client is the owner's normal one, ``serve --config`` without any worker option, started
 through ``Developer.daemon`` of test_loop. The room is opened through the owner's interface of
 that running Client.
@@ -36,6 +41,7 @@ from teamup_client.ipc import call
 from test_loop import (
     Developer,
     available_port,
+    client_is_ready,
     private_data_dir,
     process,
     seed_accounts,
@@ -44,6 +50,7 @@ from test_loop import (
 )
 
 from tests._env import minimal_env, short_socket_dir
+from tests._old_release import RELEASES, client_paths, unpack
 from tests._source import CLIENT_PYTHONPATH
 
 # "Seeing the manager": the five fields step 1 answers, and no other. "permissions" comes with
@@ -77,13 +84,27 @@ def open_room(lab):
     return room
 
 
-def workers_status(config_path: Path) -> dict:
-    """The owner's read-only status, as the command line answers it."""
-    result = subprocess.run(
+def run_workers_status(config_path: Path):
+    """The owner's status command as the command line runs it, whatever it answers."""
+    return subprocess.run(
         [sys.executable, "-m", "teamup_client.main", "workers", "status", "--config", str(config_path)],
         env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=config_path.parent),
         capture_output=True, text=True, timeout=30, check=False,
     )
+
+
+def assert_no_count(result) -> dict:
+    """The command said why it can't answer, and printed no count. Returns what it said."""
+    assert result.returncode != 0, f"the command answered: {result.stdout}"
+    assert "running_turns" not in result.stdout, result.stdout
+    error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+    assert error["message"].strip(), error
+    return error
+
+
+def workers_status(config_path: Path) -> dict:
+    """The owner's read-only status, as the command line answers it."""
+    result = run_workers_status(config_path)
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
     assert set(answer) == STATUS_KEYS, answer
@@ -127,3 +148,26 @@ def test_a_member_leaving_and_joining_keeps_the_same_manager(lab):
         after = workers_status(lab.dev.config_path)
         assert after["manager_id"] == before
         assert after["running_turns"] == 0
+
+
+def test_a_client_that_does_not_answer_gives_no_count(lab):
+    """#1120, "Bounded waits": no Client answers on the profile. The command says so and never
+    prints a count of zero."""
+    assert_no_count(run_workers_status(lab.dev.config_path))
+
+
+def test_an_older_client_that_does_not_know_the_status_gives_no_count(lab, tmp_path):
+    """#1120, "An older Client that is already running": it doesn't know the operation. The
+    command says so and never prints a count of zero; the older Client stays as it is, and no
+    second profile is created."""
+    older = client_paths(unpack(RELEASES["v0.5.3"], tmp_path / "release"))
+    with process(
+        "teamup_client.main", "client/shared/src", ["serve", "--config", str(lab.dev.config_path)],
+        lab.root / "older.log", home=lab.dev.config_path.parent, prepend=older,
+    ) as child:
+        wait_for_start(lambda: client_is_ready(lab.dev.socket_path, child), child)
+        profiles = len(list(lab.root.rglob("client.json")))
+        error = assert_no_count(run_workers_status(lab.dev.config_path))
+        assert "update" in error["message"].lower(), error
+        assert child.poll() is None, "the older Client was stopped"
+        assert len(list(lab.root.rglob("client.json"))) == profiles, "a second profile was created"

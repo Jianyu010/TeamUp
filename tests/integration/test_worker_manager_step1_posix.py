@@ -13,6 +13,10 @@ timer" cannot be seen from outside a Client process, and nothing here asserts th
 Rows 1 and 3 need only a normally started Client and are in test_worker_manager_step1.py; row 4
 is native Windows and is in test_worker_manager_step1_windows.py.
 
+Two cases of #1120 are here as well. "Seeing the manager": a Client with --worker-policy and one
+running turn answers running_turns 1, and 0 again after the turn. "Bounded waits": a Client that
+takes the connection and never answers gives no count of zero.
+
 The harness is the isolated Client and Server of test_worker_client_loss. Its fixture runs a
 Client only around ``workers authorize`` and stops it when that block ends; the test here then
 starts the owner's normal Client, ``serve --config`` without any worker option, and waits for its
@@ -23,13 +27,22 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
-from test_worker_client_loss import client_is_ready, messages, turns, wait_until
+from test_worker_client_loss import (
+    client,
+    client_is_ready,
+    held,
+    messages,
+    turns,
+    wait_until,
+)
 from test_worker_client_loss import lab as _lab_fixture
 
 from tests._env import minimal_env
@@ -65,13 +78,18 @@ def normal_client(lab, name):
                     child.wait(timeout=5)
 
 
-def workers_status(lab) -> dict:
-    """The owner's read-only status, as the command line answers it."""
-    result = subprocess.run(
+def run_workers_status(lab):
+    """The owner's status command as the command line runs it, whatever it answers."""
+    return subprocess.run(
         [sys.executable, "-m", "teamup_client.main", "workers", "status", "--config", lab.dev.config_path],
         env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
         capture_output=True, text=True, timeout=30, check=False,
     )
+
+
+def workers_status(lab) -> dict:
+    """The owner's read-only status, as the command line answers it."""
+    result = run_workers_status(lab)
     assert result.returncode == 0, result.stderr
     answer = json.loads(result.stdout)
     assert set(answer) == STATUS_KEYS, answer
@@ -100,3 +118,45 @@ def test_without_a_permission_the_manager_starts_nothing_and_says_nothing(lab):
         assert not journal.exists(), "the worker journal appeared without a start"
         assert [m["message_id"] for m in messages(lab)] == said_before, "something new was said in the room"
         assert "Traceback" not in log.read_text()
+
+
+def running_processes(lab) -> int:
+    """How many turns the Client's own journal still records a process for."""
+    with closing(sqlite3.connect(str(lab.dev.socket_path) + ".workers.sqlite3")) as db:
+        return db.execute("SELECT COUNT(*) FROM launches WHERE pid IS NOT NULL").fetchone()[0]
+
+
+def test_a_running_turn_is_counted_and_the_count_is_zero_again_after_it(lab):
+    """#1120, "Seeing the manager": a Client with --worker-policy and one running turn answers
+    running_turns 1, and 0 again after the turn."""
+    home = lab.root / "dsh"
+    (home / "hold").write_text("2")  # the first turn stays inside its harness
+    with client(lab, "policy"):
+        lab.create("dsh")
+        held(home)
+        assert running_processes(lab) == 1
+        assert workers_status(lab)["running_turns"] == 1, "a running turn was not counted"
+        (home / "exit").touch()  # the turn ends
+        wait_until(lambda: running_processes(lab) == 0)
+        assert workers_status(lab)["running_turns"] == 0, "an ended turn was counted"
+        assert "Traceback" not in (lab.root / "policy.log").read_text()
+
+
+def test_a_client_that_never_answers_gives_no_count(lab):
+    """#1120, "Bounded waits": a Client that takes the connection and never answers. The command
+    gives up, says so with worker_manager_unavailable, and never prints a count of zero."""
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(lab.dev.socket_path))
+    os.chmod(lab.dev.socket_path, 0o600)  # a socket the Client's callers accept as its own
+    listener.listen(1)
+    try:
+        started = time.monotonic()
+        result = run_workers_status(lab)
+        waited = time.monotonic() - started
+    finally:
+        listener.close()
+    assert result.returncode != 0, f"the command answered: {result.stdout}"
+    assert "running_turns" not in result.stdout, result.stdout
+    error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+    assert error["code"] == "worker_manager_unavailable", error
+    assert waited < 20, f"the command waited {waited:.1f} s"
