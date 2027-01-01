@@ -146,13 +146,13 @@ The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes an
 
 On Linux, `scripts.ci.limited_step` gives the scenario command 2,040 seconds and reserves the last minute for cleanup and reporting. It reaps exited children, including adopted orphans. Only the command’s own exit status or signal determines its result. A timeout returns 124 and adds a `scenarios-step` error naming the limit in the schema-1 nightly part `step.json`. An ordinary exit or signal with successful cleanup adds no rows.
 
-The supervisor reports each failure separately, without paths or command arguments.
+The supervisor names the failed phase in the row title (start, waiting or cleanup), without paths or command arguments. A signal is a command result, so its row title names the signal.
 
-- If supervision setup or launch fails, `scenarios-start` records the failure and the wrapper returns 1. No scenario command started, so the wrapper skips cleanup and leaves the performance output unset.
+- If supervision setup or launch fails, `scenarios-start` records the failure and the wrapper returns 1. Even when no command started, the wrapper checks for remaining children.
 - Once the command starts, the wrapper always attempts cleanup, even if waiting fails. A wait error records `scenarios-wait` and returns 1.
 - Cleanup stops only the wrapper’s descendants, including processes in separate sessions. If it cannot verify that all are gone, `scenarios-cleanup` records why performance was skipped. A successful exit becomes a failure (1). An existing failure code is preserved. If the command died by signal and cleanup failed, a separate `scenarios-step` row names the signal.
 
-Only a successful launch followed by verified cleanup writes `no_children_left=true` to `GITHUB_OUTPUT`. This permits performance even after a nonzero exit, timeout or wait error. Any error row or missing part makes the report red.
+`no_children_left` says only that no process is left. It never says that the scenarios ran or passed. The wrapper writes `no_children_left=true` to `GITHUB_OUTPUT` only after verifying that no children remain. This permits performance even after a start failure, nonzero exit, timeout or wait error. Any error row or missing part makes the report red.
 
 The nightly report attempts to publish the summary and sets the merge freeze when the verdict is red. The report then fails the GitHub Actions run so its conclusion reflects the suite verdict.
 
