@@ -563,7 +563,7 @@ class ClosedByTheQueue:
 def test_a_check_that_cannot_be_repeated_ends_the_turn_with_its_notice(lab, relay, notice):
     """The queue closes a check before the turn as unknown without a retry. The turn ends at
     once, is final first, and the lead gets the usual notice once under the original key. If the
-    queue closes the notice itself too, its attempts end and the next mention is still handled."""
+    queue closes the notice itself too, its attempts end and the next mention is answered."""
     with client(lab, "client", impatient=True):
         dsh, task = ready_worker(lab)
         before = turns(dsh)
@@ -586,18 +586,16 @@ def test_a_check_that_cannot_be_repeated_ends_the_turn_with_its_notice(lab, rela
         else:
             wait_until(lambda: len(closed.seen) == 2, 30)
             assert closed.seen[-1][1][event] == "blocked", "the notice went out before the turn was final"
-            # The attempts end, so the next mention is not left waiting behind them. Its own
-            # turn meets the closed check again and ends like the first one.
+            # The attempts end, so the next mention is not left waiting behind them. Its own turn
+            # acknowledges the Board with a new request (#1068), so it is answered.
             later, = ask(lab, task, "later")
             wait_until(lambda: len(marks(lab, task)) == 2, 30)
-            (later_event,) = set(marks(lab, task)) - {event}
-            wait_until(lambda: marks(lab, task)[later_event] == "blocked", 30)
             wait_until(lambda: key_of(lab, later) in sent(lab, task), 30)
-            assert sent(lab, task)[key_of(lab, later)]["text"] == the_end(task)
+            assert "SECOND" in sent(lab, task)[key_of(lab, later)]["text"]
             assert key_of(lab, message) not in sent(lab, task)
-            assert turns(dsh) == before, "a turn ran"
+            assert turns(dsh) == before + 1, "the ended turn ran after all"
             everything = from_workers(lab)
-            assert sorted(ended(lab, task)) == sorted([key_of(lab, later)]), ended(lab, task)
+            assert ended(lab, task) == {}
         relay.drop = None
         assert_nothing_more(lab, "client", dsh, everything, turns(dsh))
     with client(lab, "again", impatient=True):
