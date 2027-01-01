@@ -1712,6 +1712,8 @@ class BindingManager:
                     session_ref["kind"], self.state_profile,
                     folder,
                 )
+        elif row["state"] == "approved" and folder is not None and not session_ref.get("helper"):
+            self._notices.fill_admission_folder(identity, folder)
         if row is None:
             row = self._notices.add_session(
                 *identity, self._new_credential(), "pending", session_ref["kind"],

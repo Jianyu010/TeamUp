@@ -2186,6 +2186,15 @@ class NoticeStore:
             )
             return self.session(*identity)
 
+    def fill_admission_folder(self, identity, folder):
+        """Only automatic admissions have a row. A state change removes it."""
+        with self._db:
+            self._db.execute(
+                "UPDATE session_admissions SET folder=? "
+                "WHERE harness_instance_id=? AND session_key=? AND folder IS NULL",
+                (folder, *identity),
+            )
+
     def remember_label(self, scope, member_id, profile):
         if isinstance(profile.get("name"), str) and isinstance(profile.get("description"), str):
             with self._db:
