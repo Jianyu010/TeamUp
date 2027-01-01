@@ -118,6 +118,9 @@ def test_a_failed_send_carries_both_flags_as_data_and_says_the_state_in_the_text
     text = result.content[0].text
     assert text.startswith("command_outcome_unknown:")
     assert "State: unknown." in text
+    # Only a Client that gives the message a reference can also answer for its status.
+    advice = "State: unknown. Check teamup_message_status before deciding whether to retry."
+    assert (advice in text) is not older
     for forbidden in ("{", "holds_slot", "can_retry", *flags, REF, "operation_ref", "wake-41", "Private draft"):
         assert forbidden not in text
 
