@@ -1782,6 +1782,13 @@ class BindingManager:
         senders = self._notices.dm_wake_senders(session.scope)
         return _dm_wake_policy(senders) == "all" or sender.lower() in senders
 
+    def worker_actor(self, identity, member):
+        session = self.sessions.get(identity)
+        if session is None or session.member_id != member:
+            raise ClientError("not_found", "Worker binding unavailable")
+        binding = self.binding_snapshot(session)
+        return binding.server_profile, binding.account_id
+
     def wake_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         session = self.sessions.get(identity)
         if (
