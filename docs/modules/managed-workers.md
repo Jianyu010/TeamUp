@@ -1475,6 +1475,19 @@ notice and the controller's failed-launch notice. A pending ordinary answer
 remains an answer. Recovery checks authority again before each attempt and
 ends on refusal without holding the worker or starting another turn.
 
+An explicit withdrawal or expiry of the policy, loss of wake permission,
+membership or task participation, a closed task or a changed lead ends the
+notice permanently. Restoring permission cannot revive it. A failed read,
+timeout, unavailable service, local I/O or database error, or incomplete
+response cannot prove withdrawal. Keep the notice open and retry the same
+checks and operation when available.
+
+On definitive loss of authority the room queue waits for any send in progress
+and closes only the matching notice. The sender, room, full message including
+its key and recipient, operation ID and attempt must still match. A receipt,
+a later attempt or a different answer is left alone. An uncertain outcome
+stays unknown. Closing frees the queue for later messages across restarts.
+
 The message goes out only if the usual checks still allow it: the policy, the
 member and the open task. If they do not, the Client sends nothing, leaves a
 redacted line on stderr and keeps the final state locally. A task that has ended
