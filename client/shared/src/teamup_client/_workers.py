@@ -148,6 +148,7 @@ class Worker:
     epoch: int | None = None
     consent: Consent | None = None
     admitted: bool = False
+    wake_set: bool = False  # Only an answer during this admission confirms the initial grant.
 
 
 class Supervisor:
@@ -1013,15 +1014,21 @@ class Supervisor:
             self._registering.pop(worker.session, None)
         worker.member = member["member_id"]
         await self._check_worker(worker)
-        await self._owner("set_wake", harness_instance_id=self.install_id, session_key=worker.session,
-                          rooms=[self.room], senders=[self._lead(worker)])
-        self.db.execute("UPDATE launches SET member=?, epoch=? WHERE task=?",
-                        (worker.member, worker.epoch, worker.task))
+        saved = self.db.execute(
+            "UPDATE launches SET member=?, epoch=? WHERE task=? AND session=? AND state='queued'",
+            (worker.member, worker.epoch, worker.task, worker.session),
+        )
+        _require(saved.rowcount == 1)
 
     async def _admit(self, worker):
         if worker.epoch is None:
             await self._register(worker)
         await self._check_worker(worker)
+        if not worker.wake_set:
+            # A queued launch may have stopped just after saving the binding.
+            await self._owner("set_wake", harness_instance_id=self.install_id, session_key=worker.session,
+                              rooms=[self.room], senders=[self._lead(worker)])
+            worker.wake_set = True
         task = await self._controller("get_task", room_id=self.room, task_id=worker.task)
         _require(task["task_id"] == worker.task)
         if task["participant_member_ids"] == [worker.member]:
@@ -1437,7 +1444,8 @@ class Supervisor:
             else:
                 return await self._run_checked_turn(worker, event, task, request)
             connected = await self._confirmed(worker)
-            if connected and worker.epoch is not None:
+            # Before the first grant answers, missing permission can be the reason to retry.
+            if connected and (event is not None or worker.wake_set):
                 _require(self._permitted(worker))
             await asyncio.sleep(min(2, MENTION_WAIT_SECONDS - waited))
             if connected:
