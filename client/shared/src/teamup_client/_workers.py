@@ -175,7 +175,10 @@ class Supervisor:
             interrupted = self._stop_leftovers()
             # A queued answer must not overwrite an interrupted turn while its
             # notice is waiting for the Server. Unrelated tasks stay independent.
-            self.recovering = {row[0]: asyncio.Event() for row in interrupted}
+            # A notice retry can also hold a recovery event. It is never proof
+            # that the process record passed the startup check.
+            self.interrupted_tasks = {row[0] for row in interrupted}
+            self.recovering = {task: asyncio.Event() for task in self.interrupted_tasks}
             self._retire_unlinked_marks()
             self.enabled = True
             self._schedule(self._monitor_policy())
@@ -422,9 +425,6 @@ class Supervisor:
             SELECT task, number, kind, session, member, epoch, pid, state FROM launches
             WHERE grant_id=? AND state IN ('active', 'queued')
         """, (self.policy.digest,)).fetchall()
-        # Snapshot with the rows. A notice may settle while we await a
-        # different worker's authority check below.
-        recovering = set(self.recovering)
         temporary = None
         for row in rows:
             worker = Worker(*row[:6])
@@ -439,26 +439,28 @@ class Supervisor:
             # The Client delivers this worker's mentions from the claim on, also when
             # the attempt to take it back does not restore it.
             self.owned.add(worker.session)
-            if row[6] is not None and (row[7] == "queued" or worker.task not in recovering):
-                # The attempt ends here, and the Client still delivers this worker's
-                # mentions: one read identifies the session the claim now covers.
-                with suppress(*_FAILURES):
-                    await self._child(worker, "binding_status")
-                continue  # rejected process record
+            rejected = row[6] is not None and (row[7] == "queued" or worker.task not in self.interrupted_tasks)
             try:
+                if rejected:
+                    # Identify the session even though this process cannot resume.
+                    await self._child(worker, "binding_status")
+                    if worker.member is None:
+                        continue
                 if self.approvals:
                     worker.consent = self.approvals.restore(worker.task, worker.kind)
-                if worker.member is not None:
+                if not rejected and worker.member is not None:
                     await self._check_worker(worker)
-                if row[7] == "active" and worker.task not in self.recovering:
+                if (rejected or row[7] == "active") and worker.task not in self.recovering:
                     pending = self.pending_message((self.install_id, worker.session), worker.member, self.room)
                     self._resume_notice(worker, pending)
+                if rejected:
+                    continue  # Only the notice can resume. Its sender rechecks authority.
             except _FAILURES as exc:
                 if isinstance(exc, ClientError) and exc.code == "unavailable":
                     # A Server that does not answer must not hold up another worker.
                     temporary = temporary or exc
                     continue
-                if row[7] == "queued":
+                if not rejected and row[7] == "queued":
                     self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
                 _log("restore_refused", worker.number, exc)
                 continue
@@ -1165,7 +1167,7 @@ class Supervisor:
                 if reason == "followup_quota":
                     _log("followup_quota", worker.number)
                 return False
-            self._schedule(self._unanswered(worker, event))
+            self._schedule(self._report_unrestored(worker, event))
             return False
         if not self._permitted(worker):
             return False
@@ -1185,6 +1187,12 @@ class Supervisor:
             return row[0] in ("queued", "running", "sent")
         self._schedule(self._reply(worker, event))
         return True
+
+    async def _report_unrestored(self, worker, event):
+        async with self.locks.setdefault(worker.task, asyncio.Lock()):
+            if recovery := self.recovering.get(worker.task):
+                await recovery.wait()
+            await self._unanswered(worker, event)
 
     async def _reply(self, worker, event):
         async with self.locks.setdefault(worker.task, asyncio.Lock()):
