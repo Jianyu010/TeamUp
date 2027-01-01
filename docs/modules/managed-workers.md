@@ -420,6 +420,9 @@ closes its queued and running replies in the same transaction. The task stays
 open and the launch still counts. The Client keeps the session only to mark
 waiting and later mentions `failed`, including after another restart. It never
 starts another turn or sends a separate refusal for those mentions.
+If permission is withdrawn or expires during the first turn, the supervisor
+records the launch as `ended` when it stops the worker and applies the same
+mention rule without sending a Client interruption notice.
 
 **Delivery limit.** A finished answer follows
 [its own rule](#a-finished-answer-is-delivered) and never leads to this notice.
