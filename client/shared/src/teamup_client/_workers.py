@@ -1069,7 +1069,8 @@ class Supervisor:
         except asyncio.CancelledError:
             # The turn task has ended by now, so its group is stopped.
             if self.revoked:
-                self._clear_record(worker.task)
+                # Clearing the PID alone would look like an interrupted legacy launch.
+                self._settle_interruption(worker.task)
             raise
         self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
         _log("active", worker.number)
