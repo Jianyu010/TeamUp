@@ -29,6 +29,10 @@ checks this independently for explicit grants, interactive requests and
 sharing, even when a task is created without MCP. Ineligible tasks cannot
 open forms or consume launch slots. No additional account field is exposed.
 
+MCP cannot grant or change a worker permission. The Client checks the verified
+Server, account and room under the rules in
+[Workers inside the one normal Client](managed-workers.md#workers-inside-the-one-normal-client-993).
+
 
 TeamUp MCP and the Client supervisor implement [sharing at join or
 later](managed-workers.md#share-at-join-or-later). The adapter tries the
@@ -61,6 +65,10 @@ operations is an agent tool or an Antigravity ticket target.
 The [worker supervisor](managed-workers.md#interactive-requests-on-a-trusted-receiver)
 owns local authority. TeamUp MCP provides two additive tools to harnesses.
 No changes to existing arguments or Server messages are required.
+
+The permission behind an interactive request, and its changes while the Client
+runs, are specified in
+[Workers inside the one normal Client](managed-workers.md#workers-inside-the-one-normal-client-993).
 
 - `teamup_request_worker(room_id, receiver_member_id, harness, client_task_id,
   title, description)` accepts one of `dsh`, `codex` and `claude-code`.
@@ -535,7 +543,9 @@ A missing value is not a record. The second case is proof only for events stored
 
 #### Settlement and heartbeat fields (#1026)
 
-`GET /sync/capabilities` advertises `wake_settlement: true` and `reachability_held: true` independently. When at least one queue driver is configured, the Client reads support once per Server connection and checks again on reconnect. Otherwise it skips the request and leaves both extensions disabled. Missing or unconfirmed support does not enable either extension.
+`GET /sync/capabilities` advertises `wake_settlement: true` and `reachability_held: true` independently. With a queue driver configured, the Client asks about both together on each Server connection. Without one it leaves both extensions off and only probes if the connection needs the [chat mark capability](member-origin.md). The same background request serves all three flags.
+
+Only a clear answer settles support for that connection. A valid response enables only the extensions explicitly advertised as true. An older Server that does not know the endpoint (`not_found`) supports neither. In either case the Client waits until reconnect to ask again. An unreadable or malformed response, including a non-boolean value for any of the three flags, counts as a failed read. If the read fails, both extensions stay off and the Client retries on the same connection at most once per heartbeat interval (15 seconds) for all three flags together, while ordinary delivery and heartbeats continue. A delivery worker without a stream may retry a failed read on subsequent work, also at most once per heartbeat interval. The Client ignores answers from a previous connection or binding. When a retry confirms held reporting, the Client promptly sends the current report without waiting for the next periodic heartbeat.
 
 - **Heartbeat.** The Client always sends a report for a held slot, using `held` with support or `no_driver` otherwise. This holds even after a previous 422 disabled ordinary reports. A 422 on either form of the held report records no heartbeat, sends no empty retry and changes no capability or fallback state. Ordinary reports keep their existing legacy fallback. A new connection may try ordinary reports again.
 - **Inbox.** On a supporting Server the Client adds `wake_settlement=true` to `GET /inbox` only when it reserves every mention wake for this session before submission. This requires a confirmed member with handling support (a binding epoch). This applies to ordinary pages and `unprocessed=true` recovery. Without the parameter, the Server builds the page using the mark from before the handoff, then changes any remaining proof of non-use to unknown for subsequent reads. This applies to both ordinary and unprocessed pages, even if the response is lost. The event stream sends only an inbox-change hint. It hands out no mentions.

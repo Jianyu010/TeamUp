@@ -2392,6 +2392,7 @@ def _mark_chat_message(
 ) -> None:
     # Only reached on first insert. A downgrade can leave even a normal
     # member pinned. A later release cannot change where this message came from.
+    # Only explicit zero proves the binding is unpinned. A legacy NULL gets no mark.
     connection.execute(
         """INSERT INTO message_chat_marks (message_id, sender_member_id, binding_epoch)
            SELECT ?, member_id, binding_epoch FROM member_bindings

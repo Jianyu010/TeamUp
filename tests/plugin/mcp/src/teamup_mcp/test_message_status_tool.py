@@ -13,7 +13,6 @@ receipt, credentials or private path, in content or in errors.
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 from teamup_client.ipc import ClientError
@@ -99,10 +98,11 @@ def test_the_tool_returns_the_disposition_and_a_safe_text(monkeypatch):
 
 
 @pytest.mark.parametrize("older", [False, True], ids=["this-client", "older-client"])
-def test_a_failed_send_shows_both_flags_and_keeps_the_reference_out_of_the_text(monkeypatch, older):
-    """The error of ``teamup_send_message`` carries the whole disposition as metadata, and in the
-    text everything but the reference. An older Client reports neither flag nor a reference;
-    each missing flag counts as false (mcp-client-v1.md, "Results")."""
+def test_a_failed_send_carries_both_flags_as_data_and_says_the_state_in_the_text(monkeypatch, older):
+    """The error of ``teamup_send_message`` carries the whole disposition as metadata. The
+    text names the state in words and holds no JSON (room-sync.md, #1102). An older Client
+    reports neither flag nor a reference; each missing flag counts as false (mcp-client-v1.md,
+    "Results")."""
     flags = {"can_withdraw": False, "can_stop_trying": False}
     known = {k: v for k, v in DISPOSITION.items() if k not in {*flags, "operation_ref"}}
     reported = known if older else DISPOSITION
@@ -117,10 +117,36 @@ def test_a_failed_send_shows_both_flags_and_keeps_the_reference_out_of_the_text(
     assert result.meta["disposition"] == reported | flags
     text = result.content[0].text
     assert text.startswith("command_outcome_unknown:")
-    shown, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
-    assert shown == known | flags
-    for forbidden in (REF, "operation_ref", "wake-41", "Private draft"):
+    assert "State: unknown." in text
+    # Only a Client that gives the message a reference can also answer for its status.
+    advice = "State: unknown. Check teamup_message_status before deciding whether to retry."
+    assert (advice in text) is not older
+    for forbidden in ("{", "holds_slot", "can_retry", *flags, REF, "operation_ref", "wake-41", "Private draft"):
         assert forbidden not in text
+
+
+@pytest.mark.parametrize(("code", "state", "reason", "can_retry"), [
+    ("forbidden", "refused", "access_lost", False),
+    ("board_ack_required", "refused", "board_ack_required", True),
+    ("unavailable", "temporary", "unavailable", True),
+    ("command_not_sent", "never_sent", "not_sent", True),
+    ("command_result_unavailable", "confirmed", "confirmed", False),
+])
+def test_only_an_unknown_send_points_to_the_status(monkeypatch, code, state, reason, can_retry):
+    """In every other state the text already says what to do, and a second advice would contradict it.
+    So the text is the same with and without a reference."""
+    texts = []
+    for reference in ({"operation_ref": REF}, {}):
+        disposition = {"state": state, "reason": reason, "holds_slot": False, "can_retry": can_retry,
+                       "can_withdraw": False, "can_stop_trying": False, **reference}
+        adapter(monkeypatch, ClientError(code, "What the Client says.", disposition=disposition))
+        result = asyncio.run(
+            tool("teamup_send_message", {"room_id": ROOM, "client_message_id": "wake-41", "text": "Private draft"}))
+        assert result.isError and result.meta["disposition"] == disposition
+        texts.append(result.content[0].text)
+    assert f"State: {state}." in texts[0]
+    assert "teamup_message_status" not in texts[0]
+    assert texts[0] == texts[1]
 
 
 @pytest.mark.parametrize(

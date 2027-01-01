@@ -148,9 +148,11 @@ def _send_status_error(response, *, member_auth):
     reason = refusal_reason(error.get("reason"))
     if reason == "stale_board_version" and (status != 409 or code != "conflict"):
         reason = None
-    return ClientError(
+    refusal = ClientError(
         code, ERROR_MESSAGES.get(code, "Server rejected the request"), reason=reason
     )
+    refusal.http_status = status
+    return refusal
 
 
 def _status_error(response, *, member_auth):
