@@ -1,0 +1,365 @@
+"""The wake status of a DSH chat is true while its app is away, and no mention is lost (#1039).
+
+The real Server, Client, MCP adapter and wake plugin run here; only the DSH app is a stand-in.
+"""
+
+import asyncio
+import json
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from test_dsh_wake import (
+    DSH_INSTANCE,
+    LEGACY_CONTROLLER,
+    TRACKED_CONTROLLER,
+    bridge_records,
+    running_bridge,
+)
+from test_loop import (
+    Developer,
+    available_port,
+    private_data_dir,
+    process,
+    seed_accounts,
+    tcp_is_ready,
+    tool,
+    trust_room_accounts,
+    wait_for_start,
+)
+from test_wake import (
+    InstallDeveloper,
+    desktop_states,
+    harness_states,
+    register_sender,
+    until,
+)
+
+from tests._env import allow
+
+ROLE = {"name": "DSH reviewer", "description": "Reviews changes in DSH."}
+READY = {"state": "ready", "rooms": None, "blocker": None, "action": None, "poll": None}
+
+
+class App:
+    """The stand-in for one DSH installation, which can stop and start at the same path."""
+
+    def __init__(self, state, controller=TRACKED_CONTROLLER):
+        self.state, self.controller = state, controller
+        self.capture = state.parent / "prompts.jsonl"
+        self._running = None
+
+    def start(self):
+        self.state.unlink(missing_ok=True)  # A killed app leaves it behind, and its successor replaces it.
+        for name in ("complete-turn", "claim-before-edit"):
+            (self.state.parent / name).unlink(missing_ok=True)
+        self._running = running_bridge(self.state, self.controller)
+        self._running.__enter__()
+
+    def stop(self):
+        if self._running is not None:
+            running, self._running = self._running, None
+            running.__exit__(None, None, None)
+
+    def texts(self):
+        """Every text that reached the chat, in order, also from before a restart."""
+        rows = bridge_records(self.capture)
+        if self.controller is TRACKED_CONTROLLER:
+            rows = [row["item"] for row in rows if row["operation"] in ("submit", "edit")]
+        return [row["content"][0]["text"] for row in rows]
+
+    def finish_turn(self):
+        """End the turn of what is queued, if anything is."""
+        ended = [row["operation"] for row in bridge_records(self.capture)]
+        if ended.count("submit") > ended.count("complete"):
+            (self.state.parent / "complete-turn").touch()
+
+    def turns_with(self, text):
+        return sum(
+            text in row["item"]["content"][0]["text"]
+            for row in bridge_records(self.capture) if row["operation"] == "claim"
+        )
+
+    def close_chat(self, closed=True):
+        marker = self.state.parent / "chat-closed"
+        marker.touch() if closed else marker.unlink()
+
+
+@contextmanager
+def running_app(state, controller=TRACKED_CONTROLLER):
+    app = App(state, controller)
+    app.start()
+    try:
+        yield app
+    finally:
+        app.stop()
+
+
+class Chat:
+    """Bob's DSH chat in a room with Alice."""
+
+    def __init__(self, root, settings, *, installed=False):
+        """``installed`` gives the chat an installation and accounts, so that it may reconnect itself."""
+        self.root, self.port, self.installed = root, available_port(), installed
+        self.alice = Developer(root, "alice", self.port)
+        self.bob = (
+            InstallDeveloper(root, "bob", self.port, auto_approve=True)
+            if installed else Developer(root, "bob", self.port)
+        )
+        self.session, self.accounts = str(uuid4()), None
+        self.change(**settings)
+        if installed:
+            self.accounts = seed_accounts(private_data_dir(root) / "server.db", self.alice, self.bob)
+            return
+        config = self.config()
+        config["bindings"][0].update(
+            harness_instance_id=DSH_INSTANCE, session_key=self.session, harness="dsh"
+        )
+        self.bob.config_path.write_text(json.dumps(config))
+
+    def config(self):
+        return json.loads(self.bob.config_path.read_text())
+
+    def change(self, **settings):
+        """Set these keys of the profile; None removes one."""
+        config = {key: value for key, value in (self.config() | settings).items() if value is not None}
+        self.bob.config_path.write_text(json.dumps(config))
+
+    def agent(self):
+        open_agent = self.bob.session if self.installed else self.bob.agent
+        return open_agent({"TEAMUP_DSH_SESSION": self.session})
+
+    async def join(self, agent, sender):
+        _, self.room_id = await register_sender(sender, "DSH status")
+        if self.accounts:
+            await trust_room_accounts(self.port, sender, self.accounts["alice"], self.room_id, "bob")
+        self.member = (await tool(
+            agent, "register", **ROLE,
+        ))["member_id"]
+        await tool(agent, "join_room", room_id=self.room_id)
+        board = await tool(agent, "get_board", room_id=self.room_id)
+        await tool(agent, "ack_board", room_id=self.room_id, version=board["version"])
+
+    async def mention(self, sender, text):
+        return (await tool(
+            sender, "send_message", room_id=self.room_id, client_message_id=str(uuid4()),
+            text=text, mention_member_id=self.member,
+        ))["message_id"]
+
+    async def arrive(self, app, agent, mentions):
+        """These mentions reach the chat, which answers each one and ends its turn.
+
+        Without an answer TeamUp would rightly remind the chat of them once (#1026).
+        """
+        for message, text in mentions.items():
+            await until(lambda text=text: any(text in prompt for prompt in app.texts()), timeout=45)
+            [event] = [row[0] for row in desktop_states(self.bob) if row[1] == message]
+            await tool(
+                agent, "send_message", room_id=self.room_id, client_message_id=f"wake-{event}",
+                wake_event_id=event, text="Done.",
+            )
+
+        def settled():
+            app.finish_turn()
+            states = harness_states(self.bob)
+            return all(states.get(message) == "submitted" for message in mentions)
+
+        await until(settled, timeout=45)
+
+
+@contextmanager
+def server(chat):
+    keys = {} if chat.accounts else {"alice": chat.alice.enrollment_key, "bob": chat.bob.enrollment_key}
+    with process(
+        "teamup_server.main", "server/src",
+        ["--db", private_data_dir(chat.root) / "server.db", "--port", chat.port],
+        chat.root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},
+    ) as child:
+        wait_for_start(lambda: tcp_is_ready(chat.port), child)
+        yield
+
+
+async def readiness(agent):
+    return (await tool(agent, "binding_status"))["wake_readiness"]
+
+
+async def becomes(agent, wanted, timeout=20):
+    """The first readiness that fits, or the last one as the failure."""
+    last = None
+    try:
+        async with asyncio.timeout(allow(timeout)):
+            while not wanted(last := await readiness(agent)):
+                await asyncio.sleep(0.2)
+    except TimeoutError:
+        pytest.fail(f"The wake readiness stayed {last}")
+    return last
+
+
+def run(scenario, limit=150):
+    async def bounded(root):
+        async with asyncio.timeout(allow(limit)):
+            await scenario(root)
+
+    base = None if sys.platform == "win32" else "/tmp"
+    with tempfile.TemporaryDirectory(prefix="tu-dsh-", dir=base) as directory:
+        asyncio.run(bounded(Path(directory)))
+
+
+@contextmanager
+def away(app, how):
+    """Make the state file useless in one way; afterwards the app is there again at the same path."""
+    before = app.state.read_text()
+    if how == "invalid":
+        app.state.write_text('{"version": 1, "lifecycleStatus"')
+    else:
+        app.stop()
+        app.state.unlink(missing_ok=True)
+        if how == "process dead":
+            app.state.write_text(before)
+    yield json.loads(before)["token"]
+    if how == "invalid":
+        app.state.write_text(before)
+    else:
+        app.start()
+
+
+def assert_unavailable(status, app, token):
+    assert status["state"] == "no_driver", status
+    assert status["blocker"] == "driver_unavailable"
+    assert status["action"]
+    assert status["poll"]["interval_seconds"] == 60
+    assert status["poll"]["instruction"]
+    assert token not in json.dumps(status) and str(app.state) not in json.dumps(status)
+
+
+@pytest.mark.parametrize("how", ["file gone", "invalid", "process dead"])
+def test_the_status_follows_the_state_file_and_waiting_mentions_arrive_once(how):
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                before, after = "Before the app went away.", "After all of them."
+                await chat.arrive(app, agent, {await chat.mention(sender, before): before})
+
+                with away(app, how) as token:
+                    # At once, not only after a wake has failed: nothing was sent yet.
+                    assert_unavailable(await readiness(agent), app, token)
+                    texts = ["Waiting, number one.", "Waiting, number two."]
+                    waiting = {await chat.mention(sender, text): text for text in texts}
+                    await until(lambda: {harness_states(chat.bob).get(m) for m in waiting} == {"waiting"})
+                    assert_unavailable(await readiness(agent), app, token)
+
+                # The same Client goes on by itself.
+                assert await readiness(agent) == READY
+                await chat.arrive(app, agent, waiting)
+                await chat.arrive(app, agent, {await chat.mention(sender, after): after})
+                assert await readiness(agent) == READY
+                assert {text: app.turns_with(text) for text in (before, *texts, after)} == dict.fromkeys(
+                    (before, *texts, after), 1
+                )
+        assert token not in chat.bob.log.read_text(errors="replace")
+
+    run(scenario)
+
+
+def test_the_status_of_an_app_without_a_tracked_queue_is_true_too():
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state, LEGACY_CONTROLLER) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                with away(app, "file gone") as token:
+                    assert_unavailable(await readiness(agent), app, token)
+                assert await readiness(agent) == READY
+
+    run(scenario)
+
+
+def test_mentions_during_a_restart_of_the_app_arrive_once():
+    """Nobody asks for the status here, so the delivery can't depend on that."""
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                app.stop()
+                text = "Sent while the app restarts."
+                message = await chat.mention(sender, text)
+                await until(lambda: harness_states(chat.bob).get(message) == "waiting")
+                app.start()
+                await chat.arrive(app, agent, {message: text})
+                after = "Sent afterwards."
+                await chat.arrive(app, agent, {await chat.mention(sender, after): after})
+                assert (app.turns_with(text), app.turns_with(after)) == (1, 1)
+
+    run(scenario)
+
+
+def test_a_chat_the_app_does_not_know_is_never_ready():
+    """The contract names the state and the reason; here it must not say that all is well."""
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                app.close_chat()
+                text = "The app refuses this one."
+                message = await chat.mention(sender, text)
+                await until(lambda: harness_states(chat.bob).get(message) == "waiting")
+                status = await becomes(agent, lambda status: status["state"] != "ready")
+                assert status["blocker"] and status["action"], status
+                assert app.texts() == []
+
+                app.close_chat(False)
+                await chat.arrive(app, agent, {message: text})
+                assert app.turns_with(text) == 1
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("how", ["connect_binding", "register"])
+def test_reconnecting_with_the_same_session_key_writes_the_new_path(how):
+    """The chat kept its key and its member; only the app's files moved."""
+    async def scenario(root):
+        old = root / "dsh" / "teamup-wake.state.json"
+        new = root / "bob" / ".dsh" / "teamup-wake.state.json"  # Where the Client looks by default.
+        chat = Chat(
+            root, {"dsh_state": None, "dsh_state_pinned": str(old), "dsh_pin_migrated": True},
+            installed=how == "connect_binding",
+        )
+        with server(chat), chat.alice.daemon():
+            async with chat.alice.agent() as sender:
+                with chat.bob.daemon():
+                    with running_app(old):
+                        async with chat.agent() as agent:
+                            await chat.join(agent, sender)
+                    with running_app(new) as app:
+                        async with chat.agent() as agent:
+                            if how == "connect_binding":
+                                await tool(agent, "connect_binding", member_id=chat.member)
+                            else:
+                                again = await tool(agent, "register", **ROLE)
+                                assert again["member_id"] == chat.member
+                            assert chat.config()["dsh_state_pinned"] == str(new)
+                            # The running Client keeps its driver, so the status must not promise more.
+                            assert (await readiness(agent))["blocker"] == "driver_unavailable"
+                        app.stop()
+                with running_app(new) as app, chat.bob.daemon():
+                    async with chat.agent() as agent:
+                        assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                        text = "At the new path."
+                        await chat.arrive(app, agent, {await chat.mention(sender, text): text})
+
+    run(scenario)
