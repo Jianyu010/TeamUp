@@ -1,0 +1,143 @@
+# THROWAWAY, never merged: the Linux job of nightly.yml on a commit that is not on main (#1078).
+# Its steps are copied unchanged, without the version step and the raw upload. A file of its own,
+# because cadence.py counts every run of nightly.yml, on any branch, as the night's run.
+# No report job, release, ci-data, freeze or deployment.
+name: Proof · Nightly Linux (throwaway)
+
+on:
+  push:
+    branches: [proof/1078-linux]
+
+concurrency:
+  group: proof-1078-linux
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  suites:
+    name: Proof · Nightly Linux, real steps
+    if: ${{ github.ref == 'refs/heads/proof/1078-linux' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90 # leaves time to report and clean up after step timeouts
+    permissions:
+      contents: read
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: ubuntu-24.04
+      TEAMUP_RESULTS_DIR: results
+      TEAMUP_VERSION: 0.5.4.dev1 # version.py refuses a commit outside main
+    steps:
+      - name: Fetch main (API tarball, no git)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner
+          rm -f "$RUNNER_TEMP/tree.tar.gz"
+      - name: Prepare a disposable scenario directory
+        run: |
+          scenario_dir=$(mktemp -d /tmp/tu-ci-XXXXXX)
+          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
+      - name: Prepare Chromium for the browser scenarios
+        timeout-minutes: 5
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Scenarios (NS)
+        id: scenarios
+        timeout-minutes: 35
+        continue-on-error: true # the report judges the scenario and step results
+        env:
+          TEAMUP_SCENARIOS: nightly
+          TEAMUP_REQUIRE_BROWSER: "1"
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: |
+          set -o pipefail
+          python3 -E -s -m scripts.ci.limited_step --limit 2040 --out results/nightly/step.json -- \
+            uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
+      - name: Performance (NP)
+        if: ${{ steps.scenarios.outputs.stopped == 'true' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json --budget 1680
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          python3 -E -s -m scripts.ci.results merge --suite nightly --out results/nightly/summary.json \
+            results/nightly/scenarios.json results/nightly/perf.json results/nightly/step.json
+          python3 -E -s -m scripts.ci.results status results/nightly/summary.json || true
+      - name: Clean up scenario databases and browser profiles
+        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
+        run: |
+          case "$TEAMUP_SCENARIO_TMPDIR" in
+            /tmp/tu-ci-??????) rm -rf -- "$TEAMUP_SCENARIO_TMPDIR" ;;
+            *) exit 1 ;;
+          esac
+      - name: Judge as the report job does, and keep the results without secrets
+        if: ${{ always() }}
+        env:
+          STOPPED: ${{ steps.scenarios.outputs.stopped }}
+          SCENARIOS: ${{ steps.scenarios.outcome }}
+        run: |
+          python3 -E -s - <<'PY'
+          import json, os, pathlib, re, sys
+          sys.path.insert(0, os.getcwd())
+          from scripts.ci import nightly, results
+
+          def clean(text):
+              # Random passwords and tokens mix upper and lower case; hex secrets are long.
+              text = re.sub(r"(?i)((?:password|secret|bearer|token)['\"]?(?:\s*[:=]\s*|\s+)['\"]?)[^\s'\",}]{16,}",
+                            r"\1[redacted]", text)
+              text = re.sub(r"[A-Za-z0-9_-]{20,}", lambda m: "[redacted]"
+                            if re.search("[a-z]", m[0]) and re.search("[A-Z]", m[0]) else m[0], text)
+              return re.sub(r"\b[0-9a-f]{32,}\b", "[redacted]", text)
+
+          # No deployment lane and no Windows here; the evidence of this job is judged in full.
+          summary = nightly.judge(
+              pathlib.Path("results"), expected_sha=os.environ["TEAMUP_SHA"], deployment_enabled=False,
+              conclusions={"base": "success", "linux-updates": "skipped"})
+          red = results.red(summary)
+          kept, seen = pathlib.Path("kept"), {}
+          kept.mkdir(exist_ok=True)
+          for name in ("scenarios", "step", "perf", "summary"):
+              path = pathlib.Path("results/nightly", name + ".json")
+              if path.exists():
+                  seen[name] = json.loads(path.read_text(encoding="utf-8"))
+                  for row in seen[name]["scenarios"]:
+                      row["detail"] = clean(row.get("detail") or "")
+                  (kept / path.name).write_text(json.dumps(seen[name], indent=1), encoding="utf-8")
+          print("stopped:", os.environ["STOPPED"] or "-", "| scenario step:", os.environ["SCENARIOS"])
+          for name, data in seen.items():
+              rows = data["scenarios"]
+              print(name, {s: sum(row["status"] == s for row in rows) for s in ("pass", "skip", "fail", "error")},
+                    "metrics", len(data["metrics"]), data["started_at"], data["finished_at"])
+          for row in red:
+              print("RED", row["status"], row["id"], row["title"], clean(row.get("detail") or "")[:300])
+          sys.exit(1 if red or len(seen) != 4 or os.environ["STOPPED"] != "true" else 0)
+          PY
+      - name: Keep the cleaned results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-linux-${{ github.run_attempt }}
+          path: kept/
+          retention-days: 14
+          if-no-files-found: error
