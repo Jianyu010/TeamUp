@@ -372,7 +372,7 @@ def test_browser_client_signs_in(client_workspace):
         expect(heading).to_be_hidden()
         room_session(console, local)
 
-        page.locator("#sessions button").click()
+        page.locator("#sessions button[data-session]").click()
         expect(page.get_by_role("button", name=re.compile(r"^Retire (selected )?identity"))).to_have_count(
             0, timeout=1500
         )
@@ -1191,7 +1191,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
                 "**/api/wake-settings", lambda route: wake_requests.append(route)
             )
             page.goto(url, wait_until="domcontentloaded")
-            expect(page.locator("#sessions button")).to_have_count(12)
+            expect(page.locator("#sessions button[data-session]")).to_have_count(12)
             expect(page.locator("#session-pages")).to_have_count(0)
             expect(page.locator("#rooms button")).to_have_count(14)
             sessions = page.locator("#session-scroll")
@@ -1234,7 +1234,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
             expect(selected).to_have_attribute("aria-pressed", "true")
             expect(selected).to_be_in_viewport()
             api.join(members[1], first_room)
-            expect(page.locator("#sessions button").nth(1)).to_have_attribute(
+            expect(page.locator("#sessions button[data-session]").nth(1)).to_have_attribute(
                 "data-session", selected_id, timeout=allow(12000)
             )
             expect(selected).to_be_in_viewport()
@@ -1243,7 +1243,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
             sessions.evaluate("(panel) => { panel.scrollTop = panel.scrollHeight; }")
             page.get_by_role("searchbox", name="Find a session").fill("Reviewer")
             expect(sessions).to_have_js_property("scrollTop", 0)
-            expect(page.locator("#sessions button")).to_have_count(12)
+            expect(page.locator("#sessions button[data-session]")).to_have_count(12)
 
 
 @pytest.mark.scenario("NS-15.17", "Browser approves private retention before room creation")
