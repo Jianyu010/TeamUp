@@ -375,6 +375,20 @@ def gave_up_its_member():
         return code, message, Run(desk)
 
 
+def withheld_credential():
+    """The chat's member credential was made at one Server address, and the Client now points at
+    another: the credential is withheld, and the session starts unbound."""
+    with clients("alice") as (desk,):
+        chat, _ = desk.joins()
+        desk.stop()
+        config = json.loads(desk.dev.config_path.read_text())
+        config["server_url"] = f"http://127.0.0.1:{desk.server_port}"  # the Server itself, not the relay
+        desk.dev.config_path.write_text(json.dumps(config))
+        desk.start()
+        code, message = refused(desk, chat, "list_rooms")
+        return code, message, Run(desk)
+
+
 def displaced_by_another_session():
     with clients("alice") as (desk,):
         first, member = desk.joins()
@@ -522,6 +536,7 @@ ROWS = [
     ("member_of_another_session", "binding_in_use", verbatim(
         NEXT + "call teamup_register. You get an identity of your own."), member_of_another_session),
     ("gave_up_its_member", "binding_unbound", verbatim(NEXT + "call teamup_register."), gave_up_its_member),
+    ("withheld_credential", "binding_unbound", verbatim(NEXT + "call teamup_register."), withheld_credential),
     ("displaced_by_another_session", "binding_displaced", verbatim(
         'Tell the person: "Another session took over this chat\'s TeamUp identity. I\'ve stopped. '
         'Please tell me if you want me to take it back."'), displaced_by_another_session),
@@ -558,6 +573,15 @@ def test_every_row_ends_with_exactly_one_line_in_the_form(name, code, check, pro
     answer, message, run = produce()
     assert answer == code, message
     check(last_line(message), run)
+
+
+def test_a_withheld_credential_names_the_reason_and_ends_with_one_line():
+    """N1: a credential that belongs to another Server address isn't sent to this one. The answer
+    names the reason and the way on, and ends with exactly one line in the form."""
+    code, message, _run = withheld_credential()
+    assert code == "binding_unbound", message
+    assert "another Server address" in message and "server-moved" in message, message
+    assert last_line(message) == NEXT + "call teamup_register.", message
 
 
 # N2: the commands of the lines that have one
