@@ -28,8 +28,9 @@ from teamup_client._config import owner_key, read_config
 from teamup_client.ipc import ClientError, call
 from test_worker_client_loss import kill_client
 from test_worker_client_loss import lab as _lab_fixture
+from test_worker_early_mentions import key_of, settled, stored, unrestored
 from test_worker_early_mentions import limits as _limits_fixture
-from test_worker_early_mentions import settled
+from test_worker_early_mentions import reads as _reads_fixture
 from test_worker_launch_outage import (
     BOARD,
     JOIN_TASK,
@@ -55,6 +56,7 @@ from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 lab = _lab_fixture
+reads = _reads_fixture
 limits = _limits_fixture
 relay = _relay_fixture
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
@@ -191,6 +193,9 @@ def approved_workers(lab, kinds):
         for kind in kinds:
             db.execute("INSERT INTO worker_consents VALUES (?, ?, ?, ?, ?, 'allow')", (
                 str(uuid4()), sha256(lab.policy.read_bytes()).hexdigest(), kind, lab.asker, membership))
+    lab.ask = lambda task, key: peer(
+        "send_message", room_id=room, client_message_id=key, text="follow-up marker",
+        mention_member_id=launched(lab, task)["member"])["message_id"]
     lab.create = lambda kind: peer(
         "create_task", room_id=room, title=f"[ask:{kind}@{lab.leader}] Review",
         description="test task marker", client_task_id=secrets.token_hex(8))
@@ -374,6 +379,29 @@ def test_an_error_that_stays_ends_the_launch_at_the_limit(lab, fault, one, limit
         time.sleep(2)
         assert launched_state(lab, task) == "blocked"
         assert turns(lab.root / "dsh") == 1, "only the probe has run"
+
+
+@pytest.mark.parametrize("times", [1, 6], ids=["once", "for a while"])
+def test_a_question_that_waits_for_its_worker_survives_a_failed_read(lab, fault, one, reads, times):
+    """The Server says nothing about the worker at first, and then the approval can't be read."""
+    with client(lab, "before", impatient=True):
+        task = lab.create("dsh")
+        assert_answered_once(lab, "before", task)
+        wait_until(lambda: reads.lead)
+    with lab.dev.daemon():  # A Client without workers: the question waits for the next one.
+        question = lab.ask(task, "question")
+        wait_until(lambda: question in stored(lab))
+    with unrestored(lab, reads, "after", task):
+        wait_until(lambda: stored(lab)[question] == "waiting")
+        fault.fail(APPROVAL, times=times)
+        wait_until(lambda: fault.seen, 20)
+        reads.lost = lambda: False
+        key = key_of(lab, question)
+        wait_until(lambda: [row for row in messages(lab) if row["client_message_id"] == key], 40)
+        answer, = [row["text"] for row in messages(lab) if row["client_message_id"] == key]
+        assert "SECOND" in answer, answer
+        assert fault.seen == times
+        assert turns(lab.root / "dsh") == 3, "the question ran more than once"
 
 
 def test_an_admitted_worker_stays_active_when_that_is_hard_to_save(lab, relay, fault, one):
