@@ -211,9 +211,13 @@ A leftover shared entry in the DSH profile pins one chat with `TEAMUP_DSH_SESSIO
 
 Without the plugin, or with an old one that only wakes chats, a call reaches the shared entry. `teamup-mcp` then can't know whether the caller is the pinned chat or a new one. On `teamup_register`, `teamup_binding_status`, `teamup_release_binding` and on `member_retired` it adds the **setup sentence**:
 
-`Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, run this once: {client} dsh-setup --config {profile}. Then quit DeepSeek Harness completely and open it again."`
+`Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, please choose Settings → Prepare for Update in TeamUp and wait for it to quit, then run this once: {client} dsh-setup --config {profile}. Then open TeamUp again, quit DeepSeek Harness completely and open it again."`
 
-On `member_retired` the text before it says that the retired identity belongs to the pinned chat and perhaps not to this one. It doesn't suggest a new chat, because a new chat would reach the same pin.
+Only a Client that the Mac app can stop for an update uses the sentence above. For an independently started Client, including native Windows, the last line is:
+
+`Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, please stop the TeamUp Client on this computer, then run this once: {client} dsh-setup --config {profile}. Then start the Client again the way you started it before, quit DeepSeek Harness completely and open it again."`
+
+The [private setup hint](mcp-client-v1.md#unix-socket-protocol) supplies that line when available. On `member_retired` the text before it says that the retired identity belongs to the pinned chat and perhaps not to this one. It doesn't suggest a new chat, because a new chat would reach the same pin.
 
 A chat without any TeamUp tools gets no answer at all, so nothing can be added there. The reason stays in the plugin's log.
 
@@ -221,13 +225,15 @@ A chat without any TeamUp tools gets no answer at all, so nothing can be added t
 
 **One command, run once by the person:** `teamup-client dsh-setup --config PATH`. It serves a fresh setup and an old one. TeamUp changes another app's setup only when the person runs this command. An update of TeamUp doesn't do it silently, but every answer that suffers from the old setup names it with its real path.
 
+Stop the Client first, even when the installation already exists. The command never stops or starts it. It checks that the plugin archive is present and takes the same exclusive lock as the Client before making changes. If the Client is running, it says that nothing changed and asks the person to stop it and run the same command again.
+
 The command does this, in this order:
 
 1. It finds DSH Desktop and its profile, `DSH_HOME` if set, otherwise the usual place. If it finds none, it says so and changes nothing.
 2. It chooses the installation. If this Client already has sessions of DSH chats in an ordinary installation, it takes that one, so that those chats keep their members. Otherwise it takes an ordinary installation named `dsh-local` and creates it if it's missing. A new installation takes effect when the Client starts again, and the command says so.
 3. It writes the connection file `teamup-connection.json` into `DSH_HOME`: `socket_path` and `binding_key`, the form that `TEAMUP_PROFILE` already has. Only the person can read the file. The command prints neither value.
 4. It installs the plugin that comes with this TeamUp version, through DSH's own `plugin add`.
-5. It says what the person still has to do: quit DSH completely and open it again.
+5. It says what the person still has to do: start TeamUp again, then quit DSH completely and open it again.
 
 **The plugin reads that file** when its row names no connection at all. A connection in the row wins. A row with half a connection stays a mistake, as today. A row without a connection and without the file stays a setup for waking only.
 
