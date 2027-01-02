@@ -59,9 +59,9 @@ The reason: an unreadable journal must not lock the person's ordinary chats out,
 
 **Not by joining.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
 
-Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. Today a yes at the terminal answers both, because it also writes the [proof](member-origin.md#the-rules).
+Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. A yes at the terminal for a waiting session writes the [proof](member-origin.md#the-rules), and the member is then enrolled with the kind `normal`. In this candidate that kind makes no message count: the Client puts no mark on a message, so the Server's answer is false ([same-account orders](same-account-orders.md)). The mark comes with a later step.
 
-It matters for few messages. They only count if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it.
+It matters for few messages. They count only if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it. In this candidate no message counts yet, whatever the setting and the app: the Client puts no mark on a message. The mark comes with a later step.
 
 - **Without a yes.** A session that joined by itself gets no proof. Its member has the kind `unknown`, and its messages are information. The person can still confirm single sessions with `teamup-client sessions origin`, as today.
 
@@ -185,7 +185,7 @@ Every answer ends with exactly one line, `Next step: …` or `Tell the person: "
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
 | R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on. Nobody has said yes for Codex | Information. The member's kind is `unknown` | fails, because the chat can't join |
-| R2 | Then the owner confirms it with `sessions origin` | Its next message counts. The earlier one stays information | fails, because the chat can't join |
+| R2 | Then the owner confirms it with `sessions origin` | The member's kind is `normal`. Its next message stays information, and so does the earlier one: this candidate puts no mark on a message, so the Server's answer is false. The mark comes with a later step | fails, because the chat can't join |
 | R3 | A chat joined by itself | It is in no room, and a private room still needs an invitation | fails, because the chat can't join |
 | R4 | The same chat in the list | App, name, the time, "joined by itself", and the folder or that it isn't known | fails |
 | R5 | Two chats joined since the list was last opened | Both are on top and marked **New**; the menu shows 2; after opening it shows none | fails |
