@@ -63,7 +63,7 @@ class _ServerThread:
     def _run(self):
         try:
             asyncio.run(self._serve())
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - raised again in the test thread
             self.error = error
         finally:
             self.started.set()
@@ -172,7 +172,7 @@ def _mock_waits_before(step, tmp_path, monkeypatch):
     def run():
         try:
             result.append(helper(path))
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - raised again on the test thread
             error.append(exc)
 
     thread = threading.Thread(target=run, daemon=True)
