@@ -291,7 +291,9 @@ class Supervisor:
                     try:
                         still_ours = proves(pid, pgid, started)
                     except (ValueError, TypeError, OverflowError, OSError, RecursionError):
-                        still_ours = False
+                        # The proof could not be read. It held a moment earlier, so only its
+                        # answer "no" settles the record.
+                        still_ours = True
                     if still_ours:
                         # The group may still run: its process record, reply link and running mark
                         # stay. No new turn and no notice until a start settles the entry.
@@ -484,6 +486,8 @@ class Supervisor:
             except _FAILURES as exc:
                 if isinstance(exc, ClientError) and exc.code == "unavailable":
                     # A Server that does not answer must not hold up another worker.
+                    # The attempt has no outcome yet, so the row is tried again by itself.
+                    self.unreadable.add(worker.task)
                     temporary = temporary or exc
                     continue
                 if isinstance(exc, sqlite3.Error):
@@ -947,19 +951,13 @@ class Supervisor:
         except _FAILURES as exc:
             if self.active.get(worker.session) is worker:
                 self.active.pop(worker.session)
-            while True:
-                try:
-                    self._clear_record(worker.task)
-                    self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
-                    break
-                except sqlite3.Error as journal:
-                    # The ending is not recorded while the journal can't be written. The launch stays
-                    # queued, and this Client keeps trying to record its ending.
-                    _log("launch_ending_waiting", worker.number, journal)
-                    if not self.enabled:
-                        return
-                    await asyncio.sleep(2)
-            _log("blocked", worker.number, exc)
+
+            def blocked():
+                self._clear_record(worker.task)
+                self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+
+            if await self._ending(worker.number, blocked):
+                _log("blocked", worker.number, exc)
             return
         except asyncio.CancelledError:
             # The turn task has ended by now, so its group is stopped.
@@ -968,6 +966,21 @@ class Supervisor:
             raise
         self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
         _log("active", worker.number)
+
+    async def _ending(self, number, write):
+        """Record an ending in the journal, however long the journal stays locked.
+
+        The launch stays as the journal has it until the write succeeds.
+        """
+        while True:
+            try:
+                write()
+                return True
+            except sqlite3.Error as exc:
+                _log("launch_ending_waiting", number, exc)
+                if not self.enabled:
+                    return False
+                await asyncio.sleep(2)
 
     def _permitted(self, worker):
         return self.enabled and self.wake_allowed(
@@ -1345,16 +1358,9 @@ class Supervisor:
 
     async def _admission_failed(self, worker, error):
         self.active.pop(worker.session, None)
-        while True:
-            try:
-                self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
-                break
-            except sqlite3.Error as journal:
-                # The launch stays queued until its ending can be recorded.
-                _log("launch_ending_waiting", worker.number, journal)
-                if not self.enabled:
-                    return
-                await asyncio.sleep(2)
+        if not await self._ending(worker.number, lambda: self.db.execute(
+                "UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))):
+            return
         reason = ("The Server did not confirm admission in time." if isinstance(error, TimeoutError)
                   else "The unanswered request cannot be repeated.")
         print(json.dumps({"worker_supervisor": "launch_failed", "task_number": worker.number,
@@ -1408,9 +1414,13 @@ class Supervisor:
             return False
 
         if event is None:
-            self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
+            recorded = await self._ending(worker.number, lambda: self.db.execute(
+                "UPDATE launches SET state='active' WHERE task=?", (worker.task,)))
         else:
-            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND event=?", (worker.task, event))
+            recorded = await self._ending(worker.number, lambda: self.db.execute(
+                "UPDATE replies SET state='blocked' WHERE task=? AND event=?", (worker.task, event)))
+        if not recorded:
+            return False
         await self._unanswered(worker, event)
         return False
 
