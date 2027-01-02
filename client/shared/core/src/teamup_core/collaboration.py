@@ -17085,7 +17085,15 @@ class Collaboration:
             self.sweep_child_rooms, self.archive_inactive_rooms,
             self._sweep_room_log, self.sweep_liveness,
         )
-        due = [self._run_sweep(sweep) for sweep in sweeps]
+        due: list[bool] = []
+        for sweep in sweeps:
+            result = self._run_sweep(sweep)
+            if result is None:
+                # The storage closed under this pass (the Server is stopping): the
+                # clean-up is due again at the next start, so end quietly here and
+                # do not start the remaining sweeps (#1175).
+                return any(due)
+            due.append(result)
         # The Server repeats a pass with more work due at once, so checkpoint after
         # the last one, or when a long backlog has postponed it enough.
         more_due = any(due)
@@ -17156,11 +17164,17 @@ class Collaboration:
         return more
 
     @staticmethod
-    def _run_sweep(sweep: Callable[[], bool]) -> bool:
-        """Run one maintenance sweep without letting its failure stop the others."""
+    def _run_sweep(sweep: Callable[[], bool]) -> bool | None:
+        """Run one maintenance sweep without letting its failure stop the others.
+
+        ``None`` means the storage closed under the pass: the Server is stopping,
+        so nothing is logged and ``maintain_rooms`` starts no further sweep.
+        """
         try:
             return sweep()
-        except Exception:
+        except Exception as error:
+            if isinstance(error, CollaborationError) and error.code == "storage_closed":
+                return None
             _LOGGER.exception("The %s maintenance sweep failed", sweep.__name__)
             return False
 
