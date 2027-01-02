@@ -16,9 +16,12 @@ from pathlib import Path
 
 # What a test can name. The first group says nothing about the process, the second says "no".
 UNREADABLE = ("too many open files", "no permission for the process", "no permission for its group",
-              "an empty answer")
+              "an empty answer", "a system that answers in another way")
 DENIED = ("it is gone", "another start time", "another group")
 _LIBPROC = "libproc"
+# "A system that answers in another way": Linux gives a boot ID that is no text, and the library of
+# macOS has no proc_pidinfo. Neither is an OSError by itself.
+_ODD, _BOOT = UNREADABLE[-1], "/proc/sys/kernel/random/boot_id"
 
 
 def hook(group, answer, when, log):
@@ -53,6 +56,10 @@ def replace(group, answer, when, log):
         return when == "first" or os.path.exists(when)
 
     def other_open(file, *args, **kwargs):
+        if str(file) == _BOOT and now(_ODD):
+            note("process")
+            raw = io.BytesIO(b"\xff\xfe\n")
+            return raw if "b" in str((*args, kwargs.get("mode", ""))) else io.TextIOWrapper(raw, "utf-8")
         if str(file) != stat or not now(
                 "too many open files", "no permission for the process", "an empty answer",
                 "it is gone", "another start time"):
@@ -94,9 +101,14 @@ def replace(group, answer, when, log):
 
     class Library:
         def __init__(self, library):
-            self.library, self.proc_pidinfo = library, Info(library)
+            self.library, self.info = library, Info(library)
 
         def __getattr__(self, name):
+            if name == "proc_pidinfo":
+                if now(_ODD):
+                    note("process")
+                    raise AttributeError("symbol not found")
+                return self.info
             return getattr(self.library, name)
 
     def other_library(name, *args, **kwargs):

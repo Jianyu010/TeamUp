@@ -39,6 +39,7 @@ class System:
         self.name = name
         self.stat, self.boot, self.group = stat(), f"{BOOT}\n".encode(), PID
         self.library = None  # the error that loading libproc ends with
+        self.function = True  # whether libproc has proc_pidinfo
         self.seconds, self.size, self.errno = 1700000000, None, 0
 
     def open(self, file, mode="r", *args, **kwargs):
@@ -52,7 +53,7 @@ class System:
             return answer
         if isinstance(answer, Exception):
             raise answer
-        return io.BytesIO(answer) if "b" in mode else io.StringIO(answer.decode())
+        return io.BytesIO(answer) if "b" in mode else io.TextIOWrapper(io.BytesIO(answer), "utf-8")
 
     def getpgid(self, pid):
         assert pid == PID
@@ -67,12 +68,15 @@ class System:
         class Library:
             def proc_pidinfo(_self, pid, flavor, arg, buffer, size):
                 assert (pid, flavor, size) == (PID, 3, 136)
-                ctypes.set_errno(self.errno)
+                if self.errno is not None:
+                    ctypes.set_errno(self.errno)
                 if self.size is None:
                     numbers = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint64))
                     numbers[15], numbers[16] = self.seconds, 25
                 return size if self.size is None else self.size
 
+        if not self.function:
+            return object()
         library = Library()
         library.proc_pidinfo = _Call(library.proc_pidinfo)
         return library
@@ -111,7 +115,7 @@ def asks(monkeypatch):
             patch.setattr(os, "getpgid", system.getpgid, raising=False)
             try:
                 return question(*args)
-            except OSError as exc:
+            except (OSError, ValueError, AttributeError) as exc:  # the caller checks which one
                 return exc
 
     return ask
@@ -139,19 +143,32 @@ def unreadable(name, **answers):
     unreadable("linux", id="boot no permission", boot=PermissionError(errno.EACCES, "Permission denied")),
     unreadable("linux", id="boot missing", boot=FileNotFoundError(errno.ENOENT, "No such file or directory")),
     unreadable("linux", id="boot empty", boot=b"\n"),
+    unreadable("linux", id="boot not text", boot=b"\xff\xfe\n"),
     unreadable("linux", id="group no permission", group=PermissionError(errno.EPERM, "Operation not permitted")),
     unreadable("darwin", id="too many open files", size=0, errno=errno.EMFILE),
     unreadable("darwin", id="no permission", size=0, errno=errno.EPERM),
     unreadable("darwin", id="empty", size=0),
     unreadable("darwin", id="too short", size=64),
     unreadable("darwin", id="no libproc", library=OSError("libproc.dylib: cannot be loaded")),
+    unreadable("darwin", id="no proc_pidinfo", function=False),
     unreadable("darwin", id="group no permission", group=PermissionError(errno.EPERM, "Operation not permitted")),
 ])
 def test_an_answer_that_could_not_be_read_is_no_answer(asks, name, answers):
     system = System(name)
     vars(system).update(answers)
     result = asks(system, keeper.proves, PID, PID, LINUX if name == "linux" else MACOS)
-    assert isinstance(result, OSError), f"a failed read became the answer {result}"
+    assert isinstance(result, OSError), f"a failed read became {result!r}"
+
+
+@pytest.mark.parametrize("size", [0, 64], ids=["empty", "too short"])
+def test_an_earlier_process_that_is_gone_says_nothing_about_this_one(asks, size):
+    """errno keeps its value until a call sets it, and this answer doesn't set it."""
+    system = System("darwin")
+    system.size, system.errno = 0, errno.ESRCH
+    assert asks(system, keeper.proves, PID, PID, MACOS) is False
+    system.size, system.errno = size, None
+    result = asks(system, keeper.proves, PID, PID, MACOS)
+    assert isinstance(result, OSError), f"the old answer became {result!r}"
 
 
 @pytest.mark.parametrize("name,answers", [
@@ -192,12 +209,18 @@ def test_numbers_that_cannot_be_a_proof_need_no_read(asks, numbers, started):
     ("linux", {"stat": b""}),
     ("darwin", {"size": 0, "errno": errno.EPERM}),
     ("darwin", {"library": OSError("libproc.dylib: cannot be loaded")}),
-], ids=["linux-files", "linux-empty", "macos-permission", "macos-no-libproc"])
+    ("linux", {"boot": b"\xff\xfe\n"}),
+    ("darwin", {"function": False}),
+], ids=["linux-files", "linux-empty", "macos-permission", "macos-no-libproc", "linux-boot", "macos-no-function"])
 def test_the_keepers_own_look_at_the_cli_never_raises(asks, name, answers):
-    """``ended`` runs while a turn runs. Only the proof tells a failed read apart (#1139)."""
+    """``ended`` runs while a turn runs, and ``start_time`` is the keeper's report.
+
+    Only the proof tells a failed read apart (#1139).
+    """
     system = System(name)
     vars(system).update(answers)
     assert isinstance(asks(system, keeper.ended, PID), bool)
+    assert asks(system, keeper.start_time, PID) is None
 
 
 _CLI = """
@@ -222,7 +245,8 @@ def own_turn(tmp_path, monkeypatch, mode, record):
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX worker process groups")
 @pytest.mark.parametrize("mode", ["answer", "error"])
-@pytest.mark.parametrize("answer", ["too many open files", "no permission for the process"])
+@pytest.mark.parametrize("answer", [
+    "too many open files", "no permission for the process", "a system that answers in another way"])
 def test_an_unreadable_proof_at_the_end_keeps_the_turns_own_result(tmp_path, monkeypatch, answer, mode):
     log = tmp_path / "answers"
     for owner, name in ((builtins, "open"), (io, "open"), (ctypes, "CDLL"), (os, "getpgid"), (os, "killpg")):
