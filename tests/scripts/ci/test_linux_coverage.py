@@ -14,11 +14,22 @@ import pytest
 from scripts.ci import gate, linux_coverage, unrun_tests
 
 ROOT = Path(__file__).resolve().parents[3]
-UNIT = ("linux-ut-server", "linux-ut-client", "linux-ut-operations", "linux-ut")
+UNIT = ("linux-ut-server", "linux-ut-server-core", "linux-ut-client", "linux-ut-operations", "linux-ut")
 # Minutes each unit job may take. The server job has more because its suite is the longest, and
 # the operations job because its server update tests are; the other two keep the ordinary limit
 # (docs/ci/README.md, "split it rather than raise the limit").
-UNIT_LIMITS = {"linux-ut-server": 30, "linux-ut-client": 15, "linux-ut-operations": 20, "linux-ut": 15}
+UNIT_LIMITS = {
+    "linux-ut-server": 30, "linux-ut-server-core": 20, "linux-ut-client": 15, "linux-ut-operations": 20, "linux-ut": 15,
+}
+# The Server files with a job of their own (task 332). They took 402 of the 1051 seconds.
+SERVER_CORE = {
+    f"tests/server/src/teamup_server/test_{name}.py"
+    for name in (
+        "admin_console", "admin_server_updates", "archived_roster_roles", "child_rooms", "console_server", "contract",
+        "direct_messages", "disabled_account_cleanup", "dm_retention", "event_stream_authorization", "health_check",
+        "health_signs", "held_connection",
+    )
+}
 # Where the unit tests are; the macOS and native Windows directories have their own rules.
 UNIT_TREES = ("tests/server/", "tests/client/shared/", "tests/client/windows-wsl/", "tests/scripts/")
 
@@ -54,6 +65,10 @@ def test_every_unit_test_file_is_in_exactly_one_unit_job():
         "tests/server/src/teamup_server/test_member_new.py",
         "tests/server/src/teamup_server/test_new.py",
         "tests/server/src/teamup_server/new_test.py",
+        # Names like the ones of the fixed list, and the same name in another folder.
+        "tests/server/src/teamup_server/test_health_check_new.py",
+        "tests/server/src/teamup_server/nested/test_health_check.py",
+        "tests/server/src/teamup_server/test_contract_new.py",
         "tests/server/src/teamup_server/new/test_member_new.py",
         "tests/server/new/test_member_new.py",
         "tests/server/test_member_new.py",
@@ -75,6 +90,40 @@ def test_every_unit_test_file_is_in_exactly_one_unit_job():
     ]
     for file in files:
         assert len([job for job, run in runs.items() if run.covers(file)]) == 1, file
+
+
+def test_the_server_core_job_runs_exactly_its_files():
+    """Every split that runs each file once passes the check above, also one that puts them back
+    into the job for all other Server files."""
+    files = {
+        path.relative_to(ROOT).as_posix()
+        for pattern in unrun_tests.PATTERNS[unrun_tests.PYTHON]
+        for path in (ROOT / "tests").rglob(pattern)
+    }
+    assert SERVER_CORE <= files, sorted(SERVER_CORE - files)
+    core, rest = _pytest_run("linux-ut-server-core"), _pytest_run("linux-ut-server")
+    assert {file for file in files if core.covers(file)} == SERVER_CORE
+    assert not {file for file in SERVER_CORE if rest.covers(file)}
+
+
+@pytest.mark.parametrize("breakage", ["back_in_the_remainder", "a_later_file"])
+def test_the_check_of_the_server_core_job_fails_when_its_files_change(breakage, monkeypatch):
+    """Both still run every file exactly once, so only that check can notice."""
+    broken, folder = _jobs(), "tests/server/src/teamup_server"
+    core, rest = "linux-ut-server-core", "linux-ut-server"
+    file, other = f"{folder}/test_contract.py", f"{folder}/test_wal_header.py"
+    option = re.search(rf"--ignore(?:-glob)?=(['\"]?){re.escape(file)}\1", broken[rest])
+    assert option and broken[core].count(file) == 1
+    if breakage == "back_in_the_remainder":
+        broken[rest] = broken[rest].replace(option[0], "")
+        broken[core] = broken[core].replace(file, "")
+    else:
+        broken[rest] = broken[rest].replace(option[0], f"{option[0]} {option[0].replace(file, other)}")
+        broken[core] = broken[core].replace(file, f"{file} {other}")
+    monkeypatch.setitem(globals(), "_jobs", lambda: broken)
+    test_every_unit_test_file_is_in_exactly_one_unit_job()
+    with pytest.raises(AssertionError):
+        test_the_server_core_job_runs_exactly_its_files()
 
 
 def test_the_coverage_job_waits_for_every_job_that_measures_coverage():

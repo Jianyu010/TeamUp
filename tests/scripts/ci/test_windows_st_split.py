@@ -1,6 +1,6 @@
-"""The split of ``3 · Windows ST`` into five jobs that run at once (#1031, #1118, #1129, task 326).
+"""The split of ``3 · Windows ST`` into six jobs that run at once (#1031, #1118, #1129, tasks 326 and 332).
 
-``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``,
+``windows-st-identity`` runs the DSH files of ``tests/integration``, ``windows-st-origins`` the member origin files,
 ``windows-st-chats`` the files about the mark of the owner's own chats, ``windows-st-joining`` the
 files about joining, workers and message controls, ``windows-st-next-step`` the file about the next
 step in every answer, and ``windows-st`` the rest of it and ``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
@@ -23,8 +23,8 @@ from scripts.ci import unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
 REST, IDENTITY, CHATS, JOINING = "windows-st", "windows-st-identity", "windows-st-chats", "windows-st-joining"
-NEXT_STEP = "windows-st-next-step"
-PARTS = (REST, IDENTITY, CHATS, JOINING, NEXT_STEP)
+NEXT_STEP, ORIGINS = "windows-st-next-step", "windows-st-origins"
+PARTS = (REST, IDENTITY, CHATS, JOINING, NEXT_STEP, ORIGINS)
 # What the one job ran before the split, as its command named it.
 BEFORE = ("tests/integration", "tests/plugin/mcp")
 
@@ -84,11 +84,13 @@ def test_every_file_of_the_former_job_is_in_exactly_one_windows_job():
         assert len(found) == 1 and found[0] in PARTS, (file, found)
 
 
-def test_the_identity_job_runs_the_dsh_and_member_origin_files():
-    """They take about half of the time, so the split is worth nothing without them."""
-    for file in sorted(_files()):
-        planned = file.startswith(("tests/integration/test_dsh_", "tests/integration/test_member_origin_"))
-        assert _part(IDENTITY).covers(file) is planned, file
+@pytest.mark.parametrize("name, prefix", [(IDENTITY, "test_dsh_"), (ORIGINS, "test_member_origin_")],
+                         ids=["identity", "origins"])
+def test_the_identity_and_origins_jobs_run_exactly_their_files(name, prefix):
+    """Together they took 16 minutes 45 s of the 20, so neither may take the other's files again (task 332)."""
+    planned = {file for file in _files() if file.startswith(f"tests/integration/{prefix}")}
+    assert len(planned) >= 4, planned
+    assert {file for file in _files() if _part(name).covers(file)} == planned
 
 
 def test_the_chats_job_runs_exactly_the_files_about_the_mark_of_own_chats():
