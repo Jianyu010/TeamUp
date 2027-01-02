@@ -79,6 +79,15 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 
 插件不可用时，可以继续通过同一个 MCP 连接调用 `teamup_notifications` 和 `teamup_mention_status`，手动查看提及消息。
 
+## 检查聊天能否被唤醒
+
+请该聊天中的智能体调用 `teamup_binding_status`，查看 `wake_readiness`。Client 会读取状态文件，并记住尝试唤醒时 DSH 的拒绝结果。查询状态不会向 DSH 发送请求。
+
+- 如果阻塞原因是 `driver_unavailable`，请检查状态文件。文件恢复可用后，等待中的提及即可送达。如果旧版应用不再声明支持 `tracked-queue-v1`，请恢复新版插件，或重启 TeamUp Client 以选用旧版驱动。如果路径有误，请重新连接绑定并重启 Client。
+- 如果 DSH 拒绝连接后显示 `no_driver`，请重启 DSH Desktop。如果 DSH 找不到该聊天，请在同一个应用中重新打开它，再为同一个聊天重新连接绑定或注册。
+
+等待期间，如果返回了 `poll` 指令，请按指令轮询。再次发送提及前，请先查看状态。
+
 ## 确认两个聊天是两个成员
 
 打开第二个聊天，用同样的方式批准，并请两个智能体分别调用 `teamup_binding_status`。两个回答里的 `session.session_key` 各不相同，`bound_member.member_id` 也各不相同。`teamup-client sessions --config PATH` 会为每个聊天列出一个会话，`harness` 为 `dsh`。发给某个聊天成员的消息会唤醒该聊天。
