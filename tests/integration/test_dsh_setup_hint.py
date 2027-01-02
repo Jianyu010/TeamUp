@@ -101,12 +101,13 @@ def last_line(text):
     return lines[-1]
 
 
-# joining.md, "DSH" (Loop Lab msg-75483): the order the person has to follow is part of the
-# sentence. TeamUp has to be stopped before the command runs, and started again before DSH reopens.
+# joining.md, "DSH", word for word: the order the person has to follow is part of the sentence.
+# TeamUp has to be stopped before the command runs, and started again before DSH reopens. Only
+# Settings → Prepare for Update ends the Client of the Mac app, so that is what its sentence says.
 WITH_THE_APP = (
     'Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, '
-    'please quit TeamUp completely, then run this once: {command}. Then open TeamUp again, quit DeepSeek Harness '
-    'completely and open it again."'
+    'please choose Settings → Prepare for Update in TeamUp and wait for it to quit, then run this once: {command}. '
+    'Then open TeamUp again, quit DeepSeek Harness completely and open it again."'
 )
 WITHOUT_THE_APP = (
     'Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, '

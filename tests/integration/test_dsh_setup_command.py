@@ -6,11 +6,11 @@ and says what is left to do. Everything that can refuse comes before the first c
 the step and leaves what was there before working, and a second run ends in the same state.
 
 The tests call ``teamup_client._dsh_setup.setup`` with a throwaway profile, a throwaway ``DSH_HOME`` and a stand-in
-for DSH's command. ``PATH`` holds nothing but a trap, and the place to look is passed in, so the real DSH of this
-computer can never be started. That the stand-in stands in for the real ``dsh plugin add`` is the one thing these
-tests don't prove; the trial with the real DSH is separate.
-
-The cases are POSIX only: the stand-in is a script with a shebang, which native Windows cannot run.
+for DSH's command. The stand-in lies in a folder whose name contains a space, as the real place has, and is a
+``.cmd`` on Windows that starts Python with the recording script, as the real ``dsh.cmd`` starts the app's own
+command. ``PATH`` holds nothing but a trap, and the place to look is passed in, so the real DSH of this computer can
+never be started. That the stand-in stands in for the real ``dsh plugin add`` is the one thing these tests don't
+prove; the trial with the real DSH is separate.
 """
 
 from __future__ import annotations
@@ -38,16 +38,27 @@ from test_loop import (
 from test_member_origin_approval import configure, install
 
 posix_only = pytest.mark.skipif(
-    os.name != "posix",
-    reason="the stand-in for DSH's command is a script with a shebang, which native Windows cannot run",
+    os.name != "posix", reason="this stop makes the DSH home unwritable with chmod, which native Windows has not"
 )
 
-STAND_IN = """#!{python}
-import json, os, sys
+RECORDER = """import json, os, sys
 with open({log!r}, "a", encoding="utf-8") as stream:
-    stream.write(json.dumps({{"argv": sys.argv[1:], "path": sys.argv[0], "dsh_home": os.environ.get("DSH_HOME")}}) + "\\n")
+    stream.write(json.dumps({{"argv": sys.argv[2:], "path": sys.argv[1], "dsh_home": os.environ.get("DSH_HOME")}}) + "\\n")
 sys.exit(int(os.environ.get("STAND_IN_EXIT", "0")))
 """
+
+# joining.md, "Setting up DSH": how the refusal reads on a Mac and on the other systems.
+REFUSAL_RUNNING = (
+    "Step 2: TeamUp is still running. Nothing was changed. In the TeamUp app choose Settings → Prepare for "
+    "Update and wait for it to quit. If you started the Client yourself, stop it there. Then run the same "
+    "command again."
+    if sys.platform == "darwin"
+    else "Step 2: TeamUp is still running. Nothing was changed. Stop the Client and run the same command again."
+)
+REFUSAL_STATIC = (
+    "Step 2: The pinned chat uses a fixed binding and will get a new TeamUp identity. "
+    "Setup cancelled. Nothing was changed."
+)
 
 
 def command():
@@ -58,10 +69,12 @@ def command():
 
 
 def shared_entry(chat):
-    """A ``cordis.patch.yml`` with the shared MCP entry that pins one chat, as an old setup has it."""
+    """The shared MCP entry that pins one chat, as an old setup has it in ``cordis.patch.yml``: a
+    list of entries, each with an id, a name and a config."""
     return (
-        "mcpServers:\n"
-        "  teamup:\n"
+        "- id: teamup\n"
+        "  name: teamup\n"
+        "  config:\n"
         "    command: /usr/bin/python3\n"
         "    args: ['-m', 'teamup_mcp.main']\n"
         "    env:\n"
@@ -71,10 +84,22 @@ def shared_entry(chat):
     )
 
 
+def stand_in_path(tmp_path):
+    """Where the stand-in lies: a folder with a space in its name, as the real place has."""
+    return tmp_path / "DeepSeek Harness" / "bin" / ("dsh.cmd" if os.name == "nt" else "dsh")
+
+
 def write_stand_in(path, log):
-    path.parent.mkdir(exist_ok=True)
-    path.write_text(STAND_IN.format(python=sys.executable, log=str(log)), encoding="utf-8")
-    path.chmod(0o755)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    recorder = path.parent / "recorder.py"
+    recorder.write_text(RECORDER.format(log=str(log)), encoding="utf-8")
+    if os.name == "nt":
+        path.write_text(
+            f'@echo off\r\n"{sys.executable}" "{recorder}" "%~f0" %*\r\nexit /b %ERRORLEVEL%\r\n', encoding="utf-8"
+        )
+    else:
+        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{recorder}" "$0" "$@"\n', encoding="utf-8")
+        path.chmod(0o755)
     return path
 
 
@@ -92,7 +117,7 @@ def rig(socket_dir, tmp_path, monkeypatch, *, patch=None):
     archive = tmp_path / "teamup-dsh-plugin.zip"
     archive.write_bytes(b"PK\x03\x04 the plugin archive of this test")
     calls = tmp_path / "calls.jsonl"
-    cli = write_stand_in(tmp_path / "stand-in-dsh", calls)
+    cli = write_stand_in(stand_in_path(tmp_path), calls)
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))  # nothing on PATH can be a DSH of this computer
@@ -141,10 +166,19 @@ def dsh_local(rig):
     return [item for item in config["installs"] if item["harness_instance_id"] == "dsh-local"]
 
 
-@posix_only
+def static_pin(rig, chat):
+    """The profile gets a fixed binding for the pinned chat, as an old setup with a pin has it."""
+    config = json.loads(rig.profile.read_text(encoding="utf-8"))
+    config["bindings"].append({
+        "harness_instance_id": "dsh", "session_key": chat, "harness": "dsh",
+        "binding_key": secrets.token_urlsafe(32), "member_token": secrets.token_urlsafe(32),
+    })
+    rig.profile.write_text(json.dumps(config), encoding="utf-8")
+
+
 def test_a_running_client_makes_the_command_refuse_and_change_nothing(socket_dir, tmp_path, monkeypatch):
-    """TeamUp is still running: the command says so, names the way on, and leaves the profile, the
-    connection file and the plugin alone."""
+    """TeamUp is still running: the command says so in the words of joining.md, names the way on,
+    and leaves the profile, the connection file and the plugin alone."""
     setup = command()
     with rig(socket_dir, tmp_path, monkeypatch, patch=shared_entry(str(uuid4()))) as r:
         with running_client(r):
@@ -152,15 +186,11 @@ def test_a_running_client_makes_the_command_refuse_and_change_nothing(socket_dir
             with pytest.raises(ConfigError) as error:
                 setup(r.profile, r.archive, bundled=r.cli)
             assert state(r) == before, "the refusal changed something"
-        assert str(error.value) == (
-            "Step 2: TeamUp is still running. Nothing was changed. "
-            "Stop the Client and run the same command again."
-        )
+        assert str(error.value) == REFUSAL_RUNNING
         assert not (r.home / "teamup-connection.json").exists()
         assert calls_of(r) == [], "the plugin was touched"
 
 
-@posix_only
 def test_the_same_command_succeeds_after_the_client_is_stopped(socket_dir, tmp_path, monkeypatch, capsys):
     """After the Client is stopped the same command goes through: the connection file names the
     socket and the key of the chosen installation, the plugin is added once, the person's entries
@@ -184,14 +214,13 @@ def test_the_same_command_succeeds_after_the_client_is_stopped(socket_dir, tmp_p
         assert "The new dsh-local installation takes effect when the Client starts again." in printed
 
 
-@posix_only
 def test_the_stand_in_is_called_and_nothing_else(socket_dir, tmp_path, monkeypatch):
     """The place to look is passed in, and PATH holds one trap that records if it is ever started.
     The stand-in is called once, with the plugin archive; the trap is not called."""
     setup = command()
     with rig(socket_dir, tmp_path, monkeypatch, patch=shared_entry(str(uuid4()))) as r:
         trap_log = tmp_path / "trap.jsonl"
-        trap = write_stand_in(tmp_path / "trap-bin" / "dsh", trap_log)
+        trap = write_stand_in(tmp_path / "trap-bin" / ("dsh.cmd" if os.name == "nt" else "dsh"), trap_log)
         monkeypatch.setenv("PATH", str(trap.parent))
         setup(r.profile, r.archive, bundled=r.cli)
         assert [call["path"] for call in calls_of(r)] == [str(r.cli)]
@@ -201,19 +230,17 @@ def test_the_stand_in_is_called_and_nothing_else(socket_dir, tmp_path, monkeypat
         assert not trap_log.exists(), "a command from PATH was started"
 
 
-@posix_only
 def test_a_missing_bundled_command_is_looked_up_on_the_path(socket_dir, tmp_path, monkeypatch):
     """Without the bundled place the command takes ``dsh`` from PATH, and still only that one."""
     setup = command()
     with rig(socket_dir, tmp_path, monkeypatch, patch=shared_entry(str(uuid4()))) as r:
-        on_path = write_stand_in(tmp_path / "bin" / "dsh", r.calls_path)
+        on_path = write_stand_in(tmp_path / "bin" / ("dsh.cmd" if os.name == "nt" else "dsh"), r.calls_path)
         monkeypatch.setenv("PATH", str(on_path.parent))
         setup(r.profile, r.archive, bundled=tmp_path / "no-such-place" / "dsh")
         assert [call["path"] for call in calls_of(r)] == [str(on_path)]
         assert connection_of(r)["socket_path"] == str(r.dev.socket_path)
 
 
-@posix_only
 def test_a_second_run_ends_in_the_same_state(socket_dir, tmp_path, monkeypatch):
     """D6: running it again changes nothing: the same profile, the same connection file, the same
     entries, and no second installation."""
@@ -227,18 +254,23 @@ def test_a_second_run_ends_in_the_same_state(socket_dir, tmp_path, monkeypatch):
         assert connection_of(r)["binding_key"] == dsh_local(r)[0]["binding_key"]
 
 
-@posix_only
 def test_the_command_never_changes_the_persons_entries(socket_dir, tmp_path, monkeypatch):
-    """D8: ``cordis.patch.yml`` is the person's file. The command reads it and leaves every byte."""
+    """D8: ``cordis.patch.yml`` is the person's file. The command reads it and leaves every byte,
+    also next to another entry the person has there."""
     setup = command()
-    text = shared_entry(str(uuid4())) + "  teamup-old:\n    command: /usr/bin/python3\n    args: ['-m', 'teamup_mcp.main']\n"
+    text = shared_entry(str(uuid4())) + (
+        "- id: teamup-old\n"
+        "  name: teamup-old\n"
+        "  config:\n"
+        "    command: /usr/bin/python3\n"
+        "    args: ['-m', 'teamup_mcp.main']\n"
+    )
     with rig(socket_dir, tmp_path, monkeypatch, patch=text) as r:
         before = r.patch_path.read_bytes()
         setup(r.profile, r.archive, bundled=r.cli)
         assert r.patch_path.read_bytes() == before
 
 
-@posix_only
 def test_the_connection_file_is_private_and_no_value_is_printed(socket_dir, tmp_path, monkeypatch, capsys):
     """D10: only the person can read the connection file, and neither the socket path nor the key
     shows in anything the command printed."""
@@ -257,7 +289,6 @@ def test_the_connection_file_is_private_and_no_value_is_printed(socket_dir, tmp_
         )
 
 
-@posix_only
 def test_a_missing_plugin_archive_refuses_before_any_change(socket_dir, tmp_path, monkeypatch):
     """The archive is looked for before anything is written: the refusal names it, and the profile
     has no new installation."""
@@ -272,17 +303,49 @@ def test_a_missing_plugin_archive_refuses_before_any_change(socket_dir, tmp_path
         assert dsh_local(r) == []
 
 
-def static_pin(rig, chat):
-    """The profile gets a fixed binding for the pinned chat, as an old setup with a pin has it."""
-    config = json.loads(rig.profile.read_text(encoding="utf-8"))
-    config["bindings"].append({
-        "harness_instance_id": "dsh", "session_key": chat, "harness": "dsh",
-        "binding_key": secrets.token_urlsafe(32), "member_token": secrets.token_urlsafe(32),
-    })
-    rig.profile.write_text(json.dumps(config), encoding="utf-8")
+class _Answer:
+    """A terminal that answers the command's question with one line."""
+
+    def __init__(self, line):
+        self.line = line
+
+    def isatty(self):
+        return True
+
+    def readline(self):
+        return self.line
 
 
-@posix_only
+@pytest.mark.parametrize(
+    "answer, goes_on", [("y\n", True), ("n\n", False), ("\n", False)], ids=["y", "n", "an empty line"]
+)
+def test_the_question_about_a_fixed_binding_at_a_terminal(
+    socket_dir, tmp_path, monkeypatch, capsys, answer, goes_on
+):
+    """A fixed binding behind the pin would get a new identity, so the command asks at a terminal.
+    "y" goes on; "n" and an empty line leave everything as it was."""
+    setup = command()
+    chat = str(uuid4())
+    with rig(socket_dir, tmp_path, monkeypatch, patch=shared_entry(chat)) as r:
+        static_pin(r, chat)
+        before = state(r)
+        monkeypatch.setattr(sys, "stdin", _Answer(answer))
+        if goes_on:
+            setup(r.profile, r.archive, bundled=r.cli)
+            assert connection_of(r)["socket_path"] == str(r.dev.socket_path)
+            assert [call["argv"] for call in calls_of(r)] == [
+                ["plugin", "--profile", "desktop", "add", str(r.archive.absolute())]
+            ]
+            assert "Continue? [y/N]" in capsys.readouterr().err
+        else:
+            with pytest.raises(ConfigError) as error:
+                setup(r.profile, r.archive, bundled=r.cli)
+            assert str(error.value) == REFUSAL_STATIC
+            assert state(r) == before
+            assert calls_of(r) == []
+            assert "Continue? [y/N]" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "stop, step, runs_again",
     [
@@ -290,7 +353,7 @@ def static_pin(rig, chat):
         ("no DSH command", "Step 1:", True),
         ("a running Client", "Step 2:", True),
         ("a fixed binding behind the pin, and no terminal", "Step 2:", False),
-        ("a DSH home that cannot be written", "step 3:", True),
+        pytest.param("a DSH home that cannot be written", "step 3:", True, marks=posix_only),
         ("a plugin add that fails", "step 4:", True),
     ],
 )
