@@ -1126,7 +1126,10 @@ class Supervisor:
                     reachable = await self._reachable(worker)
                     probe = time.monotonic() + 2
             try:
-                await asyncio.wait_for(wake.wait(), 0.5)
+                if wake.is_set():
+                    await asyncio.sleep(0.5)  # A set event returns at once; pause instead of spinning.
+                else:
+                    await asyncio.wait_for(wake.wait(), 0.5)
             except TimeoutError:
                 pass
             if not protected and reachable:
