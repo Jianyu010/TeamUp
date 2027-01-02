@@ -1367,7 +1367,8 @@ def test_a_direct_grant_tells_the_lead_whatever_an_older_consent_was(lab, scope)
 # reply link and its running mark all stay, the worker takes no new turn and the lead hears nothing.
 # The next start tries again, and the start that settles the record sends the one notice. Neither
 # the end of the Client nor a withdrawn policy clears such a record. The case of an older record,
-# without the three IDs, is test_a_group_that_could_not_be_stopped_keeps_its_record.
+# without the three IDs, is test_a_group_that_could_not_be_stopped_keeps_its_record. A process proof
+# that can't be read is in test_worker_local_read_error.py.
 
 # The stop goes through and is reported as failed: the system says that the group is gone, or only
 # the process proof shows it afterwards.
@@ -1501,31 +1502,6 @@ def test_a_group_that_is_gone_after_the_failed_stop_is_settled_in_the_same_start
         following = ask(lab, task, "two")
         wait_until(lambda: f"wake-{following}" in sent(lab, task))
         assert turns(dsh) == 4
-
-
-# The stop fails, and then the process proof can't be read either.
-_NO_PROOF = _REFUSE_STOP + """
-import teamup_harnesses.workers as workers
-_proves = workers.run_turn.proves
-def proves(pid, pgid, started):
-    if pgid == {pgid} and proves.asked:
-        raise OSError(24, "Too many open files")
-    proves.asked = pgid == {pgid}
-    return _proves(pid, pgid, started)
-proves.asked = False
-workers.run_turn.proves = proves
-"""
-
-
-def test_a_proof_that_cannot_be_read_after_the_failed_stop_keeps_the_record(lab, monkeypatch):  # noqa: F811
-    task, event, record = leave_a_group(lab, "later")
-    with monkeypatch.context() as patch:
-        patch.setattr(sys.modules[__name__], "_REFUSE_STOP", _NO_PROOF)
-        with client(lab, "after", refuse_stop=record["pgid"]):
-            assert_failed_start(lab, "after", task, event, record)
-    with client(lab, "again"):
-        assert_gone(lab.root / "dsh")
-        assert_one_notice(lab, task, event)
 
 
 @pytest.mark.parametrize("turn", ["first", "later", "later, and a question waits"])
