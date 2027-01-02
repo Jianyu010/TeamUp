@@ -17,6 +17,7 @@ read end of the pipe that carries the Client's "go". GO_FD is the read end of
 the pipe that carries it to the gate.
 """
 
+import errno
 import os
 import select
 import signal
@@ -29,29 +30,72 @@ _ISOLATED = ["-P"] if sys.version_info >= (3, 11) else []
 
 
 def _info(pid):
-    """The system's record of a process, or None when it has none."""
+    """The system's record of a process on macOS, or None when it has none.
+
+    Raises OSError when the system could not be read: no library, no
+    permission, too many open files, or an answer that is empty or has
+    another size.
+    """
     try:
         import ctypes
+    except ImportError as error:  # without it the system's record cannot be read at all
+        raise OSError(errno.ENOSYS, "ctypes is not available") from error
 
-        class _Info(ctypes.Structure):
-            _fields_ = [
-                ("head", ctypes.c_uint32 * 12),
-                ("comm", ctypes.c_char * 16),
-                ("name", ctypes.c_char * 32),
-                ("counts", ctypes.c_uint32 * 5),
-                ("nice", ctypes.c_int32),
-                ("sec", ctypes.c_uint64),
-                ("usec", ctypes.c_uint64),
-            ]
+    class _Info(ctypes.Structure):
+        _fields_ = [
+            ("head", ctypes.c_uint32 * 12),
+            ("comm", ctypes.c_char * 16),
+            ("name", ctypes.c_char * 32),
+            ("counts", ctypes.c_uint32 * 5),
+            ("nice", ctypes.c_int32),
+            ("sec", ctypes.c_uint64),
+            ("usec", ctypes.c_uint64),
+        ]
 
-        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-        info = _Info()
-        size = ctypes.sizeof(info)
-        if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size:
-            return info
-    except Exception:  # noqa: BLE001 - a system without libproc answers None
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = _Info()
+    size = ctypes.sizeof(info)
+    if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) != size:
+        code = ctypes.get_errno()
+        if code == errno.ESRCH:
+            return None  # the system says the process does not exist
+        raise OSError(code, f"proc_pidinfo could not read process {pid}")
+    return info
+
+
+def _boot():
+    """The identity of this boot, as Linux reports it.
+
+    Raises OSError when it could not be read, also when the answer is empty.
+    """
+    with open("/proc/sys/kernel/random/boot_id") as handle:
+        boot = handle.read().strip()
+    if not boot:
+        raise OSError(errno.EIO, "the boot ID is empty")
+    return boot
+
+
+def _start_time(pid, boot=None):
+    """The start time of a process as the system reports it.
+
+    None when the system says the process does not exist, OSError when the
+    system could not be read. ``boot`` is this boot's identity when the
+    caller has it already.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                fields = handle.read().rsplit(b")", 1)[1].split()
+            ticks = fields[19].decode()
+        except (FileNotFoundError, ProcessLookupError):
+            return None  # the system says the process does not exist
+        except (IndexError, ValueError) as error:
+            raise OSError(errno.EIO, f"could not read the process file of {pid}") from error
+        return f"linux:{_boot() if boot is None else boot}:{ticks}"
+    info = _info(pid)
+    if info is None:
         return None
-    return None
+    return f"macos:{info.sec}.{info.usec}"
 
 
 def start_time(pid):
@@ -59,39 +103,56 @@ def start_time(pid):
 
     macOS reports an absolute time. Linux counts from the boot, so the identity
     of the boot is part of the answer and it cannot repeat after a reboot.
+    None when the process does not exist, and when the system could not be
+    read: the keeper's report says "None" for both, and only the proof tells
+    them apart.
     """
     try:
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            fields = handle.read().rsplit(b")", 1)[1].split()
-        with open("/proc/sys/kernel/random/boot_id") as handle:
-            return f"linux:{handle.read().strip()}:{fields[19].decode()}"
-    except (OSError, IndexError):
-        pass
-    info = _info(pid)
-    if info is None:
+        return _start_time(pid)
+    except OSError:
         return None
-    return f"macos:{info.sec}.{info.usec}"
 
 
 def ended(pid):
-    """Whether the process has ended, without reaping it. A stopped one has not."""
+    """Whether the process has ended, without reaping it. A stopped one has not.
+
+    It never raises: a read that fails says "ended" here. Only the proof
+    tells a failed read apart (#1139).
+    """
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             return handle.read().rsplit(b")", 1)[1].split()[0] == b"Z"
     except (OSError, IndexError):
         pass
-    return _info(pid) is None
+    try:
+        return _info(pid) is None
+    except OSError:
+        return True
 
 
 def proves(pid, pgid, started):
-    """Whether the recorded number still leads the recorded group with the recorded start time."""
-    if pid != pgid or pid <= 1 or not started or started == "None":
+    """Whether the recorded number still leads the recorded group with the recorded start time.
+
+    False only where the system itself says so: the recorded numbers cannot
+    be a proof at all, the process or its group does not exist any more, or
+    the process has another start time, another boot or another group.
+    OSError when the system could not be read: that is no answer, and the
+    caller stops nothing.
+    """
+    if pid != pgid or pid <= 1 or not isinstance(started, str) or not started or started == "None":
         return False
-    if start_time(pid) != started:
+    boot = None
+    if sys.platform.startswith("linux") and started.startswith("linux:"):
+        # The boot is compared first: after a reboot nothing can be ours,
+        # whatever the process file says.
+        boot = _boot()
+        if boot != started.split(":", 2)[1]:
+            return False
+    if _start_time(pid, boot) != started:
         return False
     try:
         return os.getpgid(pid) == pgid
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         return False
 
 
