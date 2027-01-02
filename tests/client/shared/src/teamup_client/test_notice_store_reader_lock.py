@@ -47,8 +47,8 @@ READS = {
         lambda store: store.sessions(),
     ),
     "retired_sessions": (
-        ["INSERT INTO retired_sessions VALUES "
-         f"('{SERVER}', 'retired', 'chat', '{SCOPE}', {DAMAGED}, 'member', 'A role')"],
+        [(f"INSERT INTO retired_sessions VALUES "
+          f"('{SERVER}', 'retired', 'chat', '{SCOPE}', {DAMAGED}, 'member', 'A role')")],
         lambda store: store.retired_sessions(SERVER),
     ),
     "page": (
