@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 from test_labels import _job_names
 from test_linux_st_workers_split import (
+    CHATS,
     IDENTITY,
     ROOTS,
     SYSTEM,
@@ -104,7 +105,7 @@ def _all_parts() -> list[str]:
 
 def _checked_by_coverage() -> list[str]:
     """The parts whose results the coverage job checks itself (docs/ci/contract.md, "Split
-    jobs"). For the two system jobs the gate alone does it: each is a required check."""
+    jobs"). For ``linux-st`` and ``linux-st-identity`` the gate alone does it: each is a required check."""
     return [name for name in _all_parts() if name not in (SYSTEM, IDENTITY)]
 
 
@@ -241,8 +242,8 @@ def test_pytest_itself_collects_every_server_test_in_exactly_one_job():
 # ---- the Linux system and worker tests --------------------------------------------------------
 
 
-def test_the_two_system_jobs_do_not_wait_for_each_other():
-    for name in (SYSTEM, IDENTITY):
+def test_the_system_jobs_do_not_wait_for_each_other():
+    for name in (SYSTEM, IDENTITY, CHATS):
         assert not set(_needs(_jobs()[name])) & set(split_jobs(_jobs())), name
 
 

@@ -1,7 +1,7 @@
-"""The split of ``3 · Windows ST`` into three jobs that run at once (#1031, task 331).
+"""The split of ``3 · Windows ST`` into four jobs that run at once (#1031, #1118, task 331).
 
 ``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``,
-``windows-st-joining`` the joining, message control and worker files, and ``windows-st`` the rest
+``windows-st-joining`` the joining, message control and worker files, ``windows-st-chats`` the files about the mark of the owner's own chats, and ``windows-st`` the rest
 of it and ``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
 in exactly one of them, whichever it is.
 """
@@ -21,8 +21,8 @@ from test_system_jobs import ROOT, _expanded, _jobs, _key, _needs, _problems
 from scripts.ci import unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
-REST, IDENTITY, JOINING = "windows-st", "windows-st-identity", "windows-st-joining"
-PARTS = (REST, IDENTITY, JOINING)
+REST, IDENTITY, JOINING, CHATS = "windows-st", "windows-st-identity", "windows-st-joining", "windows-st-chats"
+PARTS = (REST, IDENTITY, JOINING, CHATS)
 # What the one job ran before the split, as its command named it.
 BEFORE = ("tests/integration", "tests/plugin/mcp")
 
@@ -41,12 +41,15 @@ def _files() -> set[str]:
 NEW = {
     "tests/integration/test_new.py", "tests/integration/new_test.py", "tests/integration/new/test_new.py",
     "tests/integration/test_dsh.py", "tests/integration/test_member_new.py",
-    *(f"tests/integration/{name}{end}" for name in ("test_dsh_new", "test_member_origin_new")
+    *(f"tests/integration/{name}{end}" for name in ("test_dsh_new", "test_member_origin_new", "test_own_chat_mark_new")
       for end in (".py", "/test_new.py", "/new_test.py", "/new/test_new.py", "/test_dsh_new.py")),
     "tests/integration/new/test_dsh_new.py", "tests/integration/new/test_member_origin_new.py",
     "tests/integration/new/test_dsh_new/test_new.py", "tests/plugin/mcp/test_new.py",
     "tests/plugin/mcp/new/test_new.py", "tests/plugin/mcp/test_dsh_new.py",
     "tests/plugin/mcp/test_member_origin_new/test_new.py",
+    # Names like the ones the chats job takes, and the same name in other folders.
+    "tests/integration/test_own_chat_new.py", "tests/integration/new/test_own_chat_mark.py",
+    "tests/integration/new/test_own_chat_mark_new/test_new.py", "tests/plugin/mcp/test_own_chat_mark.py",
 }
 
 
@@ -86,6 +89,13 @@ def test_the_joining_job_runs_exactly_the_joining_message_control_and_worker_fil
     planned = {file for file in _files() if file.startswith(groups)}
     assert all(any(file.startswith(group) for file in planned) for group in groups), planned
     assert {file for file in _files() if _part(JOINING).covers(file)} == planned
+
+
+def test_the_chats_job_runs_exactly_the_files_about_the_mark_of_own_chats():
+    """They take 12 to 13 minutes, more than the other files leave free in their job (#1118)."""
+    planned = {file for file in _files() if file.startswith("tests/integration/test_own_chat_mark")}
+    assert len(planned) >= 3, planned
+    assert {file for file in _files() if _part(CHATS).covers(file)} == planned
 
 
 def test_the_jobs_run_nothing_that_the_former_job_did_not_run():
@@ -160,18 +170,22 @@ def test_a_listed_exclusion_in_any_file_runs_in_the_job_that_leaves_it_out():
 def test_the_jobs_run_at_once():
     for name in PARTS:
         _part(name)
-        assert not set(_needs(_jobs()[name])) & set(PARTS), f"{name} waits for the other part"
+        assert not set(_needs(_jobs()[name])) & set(PARTS), f"{name} waits for another part"
+
+
+# The chat tests of both platforms are in the summary (#1118).
+SUMMARIZED = (*PARTS, "linux-st-chats")
 
 
 def test_the_summary_job_needs_every_part_and_is_green_when_every_job_passed():
-    assert set(PARTS) <= set(_needs(_jobs()["system-test-results"]))
+    assert set(SUMMARIZED) <= set(_needs(_jobs()["system-test-results"]))
     assert _problems({}) == []
 
 
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", None],
                          ids=["failed", "cancelled", "skipped", "missing"])
-@pytest.mark.parametrize("name", PARTS)
+@pytest.mark.parametrize("name", SUMMARIZED)
 def test_the_summary_job_is_red_when_a_part_did_not_pass(name, result, event):
     """A skipped or missing check has no verdict of its own, so an earlier pass would stand in for it."""
     label = _key(_jobs()["system-test-results"], "name")

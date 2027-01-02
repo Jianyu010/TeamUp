@@ -1,8 +1,8 @@
-"""The split of ``3 · Linux ST`` into two system jobs and the worker jobs (#992, #1045, #1052, #1143, #1151).
+"""The split of ``3 · Linux ST`` into three system jobs and the worker jobs (#992, #1045, #1052, #1118, #1143, #1151).
 
 The worker jobs run exactly ``tests/integration/test_worker_*.py``. ``3 · Linux ST · Identity``
-names its files, and ``3 · Linux ST`` runs everything else under both roots, so a new file
-always has a job. Since #1045 several worker jobs share those files: fixed ones
+names its files, ``3 · Linux ST · Chats`` takes ``tests/integration/test_own_chat_mark*``, and
+``3 · Linux ST`` runs everything else under both roots, so a new file always has a job. Since #1045 several worker jobs share those files: fixed ones
 name their files, the last one takes what the shell's GLOBIGNORE leaves of the glob. Every job
 writes its own outcomes file, every one of these jobs is a required check, and the comparisons that
 read outcomes must read every file. Each check here is derived from the workflow's own
@@ -28,6 +28,8 @@ from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 ROOT = Path(__file__).resolve().parents[3]
 SYSTEM = "linux-st"
 IDENTITY = "linux-st-identity"
+CHATS = "linux-st-chats"
+CHAT_FILES = "tests/integration/test_own_chat_mark"  # And whatever follows.
 NOTICES = "linux-st-workers-notices"
 NOTICE_FILES = tuple(
     f"tests/integration/test_worker_{name}.py"
@@ -52,7 +54,7 @@ NEW = {
     "tests/integration/test_worker_first_turn_permission_new.py",
     "tests/integration/test_worker_locked_journal_new.py",
     "tests/integration/test_worker_open_notice_new.py",
-    # Files of the two system jobs: a new name, names like the ones the identity job takes,
+    # Files of the three system jobs: a new name, names like the ones the identity job takes,
     # the same name in another folder, and the second root.
     "tests/integration/test_new.py",
     "tests/integration/test_dsh_new.py",
@@ -62,6 +64,12 @@ NEW = {
     "tests/integration/nested/test_wake.py",
     "tests/plugin/mcp/test_new.py",
     "tests/plugin/mcp/test_wake.py",
+    # Names like the ones the chats job takes, and the same name in another folder and root.
+    "tests/integration/test_own_chat_mark_new.py",
+    "tests/integration/test_own_chat_mark_new/test_new.py",
+    "tests/integration/test_own_chat_new.py",
+    "tests/integration/nested/test_own_chat_mark.py",
+    "tests/plugin/mcp/test_own_chat_mark.py",
 }
 
 
@@ -125,11 +133,12 @@ def worker_jobs(jobs_: dict[str, str]) -> list[str]:
 
 
 def split_jobs(jobs_: dict[str, str]) -> list[str]:
-    """Every job of the split: both system jobs and all worker jobs."""
+    """Every job of the split: the system jobs and all worker jobs."""
     workers = worker_jobs(jobs_)
     assert len(workers) >= 2, workers
     assert IDENTITY in jobs_, "the identity tests have no job of their own"
-    return [SYSTEM, IDENTITY, *workers]
+    assert CHATS in jobs_, "the chat tests have no job of their own"
+    return [SYSTEM, IDENTITY, CHATS, *workers]
 
 
 def test_every_system_test_file_runs_in_exactly_one_job():
@@ -148,9 +157,19 @@ def test_every_system_test_file_runs_in_exactly_one_job():
         elif len(ran) > 1:
             twice.append(file)
         else:
-            assert (ran[0] in (SYSTEM, IDENTITY)) is (not is_worker(file)), file
+            assert (ran[0] in (SYSTEM, IDENTITY, CHATS)) is (not is_worker(file)), file
     assert not missing, f"in no job: {missing}"
     assert not twice, f"in several jobs: {twice}"
+
+
+def test_the_chats_job_runs_exactly_the_files_about_the_mark_of_own_chats():
+    """Every split that runs each file once passes the check above, also one that puts them back
+    into the job that had no room for them (#1118)."""
+    planned = {file for file in {*test_files(), *NEW} if file.startswith(CHAT_FILES)}
+    assert len(planned & set(test_files())) >= 3, planned
+    job = jobs()[CHATS]
+    command, ignored = pytest_command(job), tuple(shell_ignored(job))
+    assert {file for file in {*test_files(), *NEW} if covers(command, file, ignored)} == planned
 
 
 def worker_files_of(label: str) -> set[str]:
@@ -396,6 +415,34 @@ def test_the_identity_split_checks_fail_when_the_workflow_is_broken(breakage, mo
     if breakage.startswith("typing_error"):
         with pytest.raises(AssertionError, match="nothing is named"):
             test_every_path_and_exclusion_of_these_jobs_names_an_existing_file()
+
+
+@pytest.mark.parametrize("breakage", ["no_job", "in_both", "in_none", "one_left_behind"])
+def test_the_chats_split_checks_fail_when_the_workflow_is_broken(breakage, monkeypatch):
+    """The wrong splits of #1118. The last one still runs every file exactly once."""
+    real = jobs()
+    exclusion = f"--ignore-glob='{CHAT_FILES}*'"
+    path = f" {CHAT_FILES}*"
+    assert real[SYSTEM].count(exclusion) == 1 and real[CHATS].count(path) == 1
+    broken = dict(real)
+    if breakage == "no_job":
+        del broken[CHATS]
+    elif breakage == "in_both":
+        broken[SYSTEM] = broken[SYSTEM].replace(exclusion, "")
+    elif breakage == "in_none":
+        broken[CHATS] = broken[CHATS].replace(path, " tests/integration/test_own_chat_nothing*")
+    else:
+        broken[SYSTEM] = broken[SYSTEM].replace(exclusion, f"--ignore-glob='{CHAT_FILES}_*'")
+        broken[CHATS] = broken[CHATS].replace(path, f" {CHAT_FILES}_*")
+    monkeypatch.setitem(globals(), "jobs", lambda: broken)
+    if breakage == "one_left_behind":
+        test_every_system_test_file_runs_in_exactly_one_job()
+        with pytest.raises(AssertionError):
+            test_the_chats_job_runs_exactly_the_files_about_the_mark_of_own_chats()
+        return
+    message = {"no_job": "no job of their own", "in_both": "in several jobs", "in_none": "in no job"}
+    with pytest.raises(AssertionError, match=message[breakage]):
+        test_every_system_test_file_runs_in_exactly_one_job()
 
 
 @pytest.mark.parametrize("file", ["early_mentions", "finished_answer"])
