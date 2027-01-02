@@ -8,10 +8,15 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises';
 
 import { apply } from '../../../../../client/shared/harnesses/dsh-wake-plugin/index.js';
+
+// The plugin looks for its connection file there, and must never find one of this computer.
+const HOME = mkdtempSync(join(tmpdir(), 'dsh-startup-home-'));
+process.env.DSH_HOME = HOME;
+after(() => rmSync(HOME, { recursive: true, force: true }));
 
 const CHAT = 'session-aaaaaaaa-0000-4000-8000-00000000000a';
 const CLOSED = 'session-bbbbbbbb-0000-4000-8000-00000000000b';
