@@ -356,7 +356,7 @@ def test_the_local_full_check_runs_the_linux_job_paths():
     ]
     workers = sorted(name for name in jobs if name.startswith("linux-st-workers"))
     assert len(workers) >= 2, workers
-    for local, runs in ((unit, of(*units)), (system, of("linux-st", "linux-st-identity", "linux-st-chats", *workers))):
+    for local, runs in ((unit, of(*units)), (system, of("linux-st", "linux-st-identity", "linux-st-chats", "linux-st-messages-joining", *workers))):
         here = {file for file in files if local.covers(file)}
         assert here == {file for file in files if any(run.covers(file) for run in runs)}
         assert here
