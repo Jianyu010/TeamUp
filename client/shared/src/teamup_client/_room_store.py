@@ -64,6 +64,7 @@ class StoredCommand:
     state: str = "never_sent"
     reason: str | None = None
     refusal_code: str | None = None
+    chat_mark: str | None = None
 
     @property
     def board_recovery(self) -> bool:
@@ -129,6 +130,11 @@ def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
                 record TEXT NOT NULL,
                 PRIMARY KEY (scope, collection, entity_id)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS direct_send_marks (
+                key_hash TEXT PRIMARY KEY,
+                chat_mark TEXT,
+                uncertain INTEGER NOT NULL DEFAULT 0
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS room_commands (
                 operation_id TEXT PRIMARY KEY,
                 actor TEXT NOT NULL,
@@ -163,6 +169,9 @@ def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
             for column in ("state", "reason", "refusal_code"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE room_commands ADD COLUMN {column} TEXT")
+            for name, kind in (("chat_mark", "TEXT"), ("mark_attempt", "INTEGER")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE room_commands ADD COLUMN {name} {kind}")
             _upgrade_message_details(db, columns)
             db.execute("""
                 UPDATE room_commands SET state = CASE
@@ -273,14 +282,15 @@ class RoomStore:
         row = self._db.execute(
             f"""
             SELECT operation_id, room_id, generation, membership_id, intent,
-                request, attempts, blocked, receipt, request_fingerprint, state, COALESCE(reason, rejection), COALESCE(refusal_code, rejection)
+                request, attempts, blocked, receipt, request_fingerprint, state, COALESCE(reason, rejection), COALESCE(refusal_code, rejection),
+                CASE WHEN mark_attempt = attempts THEN chat_mark END
             FROM room_commands WHERE {where}
             """,
             params,
         ).fetchone()
         if row is None:
             return None
-        operation_id, room_id, generation, membership_id, intent, request, attempts, blocked, receipt, fingerprint, state, reason, refusal = row
+        operation_id, room_id, generation, membership_id, intent, request, attempts, blocked, receipt, fingerprint, state, reason, refusal, chat_mark = row
         if request is not None and sha256(request.encode()).hexdigest() != fingerprint:
             raise ValueError("Stored room command does not match its fingerprint")
         return StoredCommand(
@@ -289,7 +299,7 @@ class RoomStore:
             json.loads(receipt) if receipt is not None else None,
             "confirmed" if receipt else "refused" if refusal or state == "refused" or (blocked and not attempts)
             else "unknown" if attempts else "temporary" if state == "temporary" else "never_sent",
-            reason or ("legacy_unclassified" if blocked else None), refusal,
+            reason or ("legacy_unclassified" if blocked else None), refusal, chat_mark,
         )
 
     def message_groups(
@@ -344,6 +354,36 @@ class RoomStore:
                 if current is None or row["operation_id"] == current:
                     yield row, current is not None
 
+    @staticmethod
+    def direct_key(profile: str, member: str, path: str, key: str) -> str:
+        identity = json.dumps([profile, member, path.lower(), key], separators=(",", ":"))
+        return sha256(identity.encode()).hexdigest()
+
+    def claim_direct_send(self, key: str, mark: str | None, *, allow_new: bool) -> tuple[bool, bool]:
+        """Remember a direct send's initial decision without storing private text."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT chat_mark, uncertain FROM direct_send_marks WHERE key_hash=?", (key,)
+            ).fetchone()
+            if row is None:
+                if not allow_new:
+                    mark = None
+                self._db.execute(
+                    "INSERT INTO direct_send_marks VALUES (?, ?, 1)", (key, mark)
+                )
+                return mark is not None, False
+            keep = mark is not None and row[0] == mark
+            self._db.execute(
+                "UPDATE direct_send_marks SET chat_mark=?, uncertain=1 WHERE key_hash=?",
+                (mark if keep else None, key),
+            )
+            return keep, bool(row[1])
+
+    def confirm_direct_send(self, key: str) -> None:
+        with self._db:
+            self._db.execute("UPDATE direct_send_marks SET uncertain=0 WHERE key_hash=?", (key,))
+
     def stage_command(
         self,
         scope: CommandScope,
@@ -357,10 +397,12 @@ class RoomStore:
         dispatching: bool = False,
         predecessor: str | None = None,
         origin: MessageOrigin | None = None,
+        chat_mark: str | None = None,
     ) -> StoredCommand | None:
         """Record a new command, with its first dispatch marker if ``dispatching``.
 
-        The returned command describes the state before that dispatch.
+        The returned command carries the state and reason of the row that was written. Its
+        attempt count is the one before that first dispatch marker.
         """
         request = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
         operation_id = body["operation_id"]
@@ -378,14 +420,22 @@ class RoomStore:
             # fingerprint for status after the original request is erased.
             message = body["kind"] == "send_message"
             key = body.get("parameters", {}).get("client_message_id") if message else None
+            if not isinstance(key, str) or not key or (draft and draft.chat_mark != chat_mark):
+                chat_mark = None
+            elif chat_mark:
+                # A previous send on the direct route was not this command.
+                # Do not transfer its proof or upgrade an unmarked message.
+                direct = self.direct_key(scope.server_profile, scope.member_id, f"/rooms/{scope.room_id}/messages", key)
+                if self._db.execute("SELECT 1 FROM direct_send_marks WHERE key_hash=?", (direct,)).fetchone():
+                    chat_mark = None
             inserted = self._db.execute(
                 """
                 INSERT OR IGNORE INTO room_commands (
                     operation_id, actor, room_id, generation, membership_id, kind,
                     retry_key, intent, request_fingerprint, request, blocked, attempts, state, reason,
                     origin_binding, binding_epoch, incarnation, predecessor, message_key_hash,
-                    operation_ref, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    operation_ref, chat_mark, mark_attempt, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                           CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)
                 """,
                 (
@@ -398,7 +448,7 @@ class RoomStore:
                     origin.binding if origin else None, origin.epoch if origin else None,
                     origin.incarnation if origin else None, predecessor if message else None,
                     sha256(json.dumps(key).encode()).hexdigest() if key else None,
-                    uuid4().hex if message else None, message,
+                    uuid4().hex if message else None, chat_mark, int(dispatching) if chat_mark else None, message,
                 ),
             )
             if inserted.rowcount == 1 and body["kind"] == "acknowledge_board" and retry_key is None:
@@ -424,6 +474,8 @@ class RoomStore:
         return StoredCommand(
             operation_id, scope.room_id, generation, membership_id, intent,
             None if blocked else json.loads(request), 0, blocked, None,
+            "refused" if blocked else "unknown" if dispatching else "never_sent",
+            "membership_changed" if blocked else None, chat_mark=chat_mark,
         )
 
     def rollback_command_dispatch(self, operation_id: str) -> bool:
@@ -431,7 +483,8 @@ class RoomStore:
         with self._db:
             updated = self._db.execute(
                 """
-                UPDATE room_commands SET attempts = 0, automatic_attempted = 0, state = 'never_sent', reason = NULL
+                UPDATE room_commands SET attempts = 0, automatic_attempted = 0, state = 'never_sent', reason = NULL,
+                    chat_mark = CASE WHEN mark_attempt = attempts THEN chat_mark END, mark_attempt = 0
                 WHERE operation_id = ? AND attempts = 1 AND receipt IS NULL
                     AND rejection IS NULL AND blocked = 0
                 """,
@@ -439,19 +492,35 @@ class RoomStore:
             )
         return updated.rowcount == 1
 
-    def mark_command_dispatch(self, command: StoredCommand, *, automatic: bool = False, recover: bool = False) -> bool:
+    def clear_command_mark(self, command: StoredCommand) -> bool:
+        """Durably drop the mark before attempting to claim the fallback."""
+        with self._db:
+            return self._db.execute(
+                """UPDATE room_commands SET chat_mark=NULL, mark_attempt=NULL
+                   WHERE operation_id=? AND attempts=? AND mark_attempt=attempts
+                     AND chat_mark IS NOT NULL AND blocked=0 AND receipt IS NULL AND rejection IS NULL""",
+                (command.operation_id, command.attempts),
+            ).rowcount == 1
+
+    def mark_command_dispatch(
+        self, command: StoredCommand, *, automatic: bool = False, recover: bool = False,
+        chat_mark: str | None = None,
+    ) -> bool:
         with self._db:
             updated = self._db.execute(
                 """
                 UPDATE room_commands SET attempts = attempts + 1, state = 'unknown',
+                    chat_mark = ?, mark_attempt = CASE WHEN ? IS NOT NULL THEN attempts + 1 END,
                     reason = CASE WHEN blocked THEN reason END,
                     automatic_attempted = MAX(automatic_attempted, ?)
                 WHERE operation_id = ? AND attempts = ?
                     AND (blocked = 0 OR (? AND reason = 'board_changed' AND request IS NOT NULL))
                     AND rejection IS NULL AND receipt IS NULL
                     AND (NOT ? OR automatic_attempted = 0)
+                    AND (? IS NULL OR (mark_attempt = attempts AND chat_mark = ?))
                 """,
-                (automatic, command.operation_id, command.attempts, recover and not automatic, automatic),
+                (chat_mark, chat_mark, automatic, command.operation_id, command.attempts,
+                 recover and not automatic, automatic, chat_mark, chat_mark),
             )
         return updated.rowcount == 1
 

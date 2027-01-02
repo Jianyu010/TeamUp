@@ -4,7 +4,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Protocol
@@ -14,7 +14,7 @@ from weakref import WeakValueDictionary
 from . import _hidden_rooms
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_store import CommandScope, MessageOrigin, RoomStore, StoredCommand
-from ._upstream import Request, unavailable
+from ._upstream import Request, outcome_unknown, unavailable
 from .ipc import ClientError, command_disposition
 
 KINDS = {
@@ -362,19 +362,98 @@ def _message_status(row: sqlite3.Row, current: bool) -> dict:
     return value
 
 
+@dataclass
+class _MarkSupport:
+    offered: bool = False
+    version: int = 0
+
+    def initial_answer(self, offered: bool) -> None:
+        # A room preflight or marked rejection may have superseded the probe.
+        if self.version == 0:
+            self.observe(offered)
+
+    def observe(self, offered: bool) -> None:
+        self.version += 1
+        self.offered = offered
+
+
+def _mark_refused(error: ClientError) -> bool:
+    return error.http_status == 422 and error.code == "invalid_request"
+
+
 class RoomCommands[ActiveBinding: Binding]:
     def __init__(
         self,
         store: RoomStore,
         request: Request,
         binding_current: Callable[[ActiveBinding], bool],
+        may_mark: Callable[[ActiveBinding], bool] | None = None,
     ):
         self._store = store
         self._request = request
         self._binding_current = binding_current
+        self._may_mark = may_mark
+        self._marks: dict[str, _MarkSupport] = {}
         self._queues: WeakValueDictionary[CommandScope, asyncio.Lock] = (
             WeakValueDictionary()
         )
+
+    @asynccontextmanager
+    async def watch_marks(self, binding: ActiveBinding):
+        """Subscribe to this connection’s shared probe only for eligible chats."""
+        if not self._may_mark or not self._may_mark(binding):
+            yield
+            return
+        support = self._marks[binding.token] = _MarkSupport()
+        try:
+            yield support.initial_answer
+        finally:
+            if self._marks.get(binding.token) is support:
+                del self._marks[binding.token]
+
+    def _chat_mark(self, binding: ActiveBinding) -> str | None:
+        support = self._marks.get(binding.token)
+        if not support or not support.offered or not self._may_mark or not self._may_mark(binding):
+            return None
+        incarnation = getattr(binding, "incarnation", None)
+        session = getattr(binding, "session_id", None)
+        epoch = getattr(binding, "binding_epoch", None)
+        if not incarnation or not session or not is_integer(epoch, 1):
+            return None
+        return _fingerprint([binding.server_profile, binding.account_id, binding.member_id,
+                             session, epoch, incarnation])
+
+    def _forget_support(self, binding: ActiveBinding) -> None:
+        if support := self._marks.get(binding.token):
+            support.observe(False)
+
+    async def send_direct(self, binding: ActiveBinding, path: str, body: dict) -> dict:
+        """Send on the original direct route. Persist only the decision, never the text."""
+        self._check_binding(binding)
+        key = self._store.direct_key(binding.server_profile, binding.member_id, path, body["client_message_id"])
+        proof = self._chat_mark(binding)
+        # Only an identical request can reuse a decision after a lost reply.
+        mark = _fingerprint([proof, body]) if proof else None
+        marked, uncertain = self._store.claim_direct_send(key, mark, allow_new=getattr(binding, "own_chat", False))
+        try:
+            result = await self._request(
+                "POST", path, binding.token, body={**body, "from_own_chat": True} if marked else body,
+            )
+        except ClientError as error:
+            if not marked or not _mark_refused(error):
+                raise
+            self._forget_support(binding)
+            self._store.claim_direct_send(key, None, allow_new=False)
+            self._check_binding(binding)
+            try:
+                result = await self._request("POST", path, binding.token, body=body)
+            except ClientError:
+                if uncertain:
+                    raise outcome_unknown() from None
+                raise
+        with suppress(sqlite3.Error):
+            self._store.confirm_direct_send(key)
+        return result
 
     @staticmethod
     def supports(method: str) -> bool:
@@ -703,7 +782,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise _pending()
             return None
         membership = Membership(None, 0)
-        marked = False
+        claimed = False
         if scope.room_id:
             try:
                 membership = await self._membership(binding, scope.room_id, generation)
@@ -798,8 +877,9 @@ class RoomCommands[ActiveBinding: Binding]:
                 scope, generation, membership.identifier, retry_key, intent, body,
                 dispatching=True, predecessor=draft.operation_id if draft else None,
                 origin=_message_origin(binding) if kind == "send_message" else None,
+                chat_mark=self._chat_mark(binding) if kind == "send_message" and getattr(binding, "own_chat", False) else None,
             )
-            marked = True
+            claimed = True
             if command is None:
                 winner = self._store.find_command(scope, kind, retry_key, intent)
                 if winner is not None:
@@ -811,7 +891,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if receipt is None:
             try:
                 receipt = await self._dispatch(
-                    binding, command, ephemeral_token=ephemeral_token, marked=marked,
+                    binding, command, ephemeral_token=ephemeral_token, claimed=claimed,
                     unoffered=unoffered, board_verified=board_verified,
                 )
             except ClientError as error:
@@ -902,12 +982,16 @@ class RoomCommands[ActiveBinding: Binding]:
         return result
 
     async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list, bool, bool]:
+        support = self._marks.get(binding.token)
+        version = support.version if support else None
         try:
             result = await self._read(binding, "/sync/capabilities")
         except ClientError as exc:
             if exc.code != "not_found":
                 raise
             self._check_binding(binding)
+            if support and version == support.version:
+                support.observe(False)
             return None, [], False, False
         generation = result.get("server_generation")
         commands = result.get("commands", [])
@@ -919,6 +1003,8 @@ class RoomCommands[ActiveBinding: Binding]:
             or not all(is_string(kind, 64) for kind in commands)
         ):
             raise unavailable()
+        if support and version == support.version:
+            support.observe(result.get("message_chat_marks") is True)
         return (
             generation, commands, result.get("task_outcomes") is True, _hidden_rooms.offered(result)
         )
@@ -1107,19 +1193,29 @@ class RoomCommands[ActiveBinding: Binding]:
         *,
         automatic: bool = False,
         ephemeral_token: str | None = None,
-        marked: bool = False,
+        claimed: bool = False,
         unoffered: bool = False,
         board_verified: bool = False,
+        fallback: bool = False,
     ) -> dict:
         """Send one command. ``unoffered``: a repeated hidden-room creation on a Server that
         offers no hidden rooms now. It looks for the receipt first, so its refusal of the
         request says that the room was never created."""
         self._check_binding(binding)
+        # The first claim was made atomically with staging. Later claims check
+        # the stored mark and its counter in the same write as the claim.
+        mark = command.chat_mark
+        if mark and not claimed and self._chat_mark(binding) != mark:
+            mark = None
         if command.request is None or not (
-            marked or self._store.mark_command_dispatch(command, automatic=automatic, recover=board_verified)
+            claimed or self._store.mark_command_dispatch(
+                command, automatic=automatic, recover=board_verified, chat_mark=mark,
+            )
         ):
             raise self._current_failure(command)
         body = command.request
+        if mark:
+            body = {**body, "parameters": {**body["parameters"], "from_own_chat": True}}
         if ephemeral_token is not None and body.get("kind") in {"join_room", "accept_invitation"}:
             body = {
                 **body,
@@ -1132,6 +1228,14 @@ class RoomCommands[ActiveBinding: Binding]:
         except OSError:
             raise self._current_failure(command) from None
         except ClientError as exc:
+            if mark and _mark_refused(exc):
+                self._forget_support(binding)
+                # The refusal proves only this attempt did not commit. A
+                # competing claim, receipt or stop prevents the new dispatch.
+                retry = replace(command, attempts=command.attempts + 1, chat_mark=None)
+                if not self._store.clear_command_mark(retry):
+                    raise self._current_failure(command) from None
+                return await self._dispatch(binding, retry, fallback=True)
             if exc.code == "not_sent":
                 if self._store.rollback_command_dispatch(command.operation_id):
                     raise _command_not_sent() from None
@@ -1160,7 +1264,9 @@ class RoomCommands[ActiveBinding: Binding]:
                 and exc.reason == "stale_board_version"
             )
             proof = board_verified and stale_board
-            if command.attempts and not proof:
+            # The fallback follows exactly one proven rejection. Every
+            # earlier attempt still counts towards an uncertain outcome.
+            if command.attempts > int(fallback) and not proof:
                 if (
                     stale_board
                     or (exc.code in REVIEWABLE_REJECTIONS and body["kind"] in BOARD_KINDS)
