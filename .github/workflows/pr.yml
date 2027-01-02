@@ -546,7 +546,7 @@ jobs:
         run: |
           # Bash matches GLOBIGNORE against each expanded path, including the directory prefix.
           # Pytest would still run explicitly named files even with --ignore.
-          GLOBIGNORE='tests/integration/test_worker_approval.py:tests/integration/test_worker_client_loss.py:tests/integration/test_worker_first_turn_permission.py:tests/integration/test_worker_interruption_notices.py:tests/integration/test_worker_launch_outage.py:tests/integration/test_worker_open_notice.py:tests/integration/test_worker_sharing.py:tests/integration/test_worker_notice_recovery.py:tests/integration/test_worker_early_mentions.py:tests/integration/test_worker_finished_answer.py'
+          GLOBIGNORE='tests/integration/test_worker_approval.py:tests/integration/test_worker_client_loss.py:tests/integration/test_worker_first_turn_permission.py:tests/integration/test_worker_interruption_notices.py:tests/integration/test_worker_launch_outage.py:tests/integration/test_worker_open_notice.py:tests/integration/test_worker_sharing.py:tests/integration/test_worker_local_read_error.py:tests/integration/test_worker_notice_recovery.py:tests/integration/test_worker_early_mentions.py:tests/integration/test_worker_finished_answer.py'
           uv run --no-sync python -m pytest -q tests/integration/test_worker_* \
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers.jsonl
       - name: Keep outcomes
@@ -688,6 +688,38 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st-workers-recovery
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-workers-local-errors:
+    name: 3 · Linux ST · Workers · Local Errors
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Worker integration tests
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_worker_local_read_error.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers-local-errors.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-workers-local-errors
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1854,7 +1886,7 @@ jobs:
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut-operations, linux-ut, linux-st, linux-st-messages-joining, linux-st-identity, linux-st-chats, linux-st-workers, linux-st-workers-mentions, linux-st-workers-lifecycle, linux-st-workers-notices, linux-st-workers-recovery, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-identity, windows-st-chats, windows-st-joining, windows-st-next-step, windows-st-console, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut-operations, linux-ut, linux-st, linux-st-messages-joining, linux-st-identity, linux-st-chats, linux-st-workers, linux-st-workers-mentions, linux-st-workers-lifecycle, linux-st-workers-notices, linux-st-workers-recovery, linux-st-workers-local-errors, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-identity, windows-st-chats, windows-st-joining, windows-st-next-step, windows-st-console, windows-st-cross, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1885,7 +1917,7 @@ jobs:
           for job in (
               "windows-server-members", "windows-server", "windows-server-core", "linux-st-identity",
               "linux-st-chats", "windows-st-chats", "windows-st-joining", "linux-st-messages-joining", "windows-st-next-step",
-              "linux-st-workers", "linux-st-workers-mentions", "linux-st-workers-recovery", "linux-st-workers-lifecycle", "linux-st-workers-notices",
+              "linux-st-workers", "linux-st-workers-mentions", "linux-st-workers-recovery", "linux-st-workers-local-errors", "linux-st-workers-lifecycle", "linux-st-workers-notices",
           ):
               if job not in jobs:
                   raise SystemExit(f"{job} is missing from this run")
@@ -1899,7 +1931,7 @@ jobs:
             --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut-operations/linux-ut-operations.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
             outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-messages-joining/linux-st-messages-joining.jsonl outcomes/outcomes-linux-st-identity/linux-st-identity.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-workers-mentions/linux-st-workers-mentions.jsonl outcomes/outcomes-linux-st-workers-lifecycle/linux-st-workers-lifecycle.jsonl outcomes/outcomes-linux-st-workers-notices/linux-st-workers-notices.jsonl \
             outcomes/outcomes-linux-st-chats/linux-st-chats.jsonl \
-            outcomes/outcomes-linux-st-workers-recovery/linux-st-workers-recovery.jsonl \
+            outcomes/outcomes-linux-st-workers-recovery/linux-st-workers-recovery.jsonl outcomes/outcomes-linux-st-workers-local-errors/linux-st-workers-local-errors.jsonl \
             outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
             outcomes/outcomes-linux-st-cross-move/linux-st-cross-move.jsonl \
             outcomes/outcomes-linux-st-cross-personal/linux-st-cross-personal.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
