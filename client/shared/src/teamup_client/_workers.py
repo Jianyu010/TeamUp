@@ -493,7 +493,14 @@ class Supervisor:
                     _log("restore_unreadable", worker.number, exc)
                     continue
                 if not rejected and row[7] == "queued":
-                    self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+                    try:
+                        self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+                    except sqlite3.Error as journal:
+                        # The refusal could not be recorded: the launch stays queued, the next pass
+                        # finds the refusal again, and nothing else waits for this row.
+                        self.unreadable.add(worker.task)
+                        _log("restore_unreadable", worker.number, journal)
+                        continue
                 _log("restore_refused", worker.number, exc)
                 continue
             self.active[worker.session] = worker
