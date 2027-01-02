@@ -605,6 +605,17 @@ def test_a_text_cannot_end_its_section_or_move_a_line_of_teamups():
         "Event: 10, message msg-110", "Event: 11, message msg-111"]
 
 
+def test_a_changed_authority_gives_the_prior_batch_another_digest():
+    """The premise of the seal: a waiting batch whose authority changed re-renders to another digest."""
+    waiting = own_mention(10, "A", 4, "Waiting.")
+    original = delivery((waiting,))
+    assert original.digest == delivery((waiting,)).digest
+    # The Server's statement for the waiting message is no longer true when the batch is extended.
+    assert original.digest != delivery((own_mention(10, "A", 4, "Waiting.", same_account=False),)).digest
+    # The receiving account's setting is switched off when the batch is extended.
+    assert original.digest != delivery((waiting,), orders_on=False).digest
+
+
 def test_with_the_setting_off_a_delivery_is_todays_text():
     mentions = (own_mention(10, "A", 4, "First\n  indent\n"),
                 own_mention(11, "B", 2, "第二条", same_account=False))
