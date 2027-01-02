@@ -225,11 +225,14 @@ A chat without any TeamUp tools gets no answer at all, so nothing can be added t
 
 **One command, run once by the person:** `teamup-client dsh-setup --config PATH`. It serves a fresh setup and an old one. TeamUp changes another app's setup only when the person runs this command. An update of TeamUp doesn't do it silently, but every answer that suffers from the old setup names it with its real path.
 
-Stop the Client first, even when the installation already exists. The command never stops or starts it. It checks that the plugin archive is present and takes the same exclusive lock as the Client before making changes. If the Client is running, it says that nothing changed and asks the person to stop it and run the same command again.
+Stop the Client first, even when the installation already exists. The command never stops or starts it. It checks that the plugin archive is present and takes the same exclusive lock as the Client before making changes. If the Client is running, setup refuses before writing anything. Ordinary Quit on macOS [leaves the Client running](personal-server.md), so the refusal explains how to stop it.
+
+- macOS — `Step 2: TeamUp is still running. Nothing was changed. In the TeamUp app choose Settings → Prepare for Update and wait for it to quit. If you started the Client yourself, stop it there. Then run the same command again.`
+- Other systems — `Step 2: TeamUp is still running. Nothing was changed. Stop the Client and run the same command again.`
 
 The command does this, in this order:
 
-1. It finds DSH Desktop and its profile, `DSH_HOME` if set, otherwise the usual place. If it finds none, it says so and changes nothing.
+1. It finds DSH Desktop and its profile, `DSH_HOME` if set, otherwise the usual place. It looks for Desktop's bundled command at its usual location first, then on `PATH` so a person who installed Desktop elsewhere can put that app's CLI directory on `PATH`. If either the desktop profile or the command is missing, it says so and changes nothing. Some standalone versions of `dsh` reserve the desktop profile for the app. A refusal from `plugin add` fails step 4 and restores the previous connection and Client profile.
 2. It chooses the installation. If this Client already has sessions of DSH chats in an ordinary installation, it takes that one, so that those chats keep their members. Otherwise it takes an ordinary installation named `dsh-local` and creates it if it's missing. A new installation takes effect when the Client starts again, and the command says so.
 3. It writes the connection file `teamup-connection.json` into `DSH_HOME`: `socket_path` and `binding_key`, the form that `TEAMUP_PROFILE` already has. Only the person can read the file. The command prints neither value.
 4. It installs the plugin that comes with this TeamUp version, through DSH's own `plugin add`.
