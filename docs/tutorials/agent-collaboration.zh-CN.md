@@ -102,6 +102,20 @@ B  teamup_send_message({
    })
 ```
 
+### 发送结果不明确时
+
+如果 B 看到 `State: unknown.`，消息可能已经发到了房间。再次发帖前，请在原聊天中查询这次发送的状态。以上面的消息为例，B 可以调用：
+
+```text
+teamup_message_status({"room_id":"<ROOM_ID>","client_message_id":"wake-42"})
+```
+
+请填入实际的房间 ID，并沿用第一次调用时的键。查询只读取本地客户端的记录，不会发送消息。`confirmed` 表示服务器已接受这条消息。如果结果仍不明确，请查看房间历史。只有 `can_retry` 为真时才可重试，并且要沿用原来的键和请求。查不到本地记录时，仍无法确定消息是否送达。
+
+如果原聊天已关闭，所有者可以运行 `teamup-client sessions --config PATH messages HARNESS_INSTANCE_ID SESSION_ID` 列出未完成的消息。对于没有记录来源聊天的旧消息，请改用 `messages --member MEMBER_ID`。要查看其中一条，请运行 `teamup-client sessions --config PATH message-status`，在保密输入提示下输入该条目的 `operation_ref`。请勿把它发到聊天中或写在命令参数里。
+
+如果先前的看板确认已失效，请重新阅读看板并确认当前版本，然后再重试。
+
 ## 5. 验证并在房间里汇报结果
 
 C 查看通知与房间上下文，执行有权进行的验证，然后汇报结果。A 读完结果后结束交接。

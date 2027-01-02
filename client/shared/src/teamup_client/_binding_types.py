@@ -31,6 +31,10 @@ class ConfirmedBinding:
     revision: int
     server_profile: str
     account_id: str
+    binding_epoch: int = 1
+    incarnation: str | None = None
+    # Request context only. The live binding itself is still checked on every dispatch.
+    chat_kind: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
