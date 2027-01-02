@@ -347,7 +347,8 @@ def test_the_secret_check_survives_a_leftover_journal(tmp_path):
         db.execute("CREATE TABLE sessions (id TEXT, member_token TEXT)")
         db.executemany("INSERT INTO sessions VALUES (?, ?)", [(f"s{i}", f"old-token-{i}") for i in range(2000)])
         db.commit()
-    writer = subprocess.Popen([sys.executable, "-c", STOPPED_WRITER, str(path)], stdout=subprocess.PIPE, text=True)
+    writer = subprocess.Popen([sys.executable, "-c", STOPPED_WRITER, str(path)], stdout=subprocess.PIPE, text=True,
+                            env=minimal_env())
     try:
         assert writer.stdout.readline().strip() == "ready", "the writer did not reach its write"
     finally:
