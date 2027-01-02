@@ -57,7 +57,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 - **An ordinary session:** the Client sends `normal` only with the proof that the owner approved exactly this session on this device by the owner's own decision, and only if the installation isn't and never was set up for background workers. An agent can't cause it, neither by a name nor by an argument: `teamup_register` has no field for it.
 - **In every other case** the Client sends no kind, and the member is `unknown`. That is about ordinary sessions only. It includes every setup in which an ordinary session is let in without an approval of its own: an installation with `auto_approve`, a static binding, and every ordinary session whose row has no proof.
 
-- Ordinary chats [join without a question](joining.md#the-rule). Joining automatically creates no proof. The separate decision for an entire app is planned for step 9.
+- Ordinary chats [join without a question](joining.md#the-rule). Joining automatically creates no proof. The owner's yes for an entire app is specified in [Do its messages count as orders?](joining.md#orders) and comes with step 9. It counts only for the account that was signed in when it was given.
 
 **The proof.** The Client stores with each session how it was let in: by the owner's own decision for exactly this session, or automatically. It sends `normal` only with that proof, and the proof matters only at enrollment: a member that is already enrolled keeps the kind the Server recorded.
 
