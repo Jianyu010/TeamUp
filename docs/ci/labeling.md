@@ -178,6 +178,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
 | `gate/linux-st-workers-local-errors-failed` | `3 · Linux ST · Workers · Local Errors` |
 | `gate/linux-st-workers-lifecycle-failed` | `3 · Linux ST · Workers · Lifecycle` |
+| `gate/linux-st-workers-notices-failed` | `3 · Linux ST · Workers · Notices` |
 | `gate/ai-review-failed` | `3 · AI Review` run failed for this pull request number and exact head commit |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
@@ -273,6 +274,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
 | gate/linux-st-workers-local-errors-failed | E99695 | Linux worker local error tests failed |
 | gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
+| gate/linux-st-workers-notices-failed | E99695 | Linux worker notices tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
