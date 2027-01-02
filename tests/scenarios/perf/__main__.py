@@ -19,6 +19,7 @@ from tests.scenarios.perf.benchmarks import (
     BENCHMARKS,
     BenchmarkFailure,
     ran_out_of_time,
+    weekly_benchmarks,
 )
 
 # One benchmark must never cost the whole run: each one runs in its own process
@@ -36,6 +37,8 @@ LIMITS = {
     "NP-21": 1800,
     # Thirty changes, each with a Client restart, in 840 s inside itself.
     "NP-31": 1200,
+    # The benchmark keeps a 300 s deadline; the rest covers setup and cleanup.
+    "NP-34": 420,
 }
 # Below this the remaining budget cannot start a benchmark at all.
 MINIMUM_START = 60
@@ -101,6 +104,7 @@ def benchmark_registry(profile):
             | PERSONAL_BENCHMARKS
             | PRIVATE_PRESSURE_BENCHMARKS
             | HISTORY_BENCHMARKS
+            | weekly_benchmarks()
         )
         weekly["NP-27"] = (
             "Concurrent ping delivery across member handoffs",
@@ -140,6 +144,7 @@ def child_env(home):
         "TEAMUP_PRIVATE_PRESSURE_SEED",
         "TEAMUP_CONNECTION_CHURN_SEED",
         "TEAMUP_HIDDEN_HISTORY_SEED",
+        "TEAMUP_WORKER_LOAD_SEED",
         "TEAMUP_CHROMIUM",
         "TEAMUP_REQUIRE_BROWSER",
         "PLAYWRIGHT_BROWSERS_PATH",

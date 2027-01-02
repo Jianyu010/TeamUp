@@ -63,6 +63,9 @@
 | NS-52 | 隐藏房间重新打开、再次隐藏，恢复后被移除的账号仍被挡在外面 | 带对账账本的真实 Server 进程，其中一个账号使用真实 Client 和 MCP 工具。房间隐藏时做备份；随后撤销一个账号，打开房间，移除 Client 所属的账号，再次隐藏房间。强制终止 Server，把备份与账本对账，并在结果上启动两次。备份中仍在房间内的被移除账号，以及被撤销的账号，都得到与未使用 ID 相同的回答；Client 既不能加入也看不到该房间；房间内只有第二次隐藏时列入的账号。再次打开后，被移除的账号仍需要邀请 |
 | NS-54A–B | 桌面窗口切换到个人 Server，再切换离开 | A 为 macOS，B 为 WSL。桌面程序真实的 `main.cjs`、设置桥、启动器和 Console 页面，只替换 Electron 和钥匙串；一个配置使用真实的共享 Server，另一个使用个人 Server。程序先停在共享工作区，此时个人 Server 尚未启动，数据目录也不存在。切换后它的 Client 和 Server 随之启动，页面不要求登录。切换离开并终止另一个配置的 Client 后，个人 Server 仍是同一个进程，Agent 继续工作；返回时仍然登录，离开期间的消息可见。关闭程序后两者继续运行；终止个人配置的 Client 后，它的 Server 随之结束，共享 Server 不受影响。Windows 原生不支持个人 Server |
 | NS-55A–G | 个人 Server 无法使用或启动缓慢时，窗口说明原因，不显示为空 | 两个 Agent 先在个人 Server 上建立房间并对话，然后停止 Client 并分别制造一种故障：A 数据库来自更新的版本；B 数据库损坏；C `server.sock` 的位置是别人的文件；D 数据目录对他人开放；E 密钥文件损坏；F 另一个程序占用锁和 socket。程序真实的 `main.cjs`、启动器和 Console 页面在 Chromium 中运行。页面显示各自的原因、数据目录的位置和“不要删除”，状态为 Server unavailable；列表不显示数量，也不显示为空。被破坏的文件保持不变。修复后，同一页面自行恢复，房间和会话重新出现。G 数据目录的锁被占用而 socket 尚未出现，与启动缓慢的 Server 相同：页面说明 Server 正在启动，状态为 Server starting…，从加载到房间出现，任何时刻都不显示为空。磁盘已满的情况无法在 CI 中真实制造，由 Server 测试覆盖。Windows 原生不支持个人 Server |
+| NS-56 | 一个 worker 的完整生命周期（替身命令行） | 两个同账号的 Client。接收方共享一个工具，leader 从 offer 启动 worker；worker 加入、确认 Board、接受任务并回复。一次 @ 恢复同一会话。Client 重启后已完成的任务不会再次启动，启动预算仍计入它，剩余次数在 offer 上可见 |
+| NS-57 | 不该启动时什么都不启动 | 没有策略；另一账号创建的发起者；已撤回、已过期或已用完的 offer；更换 leader；过期审批。每种情况都没有进程启动、预算不变。同一环境中的一次允许启动证明测试本可看到启动。`--ask` 模式还验证重启清除未审阅请求，以及授予过期后请求被拒 |
+| NS-58 | 停止或崩溃后什么都不留下 | Client 在回合中途被停止，第二次运行中被杀死。重启后 worker 没有留下进程，中断的回合不重放，普通 @ 和任务照常工作。被 SIGKILL 的 Client 遗留 worker 进程是已知缺陷 #970，只把该条断言记为 `xfail(strict=True)`，其他步骤照常失败 |
 
 NS-15.14–15、NS-26A 和 NS-28 涉及 macOS，仅供本地手动运行。
 
@@ -105,6 +108,7 @@ NS-15.14–15、NS-26A 和 NS-28 涉及 macOS，仅供本地手动运行。
 | NP-31 | 双向连接变更反复中断 | 仅 weekly。30 轮（`--quick` 为 6 轮）连接变更，在证明、停止 Client、写入配置之后等步骤杀死辅助进程，或杀死 Client，或切断刚写入的连接。每轮按桌面下次启动的方式收尾，确认配置文件是完整的 SSH 或完整的 HTTPS 状态，会话和本地键不变，消息和 @ 通知不丢失也不重复。`TEAMUP_CONNECTION_CHURN_SEED` 决定中断顺序 |
 | NP-32 | 房间反复隐藏和打开的随机历史 | 仅 weekly。60 个固定种子的随机历史，各 40 个随机步骤并插入一段固定顺序，包括隐藏、打开、写入账本后失败的隐藏、加入、离开、强制移除、撤销、信任变更、移交，以及开放和已关闭的子房间；部分历史以在开放房间中强制移除成员结束。每一步后复制数据库，最后用完整账本恢复每一份副本，并对结果再恢复一次。恢复不会打开房间，不会重新列入已撤销或未被最后一次隐藏列入的账号，也不会丢失强制移除。`--quick` 运行 4 个历史；`TEAMUP_HIDDEN_HISTORY_SEED` 设置第一个种子，失败时报告种子和每一步 |
 | NP-33 | 个人 Server 的崩溃、同时启动和更新 | 仅 weekly。写入期间反复终止 Server 或 Client，已确认的消息不丢失、不重复，会话和账号不变。多个 Client 同时启动时只有一个 Server。新安装打开上一版 schema 的数据目录后，成员、房间和消息全部保留 |
+| NP-34 | managed worker 的 offer 与启动负载 | 仅 weekly。一个临时 Server、6 个房间，每房 1 个 leader Client 和 3 个接收方 Client（`--quick` 用 2 个房间），使用真实 Client、真实 Server 与替身 worker 命令行。种子决定更换领导和停止 Client 的房间，以及每个接收方共享的工具。各房间并发验证：启动到预算用完且下一次启动被拒；租约续期（过期时间推后）；更换选择使旧 offer 失效；撤回（“Stop sharing”）后不能启动；leader 变更后旧 leader 不能列出或启动、新 leader 重新共享且预算与接收方策略共享；停止 Client 后 offer 在 60 秒内消失；在回合中停止 Client 时 worker 进程结束。记录 `worker_launch_latency`（启动请求到房间看到回复）、`worker_offer_listing_latency`（list_worker_offers 往返）、`worker_offer_publish_latency`、`worker_offer_withdraw_latency` 和 `worker_offer_aging`。`TEAMUP_WORKER_LOAD_SEED` 设置种子。约 2 分钟，内部时限 300 秒。原生 Windows 不能托管 managed worker |
 
 每条指标的 `labels` 区分序列，例如 `{"agents": 5, "load": "low"}`、`{"history": 10000}`。`extra` 记录 CPU 数、Python 版本和平台。NP-02、NP-03 里单值指标的 `stats` 五项相同。
 
@@ -137,6 +141,7 @@ uv run --no-sync python -m tests.scenarios.perf --suite nightly --only NP-19
 uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-19
 uv run --no-sync python -m tests.scenarios.perf --suite nightly --only NP-22,NP-23,NP-24,NP-25
 uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-22,NP-23,NP-24,NP-25,NP-26
+TEAMUP_WORKER_LOAD_SEED=20261230 uv run --no-sync python -m tests.scenarios.perf --suite weekly --only NP-34
 ```
 
 ## 结果文件

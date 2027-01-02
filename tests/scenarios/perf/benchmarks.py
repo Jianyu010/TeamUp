@@ -1,4 +1,4 @@
-"""Scripted, model-free benchmarks NP-01..NP-03.
+"""Scripted, model-free benchmarks NP-01..NP-03 and NP-34.
 
 Every benchmark drives TeamUp through its public entry points only: the
 Client IPC socket, the Server HTTP/SSE API and the Server database file size
@@ -513,3 +513,14 @@ BENCHMARKS = {
     "NP-02": ("Five-agent room chat at three load levels", np02),
     "NP-03": ("History growth to 1k, 10k and 50k messages", np03),
 }
+
+
+def weekly_benchmarks():
+    """Weekly-only benchmarks that belong to this registry module.
+
+    The runner merges these into its weekly map; NP-34 runs against real
+    Clients and a temporary Server with stand-in worker command lines.
+    """
+    from tests.scenarios.perf.worker_launches import WORKER_BENCHMARKS
+
+    return WORKER_BENCHMARKS
