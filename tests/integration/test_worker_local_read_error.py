@@ -14,6 +14,7 @@ journal around one chosen statement, so the statement fails as it does next to a
 import asyncio
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from test_worker_early_mentions import settled
 from test_worker_launch_outage import (
     BOARD,
     JOIN_TASK,
+    Kept,
     Lost,
     LostLater,
     could_not_start,
@@ -201,6 +203,14 @@ def one(lab, fault):
 
 
 @pytest.fixture
+def pair(lab, fault):
+    kinds = ["dsh", "codex"]
+    approved_workers(lab, kinds)
+    for kind in kinds:
+        (lab.root / kind / "hold").write_text("0")
+
+
+@pytest.fixture
 def three(lab, fault):
     kinds = ["dsh", "codex", "claude-code"]
     approved_workers(lab, kinds)
@@ -290,18 +300,25 @@ def test_a_locked_journal_does_not_end_a_launch_that_waited_for_the_next_client(
         assert fault.seen == times, "the journal was not locked as often as planned"
 
 
-def test_an_outage_right_after_the_failed_read_does_not_forget_the_launch(lab, relay, fault, one):
-    """The approval can't be read in the first pass, and the Server is away in the next one."""
+def test_an_outage_right_after_the_failed_read_does_not_forget_the_launch(lab, relay, fault, pair):
+    """The Server doesn't answer this one worker when it is tried again. A later task doesn't wait for it."""
+    kept = Kept(relay)
     task, = leave_waiting(lab, relay)
+    joined = next(data for data in kept.asked if JOIN_TASK in data)
+    worker = re.search(rb"(?i)\r\nauthorization: ([^\r]+)", joined)[1]  # Only its own requests carry this.
     fault.fail(APPROVAL, times=1)
+    relay.drop = re.compile(re.escape(worker))
     with client(lab, "again", impatient=True, ready=None):
         looks_for_new_tasks(lab, "again")
-        relay.down()
         assert fault.seen == 1
-        time.sleep(5)  # At least one pass without the Server.
-        relay.up()
-        once_connected(lambda: messages(lab))
+        before = relay.dropped
+        wait_until(lambda: relay.dropped > before, 20)
+        later = lab.create("codex")
+        wait_until(lambda: answers(lab, later), 40)
+        assert launched_state(lab, task) == "queued", said(lab, "again")
+        relay.drop = None
         assert_answered_once(lab, "again", task)
+        assert_answered_once(lab, "again", later, "codex")
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["no restart", "restart"])
