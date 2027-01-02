@@ -8,7 +8,6 @@ import ssl
 import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -54,6 +53,12 @@ class _DshEndpoint:
     url: str
     token: str = field(repr=False)
     tracked: bool
+    pid: int
+
+    @property
+    def identity(self) -> tuple[int, str, str]:
+        """The app this endpoint names: its process, address and token."""
+        return (self.pid, self.url, self.token)
 
 
 def default_dsh_state(environ=None):
@@ -124,7 +129,37 @@ def _dsh_endpoint(state_path: str) -> _DshEndpoint:
         raise ValueError("DSH wake process is not running")
     capabilities = data.get("capabilities")
     tracked = isinstance(capabilities, list) and TRACKED_QUEUE in capabilities
-    return _DshEndpoint(url.geturl(), token, tracked)
+    return _DshEndpoint(url.geturl(), token, tracked, pid)
+
+
+class _Refusals:
+    """What the app refused for a chat, with the app that refused it. In memory only."""
+
+    def __init__(self) -> None:
+        self._by_chat: dict[str, tuple[int, str, str]] = {}
+
+    def remember(self, address: str, endpoint: _DshEndpoint) -> None:
+        self._by_chat[address] = endpoint.identity
+
+    def forget(self, address: str) -> None:
+        self._by_chat.pop(address, None)
+
+    def stands(self, address: str, endpoint: _DshEndpoint) -> bool:
+        """Whether the app that refused this chat is still the one the state file names."""
+        return self._by_chat.get(address) == endpoint.identity
+
+
+def _unusable_reason(
+    state_path: str, refusals: _Refusals, address: str, *, require_tracked: bool = False,
+) -> str | None:
+    """Why a wake to `address` cannot be submitted now. Reads the state file, never the network."""
+    try:
+        endpoint = _dsh_endpoint(state_path)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return "state"
+    if require_tracked and not endpoint.tracked:
+        return "state"
+    return "app" if refusals.stands(address, endpoint) else None
 
 
 class _BlockedSubmission(Exception):
@@ -153,11 +188,13 @@ async def _post(client, url, token, body, permitted):
     return await client.send(request)
 
 
-async def submit_dsh(state_path, address, token, text, *, permitted=None):
+async def submit_dsh(state_path, address, token, text, *, permitted=None, refusals=None):
     """Queue one user message into a live DeepSeek Harness Desktop session.
 
     Returns True when the DSH Desktop wake plugin accepted it, False on a
     definitive error, and None when the outcome is unknown after sending.
+    ``refusals`` remembers the app's refusals for the status, which never asks
+    the app itself.
     """
     if not state_path or DSH_SESSION.fullmatch(address) is None:
         return False
@@ -171,21 +208,55 @@ async def submit_dsh(state_path, address, token, text, *, permitted=None):
                 client, endpoint.url, endpoint.token,
                 {"sessionId": address, "text": text}, permitted,
             )
-    except (_BlockedSubmission, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        # Nothing answers at the address the state file names.
+        if refusals is not None:
+            refusals.remember(address, endpoint)
+        return False
+    except (_BlockedSubmission, httpx.PoolTimeout):
         return False
     except (httpx.TimeoutException, httpx.HTTPError):
         return None
     if response.status_code != 200:
+        if refusals is not None and response.status_code == 404:
+            # The app answers, but it does not have this chat open.
+            refusals.remember(address, endpoint)
         return False
     try:
         payload = response.json()
     except ValueError:
         return False
-    return (
+    accepted = (
         isinstance(payload, dict)
         and payload.get("ok") is True
         and payload.get("sessionId") == address
     )
+    if accepted and refusals is not None:
+        refusals.forget(address)
+    return accepted
+
+
+class DshDriver:
+    """Submit through `POST /wake` for one selected state file."""
+
+    def __init__(self, state_path: str):
+        self._state_path = state_path
+        self._refusals = _Refusals()
+
+    async def __call__(
+        self, address: str, token: str | None, text: str, *,
+        permitted: Callable[[], bool] | None = None,
+    ) -> bool | None:
+        return await submit_dsh(
+            self._state_path, address, token, text,
+            permitted=permitted, refusals=self._refusals,
+        )
+
+    def unusable_reason(self, address: str) -> str | None:
+        return _unusable_reason(self._state_path, self._refusals, address)
+
+    def forget_refusal(self, address: str) -> None:
+        self._refusals.forget(address)
 
 
 class DshQueueDriver:
@@ -197,12 +268,22 @@ class DshQueueDriver:
 
     def __init__(self, state_path: str):
         self._state_path = state_path
+        self._refusals = _Refusals()
+
+    def unusable_reason(self, address: str) -> str | None:
+        return _unusable_reason(self._state_path, self._refusals, address, require_tracked=True)
+
+    def forget_refusal(self, address: str) -> None:
+        self._refusals.forget(address)
 
     async def __call__(
         self, address: str, token: str | None, text: str, *,
         permitted: Callable[[], bool] | None = None,
     ) -> bool | None:
-        return await submit_dsh(self._state_path, address, token, text, permitted=permitted)
+        return await submit_dsh(
+            self._state_path, address, token, text,
+            permitted=permitted, refusals=self._refusals,
+        )
 
     async def _queue_request(
         self, address: str, marker: str, action: str, *,
@@ -231,7 +312,11 @@ class DshQueueDriver:
                 response = await _post(
                     client, endpoint.url + "/queue", endpoint.token, body, permitted,
                 )
-        except (_BlockedSubmission, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            # Nothing answers at the address the state file names.
+            self._refusals.remember(address, endpoint)
+            return WakeObservation("busy")
+        except (_BlockedSubmission, httpx.PoolTimeout):
             return WakeObservation("busy")
         except httpx.HTTPError:
             return WakeObservation("unknown")
@@ -244,6 +329,9 @@ class DshQueueDriver:
         if response.status_code != 200:
             error = receipt.get("error")
             if receipt.keys() == {"ok", "error"} and receipt["ok"] is False and isinstance(error, str):
+                if (response.status_code, error) == (404, "not_found"):
+                    # The app answers, but it does not have this chat open.
+                    self._refusals.remember(address, endpoint)
                 return WakeObservation(_QUEUE_REJECTIONS.get((response.status_code, error), "unknown"))
             return WakeObservation("unknown")
         if (
@@ -252,6 +340,7 @@ class DshQueueDriver:
             or not isinstance(receipt.get("status"), str)
         ):
             return WakeObservation("unknown")
+        self._refusals.forget(address)
 
         status = receipt["status"]
         if status not in _QUEUE_RECEIPTS[action]:
@@ -345,4 +434,4 @@ def dsh_driver(state_path: str) -> WakeDriver | None:
         endpoint = _dsh_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
-    return DshQueueDriver(state_path) if endpoint.tracked else partial(submit_dsh, state_path)
+    return DshQueueDriver(state_path) if endpoint.tracked else DshDriver(state_path)
