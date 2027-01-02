@@ -24,6 +24,7 @@ from test_labels import _job_names
 from test_linux_st_workers_split import (
     CHATS,
     IDENTITY,
+    MESSAGES_JOINING,
     ROOTS,
     SYSTEM,
     covers,
@@ -243,7 +244,7 @@ def test_pytest_itself_collects_every_server_test_in_exactly_one_job():
 
 
 def test_the_system_jobs_do_not_wait_for_each_other():
-    for name in (SYSTEM, IDENTITY, CHATS):
+    for name in (SYSTEM, IDENTITY, CHATS, MESSAGES_JOINING):
         assert not set(_needs(_jobs()[name])) & set(split_jobs(_jobs())), name
 
 
