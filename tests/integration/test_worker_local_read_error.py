@@ -29,7 +29,14 @@ from test_worker_client_loss import kill_client
 from test_worker_client_loss import lab as _lab_fixture
 from test_worker_early_mentions import limits as _limits_fixture
 from test_worker_early_mentions import settled
-from test_worker_launch_outage import JOIN_TASK, Lost
+from test_worker_launch_outage import (
+    BOARD,
+    JOIN_TASK,
+    Lost,
+    LostLater,
+    could_not_start,
+    restore_server,
+)
 from test_worker_notice_recovery import (
     client,
     journal,
@@ -283,6 +290,20 @@ def test_a_locked_journal_does_not_end_a_launch_that_waited_for_the_next_client(
         assert fault.seen == times, "the journal was not locked as often as planned"
 
 
+def test_an_outage_right_after_the_failed_read_does_not_forget_the_launch(lab, relay, fault, one):
+    """The approval can't be read in the first pass, and the Server is away in the next one."""
+    task, = leave_waiting(lab, relay)
+    fault.fail(APPROVAL, times=1)
+    with client(lab, "again", impatient=True, ready=None):
+        looks_for_new_tasks(lab, "again")
+        relay.down()
+        assert fault.seen == 1
+        time.sleep(5)  # At least one pass without the Server.
+        relay.up()
+        once_connected(lambda: messages(lab))
+        assert_answered_once(lab, "again", task)
+
+
 @pytest.mark.parametrize("restart", [False, True], ids=["no restart", "restart"])
 def test_one_row_that_stays_unreadable_holds_up_nobody_else(lab, relay, fault, three, restart):
     """Another worker that waits gets its turn, and so does a task that comes later."""
@@ -336,6 +357,22 @@ def test_an_error_that_stays_ends_the_launch_at_the_limit(lab, fault, one, limit
         time.sleep(2)
         assert launched_state(lab, task) == "blocked"
         assert turns(lab.root / "dsh") == 1, "only the probe has run"
+
+
+def test_an_admitted_worker_stays_active_when_that_is_hard_to_save(lab, relay, fault, one):
+    """Its first turn can't start any more. The outcome is saved once the journal can be written."""
+    lost = LostLater(relay, BOARD, skip=1)
+    fault.fail(ACTIVE, times=2)
+    with client(lab, "client", impatient=True):
+        task = lab.create("dsh")
+        wait_until(lambda: lost.count and lab.call("get_task", task_id=task["task_id"])["participant_member_ids"], 30)
+        restore_server(lab)
+        wait_until(lambda: launched_state(lab, task) in ("active", "blocked"), 30)
+        assert launched_state(lab, task) == "active", said(lab, "client")
+        assert fault.seen == 2
+        wait_until(lambda: messages(lab), 30)
+        assert answers(lab, task) == [could_not_start(task)]
+        assert turns(lab.root / "dsh") == 1, "the first turn ran"
 
 
 # --- Unchanged: nothing starts twice -------------------------------------------------------------
