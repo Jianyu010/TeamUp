@@ -257,7 +257,8 @@ def test_without_a_sign_in_nothing_is_recorded_and_the_next_call_joins(desk):  #
             ask_when_ready(desk, session, "register", name="New chat", description="Joins.")
         assert refused.value.code == "unauthorized", refused.value
         line = str(refused.value).strip().splitlines()[-1]
-        opening, closing = 'Tell the person: "Please run this and sign in: ', '. Then tell me to go on."'
+        opening = 'Tell the person: "Please stop the TeamUp Client on this computer, then run this and sign in: '
+        closing = '. Then start the Client again the way you started it before, and tell me to go on."'
         assert line.startswith(opening) and line.endswith(closing), line
         # The command as the Client writes it: its last three words are the login and the
         # profile, the path in single quotes where the shell of the system needs them.

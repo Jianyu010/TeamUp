@@ -62,6 +62,7 @@ from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
 from ._ipc_operations import OWNER_OPERATIONS
 from ._local import (
+    EndpointInUse,
     LocalError,
     listen,
     server_socket_refusal,
@@ -90,12 +91,12 @@ def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
     dsh_connect=None, dsh_state_reader=None, workers=None, read_worker_history=None,
-    worker_manager=None,
+    worker_manager=None, console_mode=False,
 ):
     if workers is not None:
         drivers = {**drivers, "managed-worker": workers}
     bindings = BindingManager(
-        config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
+        config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console, console_mode=console_mode,
         dsh_connect=dsh_connect,
         dsh_state_reader=dsh_state_reader,
         worker_history=read_worker_history,
@@ -171,7 +172,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, profile_path=None,
-    personal=None, worker_policy=None, worker_manager=None,
+    personal=None, worker_policy=None, worker_manager=None, console_mode=False,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(
@@ -224,7 +225,7 @@ async def _activate_client(
             workers=workers,
             read_worker_history=partial(worker_history, config.socket_path),
             worker_manager=worker_manager,
-            signed_in_console=signed_in_console,
+            signed_in_console=signed_in_console, console_mode=console_mode,
             open_console=open_console,
             transport_ready=transport_ready,
             dsh_connect=(
@@ -467,7 +468,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     return reader, updated.remember_scope
 
                 reader = None if needs_login else await _activate_client(
-                    activation, config, open_desktop, transport_ready=transport_ready,
+                    activation, config, open_desktop, transport_ready=transport_ready, console_mode=console,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
                     profile_path=path, personal=personal, worker_manager=manager,
                     **({"worker_policy": worker_policy} if worker_policy else {}),
@@ -1062,7 +1063,7 @@ def main(argv=None):
     console_endpoint.add_argument("--config", required=True, type=Path)
     sign_in = commands.add_parser("login")
     sign_in.add_argument("--config", required=True, type=Path)
-    sign_in.add_argument("--username", required=True)
+    sign_in.add_argument("--username", help="Account name (prompted for at a terminal if omitted)")
     sign_in.add_argument(
         "--renewable", action="store_true",
         help="Keep the account session active while serving headlessly on a verified transport",
@@ -1298,7 +1299,23 @@ def main(argv=None):
         elif args.command == "console-endpoint":
             return asyncio.run(_console_endpoint(args.config))
         elif args.command == "login":
-            login(args.config, args.username, renewable=args.renewable)
+            username = args.username
+            if username is None:
+                if not _can_prompt():
+                    sign_in.error("--username is required without a terminal")
+                print("TeamUp username: ", end="", file=sys.stderr, flush=True)
+                try:
+                    username = sys.stdin.readline().strip()
+                except (KeyboardInterrupt, OSError):
+                    sign_in.error("Could not read --username")
+            if not username.strip():
+                sign_in.error("--username must not be empty")
+            try:
+                login(args.config, username, renewable=args.renewable)
+            except EndpointInUse:
+                raise ConfigError(
+                    "Client socket is already in use. Stop the TeamUp Client on this computer before signing in."
+                ) from None
             print("TeamUp login saved.")
         else:
             socket_path = os.getenv("TEAMUP_SOCKET")

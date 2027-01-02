@@ -1,6 +1,6 @@
 # Joining without a question, and one next step in every answer (#983, #957)
 
-**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983) and [#957](https://github.com/Jianyu010/TeamUp/issues/957). Steps 1 and 2 are implemented: Client admission and the local session list, then **Remove** and **New** in Workspace. Later steps describe planned behavior.
+**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983) and [#957](https://github.com/Jianyu010/TeamUp/issues/957). Steps 1 through 3 are implemented. They cover Client admission and the local session list, **Remove** and **New** in Workspace, and the next steps that the Client and `teamup-mcp` give in their answers. Later steps describe planned behavior.
 
 The requirements come from the repository owner: [joining without a command](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284540254) and [answers that lead a weaker model on](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8284565445). What the approval protects today is listed case by case [on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284720479).
 
@@ -149,6 +149,7 @@ An agent that is stopped needs to know one thing: what to do now. A weaker model
 
 - The error codes stay as they are. Only the text changes, and programs go on reading the code.
 - It contains nothing the reader has to fill in. A command contains the full path of the `teamup-client` that belongs to the running Client, the full path of the profile, and the real IDs. It is quoted so that it runs as it stands in the usual shell of the system: `sh` on macOS and Linux, PowerShell on Windows.
+- A caller whose key isn't known gets no path, installation or session ID.
 - It never contains a key, a token or a password. Paths appear only in the answer to the agent on this computer, never in a log, on the Server or in a room.
 - It never suggests taking over another identity or using `force`. Only the person decides that.
 - The component that knows the cause writes the line: the Client for its own and the Server's refusals, `teamup-mcp` for its launch and for a Client it can't reach, and the DSH plugin for calls it refuses. None adds a second one.
@@ -160,11 +161,11 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | Case | Code | The last line |
 | --- | --- | --- |
 | The session was let in but isn't a member yet | `not_registered` | `Next step: call teamup_register.` |
-| Nobody is signed in, or the sign-in has expired | `unauthorized` | `Tell the person: "Please open TeamUp and sign in. Then tell me to go on."` Without the app: `"Please run this and sign in: {client} login --config {profile}. Then tell me to go on."` |
+| Nobody is signed in, or the sign-in has expired | `unauthorized` | `Tell the person: "Please open TeamUp and sign in. Then tell me to go on."` Without the app: `Tell the person: "Please stop the TeamUp Client on this computer, then run this and sign in: {client} login --config {profile}. Then start the Client again the way you started it before, and tell me to go on."` |
 | The Client can't be reached | `unavailable` | `Tell the person: "I can't reach TeamUp on this computer. Please open TeamUp, and sign in if it asks. Then tell me to go on."` |
 | The Client runs, but the Server can't be reached, on `teamup_register` | `unavailable` | `Next step: wait one minute, then call teamup_register again. Repeating it is safe.` |
 | The same, and the Client knows that no attempt can succeed with this profile | `unavailable` | `Tell the person: "TeamUp can't reach its Server."`, followed by the reason the Client already gives |
-| The key isn't known to this Client | `unauthorized` | `Tell the person: "The TeamUp entry in this app doesn't belong to the TeamUp that is running. Please set the entry up again with a key from {profile} and restart this app."` |
+| The key isn't known to this Client | `unauthorized` | `Tell the person: "The TeamUp entry in this app doesn't belong to the TeamUp that is running. Please set the entry up again with a key from the TeamUp profile on this computer, and restart this app."` |
 | The person removed this chat | `unauthorized` | `Tell the person: "You removed this chat from TeamUp. To bring it back, run: {client} sessions --config {profile} approve {installation} {chat}"` |
 | Waiting, with the old shared key | `session_pending` | `Tell the person: "To let this chat into TeamUp, run: {client} sessions --config {profile} approve {installation} {chat}"` |
 | Waiting, with the key of a worker installation | `session_pending` | `Tell the person: "This app uses a TeamUp key that is reserved for background workers. Please give it the key of an ordinary installation."` |
@@ -174,9 +175,23 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | The session gave up its member earlier | `binding_unbound` | `Next step: call teamup_register.` |
 | Another session took this chat's member over | `binding_displaced` | `Tell the person: "Another session took over this chat's TeamUp identity. I've stopped. Please tell me if you want me to take it back."` |
 | The Server holds this session's place under another credential | `conflict` | `Tell the person: "An old TeamUp connection of this chat is in the way. To end it, run: {client} sessions --config {profile} release {installation} {chat}"` |
+| The app identifies a new or pending session as a helper | `invalid_request` | `Next step: let the chat that started you make this TeamUp call.` |
 | The app didn't say which chat is calling | `invalid_request` | `Tell the person: "This app didn't tell TeamUp which chat I am. Please check the TeamUp entry in this app."` |
 | A room was joined, but its Board isn't confirmed yet | `board_read_required`, `board_ack_required` | `Next step: call teamup_get_board for this room, then teamup_ack_board with its version.` |
 | The room to join can't be found | `not_found` on `teamup_join_room` | `Tell the person: "I can't find this room. It may be private. Please ask its leader to invite me."` |
+
+When the Client withholds a credential, `binding_unbound` explains that the credential belongs to another Server address and was never sent to this one, gives the move advice below, and ends with the registration line unless the binding is static, in which case it asks the owner to join this Server instead.
+If another credential holds the session's place, the Client gives the same advice before the release line: if only the Server address changed, the owner can run `teamup-client server-moved` with the Client stopped.
+
+Three cases keep their existing app-specific wording. The component that knows how the chat was identified gives the one applicable action. When `teamup-mcp` knows the launcher is pinned, it replaces the Client’s general retirement advice instead of appending another instruction. The general rows apply everywhere else, including a request to take over a different, retired member.
+
+| Case | Code | Answer |
+| --- | --- | --- |
+| DSH supplied no chat ID | `invalid_request` | Use the [per-chat entry from the DSH plugin](dsh-chat-identity.md#how-the-calling-chat-is-identified). |
+| A shared DSH entry pins a retired chat | `member_retired` | Explain the pin and use [one process per chat](dsh-chat-identity.md#answers-and-errors). Opening another chat would reach the same pin. |
+| The calling Antigravity conversation was retired | `member_retired` | Follow [conversation identity and recovery](antigravity-wake.md#conversation-identity-and-recovery-395) for a pinned or dedicated launch, or start a fresh conversation on the same [per-call launcher](antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395). |
+
+The Client uses the app wording when it started in Console mode. Otherwise it gives the [terminal sign-in command](account-login-v1.md). Login needs exclusive access to the profile. The Client cannot tell whether the person started it from a terminal or as a service, so the answer leaves the stop and restart commands to them.
 
 **`member_retired` is never the end for a new chat.** The code is about one identity. Before the last line, the text says whose: "This is about this chat only" when the chat's own identity was retired, and "This is about the member you named, not about you" on a takeover. A new chat whose app passes its own ID can't get this answer, whatever happened to other chats.
 
@@ -290,11 +305,11 @@ The command does this, in this order:
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
 | N1 | Every row of the two tables of answers, produced for real | The same code as before, and exactly one last line in the form above | fails |
-| N2 | Every command in such a line, with a space and an apostrophe in the path of the profile | It runs unchanged in the usual shell and does what it says | fails |
+| N2 | Every command in such a line, with a space and an apostrophe in the path of the profile | It runs unchanged in the usual shell and does what it says. For sign-in, stop the Client, sign in with a throwaway profile, restart the Client and check that the chat’s call succeeds | fails |
 | N3 | All these answers together | No placeholder, no key, no token, no password | fails |
 | N4 | The same run's log, and what the Server received | No path and no command from these lines | holds |
 | N5 | A chat's own identity was retired; it calls `teamup_register` | It hears that only this chat is meant, and the one sentence for the person | fails |
-| N6 | Next to it, a new chat registers | It joins. `member_retired` doesn't appear | fails |
+| N6 | Next to it, a new chat registers | It joins. `member_retired` doesn't appear | holds since step 1 |
 | N7 | A new chat tries to take over the retired member | It hears that the other member is meant, and the next step `teamup_register`, which works | fails |
 
 ### DSH
