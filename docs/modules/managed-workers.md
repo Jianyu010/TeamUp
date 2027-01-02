@@ -271,7 +271,8 @@ started ends within 2 seconds. Nothing has to be started again for that.
 - A keeper that ends while its Client is alive ends the turn as failed. The
   Client then stops the CLI's group itself, with the proof of the second check,
   or finds that only the gate is running, which ends by itself (see the start
-  of a turn).
+  of a turn). A proof that could not be read stops nothing there, and it does
+  not change the turn's own result or error.
 
 **The start of a turn.** The CLI never runs before its identity is recorded, so
 there is no moment in which a CLI runs without a record, and nothing is ever
@@ -325,6 +326,15 @@ the first line of protection.
   together with the boot itself, as exact as the system gives it, so that it
   cannot repeat after a reboot. Otherwise the Client stops nothing and leaves a
   redacted line on stderr.
+- The proof has three answers, and a proof that could not be read is no answer.
+  It says "no" only where the system itself says so: the recorded numbers
+  cannot be a proof at all, the process or its group does not exist any more,
+  or the process has another start time, another boot or another group. On
+  Linux the boot is compared first, so another boot is a "no" even if the
+  process cannot be read. Every other end of a read is unreadable: too many
+  open files, no permission, a broken or empty answer, a library that cannot
+  be loaded. The Client stops nothing on an unreadable proof and keeps the
+  entry like one whose stop failed.
 - A turn that was interrupted is never run again, and it still counts against
   the launch budget.
 
@@ -350,13 +360,15 @@ every entry, even when no notice is allowed.
 
 **A stop that failed.** If stopping a proven group fails and the proof still
 holds afterwards, the entry keeps its process record, its reply link and its
-running mark, whatever its three IDs are. Each start writes one redacted
-line to stderr, and the next start of the Client tries again. Until a start
-settles the entry, the worker takes no new turn and the lead gets no notice.
-Ending the Client or withdrawing the policy does not clear such a record
-either. If the group is gone, because the system says so or because the
-proof no longer holds after the failed stop, the entry is settled in the
-same start like every other entry, with the notice if it is allowed.
+running mark, whatever its three IDs are. The same holds when a proof could
+not be read, at the first proof or at the second: nothing is stopped, and the
+entry stays as it is. Each start writes one redacted line to stderr, and the
+next start of the Client tries again. Until a start settles the entry, the
+worker takes no new turn and the lead gets no notice. Ending the Client or
+withdrawing the policy does not clear such a record either. If the group is
+gone, because the system says so or because the proof no longer holds after
+the failed stop, the entry is settled in the same start like every other
+entry, with the notice if it is allowed.
 
 For an entry missing any of the three IDs, settle that entry locally after
 the process check. Clear the process record and reply link and mark its
