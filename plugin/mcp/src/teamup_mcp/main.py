@@ -1310,6 +1310,14 @@ def create_mcp(
                 detail += " " + disposition_sentence(
                     name, arguments, error.code, error.message, error.disposition
                 )
+                if (
+                    name == "teamup_send_message"
+                    and error.disposition.get("state") == "unknown"
+                    and "operation_ref" in error.disposition
+                ):
+                    # The reference itself never reaches the text (#1101); the chat is told where
+                    # to look. Only for `unknown`: another state already gives one advice.
+                    detail += " Check teamup_message_status before deciding whether to retry."
             elif error.disposition_reported:
                 # A newer Client sent a state or reason this version does not know.
                 detail += " " + DISPOSITION_UNKNOWN
