@@ -288,8 +288,6 @@ class RoomStore:
                 WHERE kind = 'send_message' AND operation_ref = ?
             )""")
             args.append(UUID(reference).hex)
-        cursor = self._db.cursor()
-        cursor.row_factory = sqlite3.Row
         query = f"""
             SELECT actor, room_id, retry_key, operation_id, predecessor, operation_ref,
                    origin_binding, binding_epoch, incarnation, created_at,
@@ -298,17 +296,21 @@ class RoomStore:
             FROM room_commands WHERE {" AND ".join(where)}
             ORDER BY actor, room_id, retry_key
         """
-        rows = cursor.execute(query, args).fetchall()
-        # Still-open older writers can insert after migration. Only take the
-        # writer lock if this snapshot needs repair, then read it again under
-        # that lock. Never yield to a caller while holding the transaction.
-        if actor is None and reference is None and any(row["operation_ref"] is None for row in rows):
-            with self._db:
-                self._db.execute("""
-                    UPDATE room_commands SET operation_ref = lower(hex(randomblob(16)))
-                    WHERE kind = 'send_message' AND operation_ref IS NULL
-                """)
-                rows = cursor.execute(query, args).fetchall()
+        # A failed text decode can keep the cursor alive through its traceback.
+        # Release the snapshot even when the caller retains that exception.
+        with closing(self._db.cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            rows = cursor.execute(query, args).fetchall()
+            # Still-open older writers can insert after migration. Only take the
+            # writer lock if this snapshot needs repair, then read it again under
+            # that lock. Never yield to a caller while holding the transaction.
+            if actor is None and reference is None and any(row["operation_ref"] is None for row in rows):
+                with self._db:
+                    self._db.execute("""
+                        UPDATE room_commands SET operation_ref = lower(hex(randomblob(16)))
+                        WHERE kind = 'send_message' AND operation_ref IS NULL
+                    """)
+                    rows = cursor.execute(query, args).fetchall()
         for _, history in groupby(rows, lambda row: row[:3]):
             chain = list(history)
             current = _current_message(chain)
