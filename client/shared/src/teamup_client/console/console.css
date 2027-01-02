@@ -158,6 +158,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   display: flex; flex-direction: column; justify-content: safe center;
   min-height: 100%; gap: 6px; padding: 4px 3px;
 }
+#sessions {
+  /* A full-width review can come before Remove in the tab order.
+     Fill the gap beside its card without moving the next card up. */
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-auto-flow: dense;
+  align-content: safe center; align-items: center; padding: 4px;
+}
+#sessions :is(.review-wake, .empty) { grid-column: 1 / -1; }
 .node {
   display: flex; align-items: center; justify-content: space-between; gap: 7px;
   min-height: 54px; width: 100%; flex: 0 0 auto; min-width: 0;
@@ -926,8 +933,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 
 #release-option { font-size: 13px; }
 .review-wake, #release-refresh { color: var(--accent); border-color: var(--edge); }
-.review-wake { align-self: start; margin-bottom: 8px; }
-.remove-session { align-self: start; margin-bottom: 8px; color: var(--muted); border-color: var(--edge); }
+.review-wake { justify-self: start; margin-bottom: 8px; }
+.remove-session { color: var(--muted); border-color: var(--edge); }
 #release-review { width: min(510px, calc(100vw - 24px)); padding: 22px; }
 #release-title { font-size: 19px; }
 #release-chat-name { color: var(--accent); overflow-wrap: anywhere; }
