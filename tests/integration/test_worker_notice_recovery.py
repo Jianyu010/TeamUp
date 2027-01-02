@@ -1599,6 +1599,7 @@ def test_a_withdrawn_policy_does_not_clear_the_record(lab, turn):  # noqa: F811
         wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
         time.sleep(1)
         assert_kept(lab, task, event, record)
+        before = {*sent(lab, task), f"wake-{event}"}
     assert_kept(lab, task, event, record)
     # The same permission is back: the next start still knows the group and stops it.
     lab.policy.touch(mode=0o600)
@@ -1606,4 +1607,12 @@ def test_a_withdrawn_policy_does_not_clear_the_record(lab, turn):  # noqa: F811
     with client(lab, "again"):
         wait_until(lambda: lines(lab, "again", task, "leftover_stopped"))
         assert_gone(dsh)
-        assert_one_notice(lab, task, event)
+        if not turn.endswith("waits"):
+            assert_one_notice(lab, task, event)
+            return
+        # The question that waited is answered now, in one new turn with a record of its own.
+        wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
+        wait_until(lambda: set(sent(lab, task)) - before, 30)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
+        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
