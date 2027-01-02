@@ -455,33 +455,42 @@ def test_task_parameters_are_rejected_locally():
 
 
 def test_upstream_codes_are_returned_unchanged():
+    """Every code comes back as the Server gave it, and its text stands at the start of the answer.
+    Only the Board row of joining.md adds a line, to board_ack_required whichever call it comes
+    from. The not_found row of that table is for rooms on teamup_join_room, so a task that is not
+    found, and a finish the Server refuses, stay exactly as the Server said."""
+    board_line = "Next step: call teamup_get_board for this room, then teamup_ack_board with its version."
+
     async def scenario():
         client, upstream = coordinator()
-        for method, params, path, code in [
+        for method, params, path, code, message in [
             (
                 "list_tasks",
                 {"room_id": ROOM},
                 f"/rooms/{ROOM}/tasks",
                 "board_ack_required",
+                f"Server result\n{board_line}",
             ),
             (
                 "get_task",
                 {"room_id": ROOM, "task_id": TASK},
                 f"/rooms/{ROOM}/tasks/{TASK}",
                 "not_found",
+                "Server result",
             ),
             (
                 "finish_task",
                 {"room_id": ROOM, "task_id": TASK},
                 f"/rooms/{ROOM}/tasks/{TASK}/finish",
                 "conflict",
+                "Server result",
             ),
         ]:
             upstream.failures[path] = ClientError(code, "Server result")
             with pytest.raises(ClientError) as error:
                 await client.execute("key-a", method, params)
             assert error.value.code == code
-            assert error.value.message == "Server result"
+            assert error.value.message == message
 
     asyncio.run(scenario())
 
