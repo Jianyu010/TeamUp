@@ -176,9 +176,12 @@ def setup(path: Path, archive: Path, *, bundled: Path | None) -> None:
             print("You can delete the old shared MCP entry that sets TEAMUP_DSH_SESSION.")
         print("Start TeamUp again, then quit DeepSeek Harness completely and open it again.")
     except EndpointInUse:
-        raise ConfigError(
-            "Step 2: TeamUp is still running. Nothing was changed. Stop the Client and run the same command again."
-        ) from None
+        action = (
+            "In the TeamUp app choose Settings → Prepare for Update and wait for it to quit. "
+            "If you started the Client yourself, stop it there. Then run the same command again."
+            if sys.platform == "darwin" else "Stop the Client and run the same command again."
+        )
+        raise ConfigError(f"Step 2: TeamUp is still running. Nothing was changed. {action}") from None
     except ConfigError as error:
         if str(error).startswith("Step "):
             raise

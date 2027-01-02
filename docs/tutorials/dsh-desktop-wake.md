@@ -8,6 +8,8 @@ The `teamup-dsh-wake` bundle lets a local TeamUp Client queue a room mention int
 
 Open DeepSeek Harness Desktop once to create the desktop profile. If you use a custom `DSH_HOME`, set it in the terminal too. Use the command your shared chat gives you, or the example for your original profile below. If you have several profiles, use the one your chats already use.
 
+Setup looks for Desktop’s bundled `dsh` first. If you installed Desktop elsewhere, put the folder containing its bundled command first on `PATH` in the terminal you use for setup. A standalone npm copy may refuse to change the desktop profile. If that happens at step 4, setup restores the previous connection and Client profile. Check which command is on `PATH` before retrying.
+
 **On macOS**, select the connection in TeamUp, choose **Settings → Prepare for Update** and wait for TeamUp to quit. Ordinary Quit leaves the Client running. If you started the Client separately, stop it with its original launcher.
 
 ```sh
