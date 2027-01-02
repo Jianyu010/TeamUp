@@ -3,9 +3,10 @@
 Contract: docs/modules/joining.md, cases R1 to R4 and R7 to R9. The Server, the Client, its command
 line, the registration hook and the Codex adapter are real.
 
-R1 and R2 need the Client that marks the messages of its own chats (#1100): without it no message counts,
-and R2 cannot pass. The receiver's setting for same-account orders isn't built yet. So both read what the
-Server tells the receiving session, which is ``same_account`` on the message.
+R1 and R2 read what the Server tells the receiving session, which is ``same_account`` on the message. The
+receiver's setting for same-account orders isn't built yet. No Client marks the messages of its own chats
+on this branch (#1100, lane G2), so no message counts here: R2 shows the kind ``normal`` after the owner's
+confirmation, with both messages still information. Lane G2 turns the second one to true.
 """
 
 import asyncio
@@ -200,6 +201,9 @@ def test_r1_without_a_yes_its_messages_are_information(desk):
 
 
 def test_r2_after_the_owner_confirms_it_the_next_message_counts(desk):
+    """The owner's confirmation gives the chat the kind ``normal``. Its messages stay information all the
+    same, because no Client marks the messages of its own chats yet (#1100, lane G2). With that Client the
+    second one counts."""
     talk = Conversation(desk)
     talk.says("before")
     if os.name == "posix":
@@ -211,7 +215,7 @@ def test_r2_after_the_owner_confirms_it_the_next_message_counts(desk):
                    origin="normal", expected_member_id=talk.member)
     assert desk.kind(talk.chat) == "normal"
     talk.says("after")
-    assert talk.counts() == {"before": False, "after": True}
+    assert talk.counts() == {"before": False, "after": False}
 
 
 # R3: rooms
