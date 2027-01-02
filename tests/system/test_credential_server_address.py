@@ -698,7 +698,7 @@ def test_a_member_retired_while_its_session_is_withheld_is_archived(ws, relays, 
             "connect_binding": {"member_id": seen["Other"]},
         }[first_call]
         async with client.session(thread=agent) as call:
-            assert "new session" in await call(first_call, **arguments, error="member_retired")
+            assert "open a new chat" in await call(first_call, **arguments, error="member_retired")
             await call("list_rooms", error="member_retired")
 
     async def after_a_restart():
