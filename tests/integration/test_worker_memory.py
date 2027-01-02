@@ -384,6 +384,68 @@ def test_a_launch_without_an_exact_match_names_no_installation(after_v0_5_3, lau
         can_be_normal(desk)
 
 
+# A launch that the journal shows only after the Client's start (#1171, F2)
+
+
+@contextmanager
+def launched_later(desk):  # noqa: F811
+    """The Client starts while the journal names no worker. ``appears`` puts the launch back while it runs.
+
+    The second value is a session of the worker's installation that waits for the owner's decision. It
+    made its first call before the person signed in, so it hasn't joined by itself.
+    """
+    launches(desk, "ALTER TABLE launches RENAME TO later")
+    launches(desk, "CREATE TABLE launches AS SELECT * FROM later WHERE 0")
+
+    def appears():
+        launches(desk, "INSERT INTO launches SELECT * FROM later")
+
+    with desk.signed_out():
+        newcomer = desk.knock("workers", waits=True)
+    with desk.client():
+        assert desk.sql("SELECT * FROM worker_installations") == []
+        yield appears, newcomer
+
+
+@posix_workers
+@pytest.mark.parametrize("check", ["approval", "one-time call", "session list", "origin list"])
+def test_a_launch_that_appears_later_counts_at_the_next_check(after_v0_5_3, check):
+    """Each of these reads the journal again. The one that finds the launch already goes by it."""
+    desk = after_v0_5_3  # noqa: F811
+    with launched_later(desk) as (appears, newcomer):
+        session, member = member_without_a_kind(desk, "workers")
+        appears()
+        if check == "approval":
+            with pytest.raises(ClientError) as error:
+                desk.decide(newcomer, install="workers", owner_decision=True)
+            assert (error.value.code, desk.state(newcomer)) == ("conflict", "pending")
+        elif check == "one-time call":
+            assert refused(desk, session, member, "workers") == "conflict"
+        else:
+            desk.owner("sessions" if check == "session list" else "session_origins")
+        assert desk.sql("SELECT * FROM worker_installations") == [("workers",)]
+        is_for_workers(desk)
+        assert desk.sql("SELECT * FROM worker_installations") == [("workers",)], "the other one stays ordinary"
+
+
+@posix_workers
+@pytest.mark.parametrize("launch", ["two installations", "another member", "unfinished"])
+def test_a_later_launch_without_one_exact_match_names_no_installation(after_v0_5_3, launch):
+    """A later check follows the same rule as the start."""
+    desk = after_v0_5_3  # noqa: F811
+    if launch == "two installations":
+        saved_for(desk, "ordinary", "saved binding")
+    else:
+        launches(desk, "UPDATE launches SET member = ?", str(uuid4()) if launch == "another member" else None)
+    with launched_later(desk) as (appears, _):
+        appears()
+        for method in ("sessions", "session_origins"):
+            desk.owner(method)
+        can_be_normal(desk, "workers")
+        can_be_normal(desk)
+        assert desk.sql("SELECT * FROM worker_installations") == []
+
+
 def test_without_a_journal_nothing_changes(desk):  # noqa: F811
     for _ in range(2):
         with desk.client():

@@ -286,7 +286,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
 | gate/linux-st-workers-local-errors-failed | E99695 | Linux worker local error tests failed |
 | gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
-| gate/linux-st-workers-notices-failed | E99695 | Linux worker open notice and first-turn permission tests failed |
+| gate/linux-st-workers-notices-failed | E99695 | Linux worker open notice, first-turn permission and turn outage tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
