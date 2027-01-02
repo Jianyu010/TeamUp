@@ -14,6 +14,7 @@ journal around one chosen statement, so the statement fails as it does next to a
 import asyncio
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -27,11 +28,13 @@ from teamup_client._config import owner_key, read_config
 from teamup_client.ipc import ClientError, call
 from test_worker_client_loss import kill_client
 from test_worker_client_loss import lab as _lab_fixture
+from test_worker_early_mentions import key_of, settled, stored, unrestored
 from test_worker_early_mentions import limits as _limits_fixture
-from test_worker_early_mentions import settled
+from test_worker_early_mentions import reads as _reads_fixture
 from test_worker_launch_outage import (
     BOARD,
     JOIN_TASK,
+    Kept,
     Lost,
     LostLater,
     could_not_start,
@@ -53,6 +56,7 @@ from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 lab = _lab_fixture
+reads = _reads_fixture
 limits = _limits_fixture
 relay = _relay_fixture
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
@@ -189,6 +193,9 @@ def approved_workers(lab, kinds):
         for kind in kinds:
             db.execute("INSERT INTO worker_consents VALUES (?, ?, ?, ?, ?, 'allow')", (
                 str(uuid4()), sha256(lab.policy.read_bytes()).hexdigest(), kind, lab.asker, membership))
+    lab.ask = lambda task, key: peer(
+        "send_message", room_id=room, client_message_id=key, text="follow-up marker",
+        mention_member_id=launched(lab, task)["member"])["message_id"]
     lab.create = lambda kind: peer(
         "create_task", room_id=room, title=f"[ask:{kind}@{lab.leader}] Review",
         description="test task marker", client_task_id=secrets.token_hex(8))
@@ -198,6 +205,14 @@ def approved_workers(lab, kinds):
 def one(lab, fault):
     approved_workers(lab, ["dsh"])
     (lab.root / "dsh" / "hold").write_text("0")
+
+
+@pytest.fixture
+def pair(lab, fault):
+    kinds = ["dsh", "codex"]
+    approved_workers(lab, kinds)
+    for kind in kinds:
+        (lab.root / kind / "hold").write_text("0")
 
 
 @pytest.fixture
@@ -290,18 +305,25 @@ def test_a_locked_journal_does_not_end_a_launch_that_waited_for_the_next_client(
         assert fault.seen == times, "the journal was not locked as often as planned"
 
 
-def test_an_outage_right_after_the_failed_read_does_not_forget_the_launch(lab, relay, fault, one):
-    """The approval can't be read in the first pass, and the Server is away in the next one."""
+def test_an_outage_right_after_the_failed_read_does_not_forget_the_launch(lab, relay, fault, pair):
+    """The Server doesn't answer this one worker when it is tried again. A later task doesn't wait for it."""
+    kept = Kept(relay)
     task, = leave_waiting(lab, relay)
+    joined = next(data for data in kept.asked if JOIN_TASK in data)
+    worker = re.search(rb"(?i)\r\nauthorization: ([^\r]+)", joined)[1]  # Only its own requests carry this.
     fault.fail(APPROVAL, times=1)
+    relay.drop = re.compile(re.escape(worker))
     with client(lab, "again", impatient=True, ready=None):
         looks_for_new_tasks(lab, "again")
-        relay.down()
         assert fault.seen == 1
-        time.sleep(5)  # At least one pass without the Server.
-        relay.up()
-        once_connected(lambda: messages(lab))
+        before = relay.dropped
+        wait_until(lambda: relay.dropped > before, 20)
+        later = lab.create("codex")
+        wait_until(lambda: answers(lab, later), 40)
+        assert launched_state(lab, task) == "queued", said(lab, "again")
+        relay.drop = None
         assert_answered_once(lab, "again", task)
+        assert_answered_once(lab, "again", later, "codex")
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["no restart", "restart"])
@@ -357,6 +379,29 @@ def test_an_error_that_stays_ends_the_launch_at_the_limit(lab, fault, one, limit
         time.sleep(2)
         assert launched_state(lab, task) == "blocked"
         assert turns(lab.root / "dsh") == 1, "only the probe has run"
+
+
+@pytest.mark.parametrize("times", [1, 6], ids=["once", "for a while"])
+def test_a_question_that_waits_for_its_worker_survives_a_failed_read(lab, fault, one, reads, times):
+    """The Server says nothing about the worker at first, and then the approval can't be read."""
+    with client(lab, "before", impatient=True):
+        task = lab.create("dsh")
+        assert_answered_once(lab, "before", task)
+        wait_until(lambda: reads.lead)
+    with lab.dev.daemon():  # A Client without workers: the question waits for the next one.
+        question = lab.ask(task, "question")
+        wait_until(lambda: question in stored(lab))
+    with unrestored(lab, reads, "after", task):
+        wait_until(lambda: stored(lab)[question] == "waiting")
+        fault.fail(APPROVAL, times=times)
+        wait_until(lambda: fault.seen, 20)
+        reads.lost = lambda: False
+        key = key_of(lab, question)
+        wait_until(lambda: [row for row in messages(lab) if row["client_message_id"] == key], 40)
+        answer, = [row["text"] for row in messages(lab) if row["client_message_id"] == key]
+        assert "SECOND" in answer, answer
+        assert fault.seen == times
+        assert turns(lab.root / "dsh") == 3, "the question ran more than once"
 
 
 def test_an_admitted_worker_stays_active_when_that_is_hard_to_save(lab, relay, fault, one):
