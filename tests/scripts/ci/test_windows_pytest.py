@@ -258,7 +258,7 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
-    # Eleven jobs since #1045 split the Server unit tests: ten before it.
+    # Twelve jobs since task 331 gave the joining tests their own: eleven before it.
     for text in (
         f"python -m pytest {options}", "-p no:cacheprovider",
         # The plugin reads the listed exclusions; the step that runs them must not load it.
@@ -267,7 +267,7 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
         # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
         "    timeout-minutes: 30\n", "        timeout-minutes: 20\n", "        timeout-minutes: 5\n",
     ):
-        assert windows.count(text) == 11, text
+        assert windows.count(text) == 12, text
     assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
 
 
@@ -828,7 +828,7 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
     tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
-    assert len(tested) == 11  # ten before #1045 split the Server unit tests
+    assert len(tested) == 12  # eleven before task 331 gave the joining tests their own job
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
@@ -970,7 +970,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
         name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
         if name and "Windows" in name.group(1):
             windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
-    assert len(windows) == 13  # twelve before #1045 split the Server unit tests
+    assert len(windows) == 14  # thirteen before task 331 gave the joining tests their own job
     for name, informational in windows.items():
         assert informational is (name not in required), name
 

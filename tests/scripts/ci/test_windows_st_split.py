@@ -1,8 +1,9 @@
-"""The split of ``3 · Windows ST`` into two jobs that run at once (#1031).
+"""The split of ``3 · Windows ST`` into three jobs that run at once (#1031, task 331).
 
-``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``, and
-``windows-st`` the rest of it and ``tests/plugin/mcp``. What a job runs is read from its command,
-and a new file has to be in exactly one of the two, whichever it is.
+``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``,
+``windows-st-joining`` the joining, message control and worker files, and ``windows-st`` the rest
+of it and ``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
+in exactly one of them, whichever it is.
 """
 
 from __future__ import annotations
@@ -20,8 +21,8 @@ from test_system_jobs import ROOT, _expanded, _jobs, _key, _needs, _problems
 from scripts.ci import unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
-REST, IDENTITY = "windows-st", "windows-st-identity"
-PARTS = (REST, IDENTITY)
+REST, IDENTITY, JOINING = "windows-st", "windows-st-identity", "windows-st-joining"
+PARTS = (REST, IDENTITY, JOINING)
 # What the one job ran before the split, as its command named it.
 BEFORE = ("tests/integration", "tests/plugin/mcp")
 
@@ -78,13 +79,22 @@ def test_the_identity_job_runs_the_dsh_and_member_origin_files():
         assert _part(IDENTITY).covers(file) is planned, file
 
 
-def test_the_two_jobs_run_nothing_that_the_former_job_did_not_run():
+def test_the_joining_job_runs_exactly_the_joining_message_control_and_worker_files():
+    """With them the former job would take more than 15 minutes (task 331)."""
+    groups = ("tests/integration/test_joining_", "tests/integration/test_worker_",
+              "tests/integration/test_message_controls.py")
+    planned = {file for file in _files() if file.startswith(groups)}
+    assert all(any(file.startswith(group) for file in planned) for group in groups), planned
+    assert {file for file in _files() if _part(JOINING).covers(file)} == planned
+
+
+def test_the_jobs_run_nothing_that_the_former_job_did_not_run():
     others = set(unrun_tests.test_files(ROOT)) - _files()
     for name in PARTS:
         assert [file for file in sorted(others) if _part(name).covers(file)] == [], name
 
 
-def test_pytest_itself_collects_every_test_in_exactly_one_of_the_two_jobs():
+def test_pytest_itself_collects_every_test_in_exactly_one_of_the_jobs():
     """The checks above read the command; a hook in a conftest can undo its --ignore-glob."""
     def collect(arguments: tuple[str, ...]) -> list[str]:
         # A file that this platform cannot import is missing from the whole and the parts alike.
@@ -103,9 +113,9 @@ def test_pytest_itself_collects_every_test_in_exactly_one_of_the_two_jobs():
          *_expanded(run.paths))
         for run in map(_part, PARTS)
     ]
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(len(commands) + 1) as pool:
         whole, *parts = pool.map(collect, [BEFORE, *commands])
-    # Sorted lists, not sets: a test that both jobs run is an error too.
+    # Sorted lists, not sets: a test that two jobs run is an error too.
     assert sorted(node for part in parts for node in part) == sorted(whole)
 
 
@@ -147,13 +157,13 @@ def test_a_listed_exclusion_in_any_file_runs_in_the_job_that_leaves_it_out():
         assert len(found) == 1, (file, found)
 
 
-def test_the_two_jobs_run_at_once():
+def test_the_jobs_run_at_once():
     for name in PARTS:
         _part(name)
         assert not set(_needs(_jobs()[name])) & set(PARTS), f"{name} waits for the other part"
 
 
-def test_the_summary_job_needs_both_parts_and_is_green_when_every_job_passed():
+def test_the_summary_job_needs_every_part_and_is_green_when_every_job_passed():
     assert set(PARTS) <= set(_needs(_jobs()["system-test-results"]))
     assert _problems({}) == []
 
