@@ -1,8 +1,9 @@
-"""The split of ``3 · Windows ST`` into three jobs that run at once (#1031, #1118).
+"""The split of ``3 · Windows ST`` into four jobs that run at once (#1031, #1118, #1129).
 
 ``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``,
-``windows-st-chats`` the files about the mark of the owner's own chats, and ``windows-st`` the rest
-of it and ``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
+``windows-st-chats`` the files about the mark of the owner's own chats, ``windows-st-joining`` the
+files about joining, workers and message controls, and ``windows-st`` the rest of it and
+``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
 in exactly one of them, whichever it is.
 """
 
@@ -21,8 +22,8 @@ from test_system_jobs import ROOT, _expanded, _jobs, _key, _needs, _problems
 from scripts.ci import unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
-REST, IDENTITY, CHATS = "windows-st", "windows-st-identity", "windows-st-chats"
-PARTS = (REST, IDENTITY, CHATS)
+REST, IDENTITY, CHATS, JOINING = "windows-st", "windows-st-identity", "windows-st-chats", "windows-st-joining"
+PARTS = (REST, IDENTITY, CHATS, JOINING)
 # What the one job ran before the split, as its command named it.
 BEFORE = ("tests/integration", "tests/plugin/mcp")
 
@@ -41,7 +42,8 @@ def _files() -> set[str]:
 NEW = {
     "tests/integration/test_new.py", "tests/integration/new_test.py", "tests/integration/new/test_new.py",
     "tests/integration/test_dsh.py", "tests/integration/test_member_new.py",
-    *(f"tests/integration/{name}{end}" for name in ("test_dsh_new", "test_member_origin_new", "test_own_chat_mark_new")
+    *(f"tests/integration/{name}{end}" for name in (
+        "test_dsh_new", "test_member_origin_new", "test_own_chat_mark_new", "test_joining_new", "test_worker_new")
       for end in (".py", "/test_new.py", "/new_test.py", "/new/test_new.py", "/test_dsh_new.py")),
     "tests/integration/new/test_dsh_new.py", "tests/integration/new/test_member_origin_new.py",
     "tests/integration/new/test_dsh_new/test_new.py", "tests/plugin/mcp/test_new.py",
@@ -50,6 +52,12 @@ NEW = {
     # Names like the ones the chats job takes, and the same name in other folders.
     "tests/integration/test_own_chat_new.py", "tests/integration/new/test_own_chat_mark.py",
     "tests/integration/new/test_own_chat_mark_new/test_new.py", "tests/plugin/mcp/test_own_chat_mark.py",
+    # The same for the joining job.
+    "tests/integration/test_join_new.py", "tests/integration/test_workers_new.py",
+    "tests/integration/test_message_controls_new.py", "tests/integration/new/test_message_controls.py",
+    *(f"{folder}/{name}.py" for folder in ("tests/integration/new", "tests/plugin/mcp")
+      for name in ("test_joining_new", "test_worker_new", "test_joining_new/test_new", "test_worker_new/test_new")),
+    "tests/plugin/mcp/test_message_controls.py",
 }
 
 
@@ -87,6 +95,15 @@ def test_the_chats_job_runs_exactly_the_files_about_the_mark_of_own_chats():
     planned = {file for file in _files() if file.startswith("tests/integration/test_own_chat_mark")}
     assert len(planned) >= 3, planned
     assert {file for file in _files() if _part(CHATS).covers(file)} == planned
+
+
+def test_the_joining_job_runs_exactly_the_joining_worker_and_message_control_files():
+    """With them the former job did not get through its files in 20 minutes any more (#1129)."""
+    groups = ("tests/integration/test_joining_", "tests/integration/test_worker_",
+              "tests/integration/test_message_controls.py")
+    planned = {file for file in _files() if file.startswith(groups)}
+    assert all(any(file.startswith(group) for file in planned) for group in groups), planned
+    assert {file for file in _files() if _part(JOINING).covers(file)} == planned
 
 
 def test_the_jobs_run_nothing_that_the_former_job_did_not_run():
@@ -156,6 +173,13 @@ def test_a_listed_exclusion_in_any_file_runs_in_the_job_that_leaves_it_out():
                 found.append(name)
         assert found == [name for name in PARTS if _part(name).covers(file)], file
         assert len(found) == 1, (file, found)
+
+
+@pytest.mark.parametrize("name", PARTS)
+def test_each_part_has_20_minutes_for_its_tests(name):
+    """A part that grows too long is split again, and its limit stays."""
+    (step,) = re.findall(r"- name: Run the tests, without the listed exclusions\n((?: {8}.*\n| *\n)+)", _jobs()[name])
+    assert "timeout-minutes: 20\n" in step
 
 
 def test_the_jobs_run_at_once():

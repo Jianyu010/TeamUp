@@ -311,6 +311,8 @@ class ConsoleSession:
     token: str = field(repr=False)
     revision: int = 0
     member_id: str | None = None
+    # How the chat joined, read when its row is described (joining.md).
+    admission: Callable[[], dict] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -383,6 +385,10 @@ class SessionLifecycle(Protocol):
     async def console_session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None
     ) -> dict: ...
+
+    async def console_remove_session(self, session_id: str) -> dict: ...
+
+    async def console_sessions_seen(self, session_ids: list[str]) -> dict: ...
 
     async def console_retired_history(
         self,
@@ -937,6 +943,7 @@ class ConsoleReader:
             "harness": session.harness,
             "state": "ready",
             "member_id": None,
+            **(session.admission() if session.admission is not None else {}),
         }
         try:
             member = await self._read(session, "/members/me")
@@ -1307,6 +1314,22 @@ class ConsoleReader:
             return {"state": "not_found"}
         try:
             return await self._lifecycle.console_session_action(session_id, room_id, membership_id)
+        except ClientError as exc:
+            return {"state": exc.code}
+
+    async def session_remove(self, session_id: str) -> dict:
+        if self._lifecycle is None:
+            return {"state": "not_found"}
+        try:
+            return await self._lifecycle.console_remove_session(session_id)
+        except ClientError as exc:
+            return {"state": exc.code}
+
+    async def sessions_seen(self, session_ids: list[str]) -> dict:
+        if self._lifecycle is None:
+            return {"state": "ready"}
+        try:
+            return await self._lifecycle.console_sessions_seen(session_ids)
         except ClientError as exc:
             return {"state": exc.code}
 

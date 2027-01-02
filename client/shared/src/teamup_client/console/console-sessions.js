@@ -25,15 +25,17 @@ function historyError(state) {
   return "TeamUp could not load the history.";
 }
 
-export function sessionControls({request, changed, roomCommandError, sessionFor, restoreSessionFocus}) {
+export function sessionControls({request, changed, removed, roomCommandError, sessionFor, restoreSessionFocus}) {
   const get = (id) => document.getElementById(id);
   const panel = get("retired-sessions");
   const confirm = get("retire-dialog");
+  const removal = get("remove-dialog");
   const archive = get("retired-history");
   const status = get("session-action-status");
   const selector = get("archive-conversation");
   const notices = get("archived-notices");
   let retiring;
+  let removing;
   const busy = new Set();
   let subject;
   let conversations = [];
@@ -87,6 +89,26 @@ export function sessionControls({request, changed, roomCommandError, sessionFor,
     });
     get("retired-list").replaceChildren(...(entries.length ? entries : [node("p", "No retired sessions", "muted")]));
     if (subject && !retired.some((entry) => entry.id === subject.id)) archive.close();
+  }
+
+  async function remove(session) {
+    if (busy.has(session.id)) return;
+    busy.add(session.id);
+    status.textContent = "Removing…";
+    try {
+      const result = await request("/api/sessions/remove", {session: session.id}, {});
+      if (result.state !== "rejected") {
+        status.textContent = roomCommandError(result.state) ?? actionError(result.state);
+        return;
+      }
+      // The chat is out, also while the release of its member on the Server is still open.
+      status.textContent = session.label + " was removed from TeamUp.";
+      await removed(session);
+    } catch {
+      status.textContent = actionError("unavailable");
+    } finally {
+      busy.delete(session.id);
+    }
   }
 
   async function archived(params) {
@@ -225,6 +247,29 @@ export function sessionControls({request, changed, roomCommandError, sessionFor,
       restoreSessionFocus(session.id);
     }
   });
+  function confirmRemoval(session, label) {
+    if (removal.open || !session) return;
+    removing = {...session};
+    get("remove-description").textContent = "Remove " + (label ?? session.label) +
+      " from TeamUp? It loses access at once, and its member is released.";
+    removal.showModal();
+  }
+
+  get("cancel-removal").addEventListener("click", () => removal.close());
+  removal.addEventListener("close", () => {
+    if (removal.open || !removing) return;
+    const {id} = removing;
+    removing = null;
+    restoreSessionFocus(id);
+  });
+  get("confirm-removal").addEventListener("click", () => {
+    if (!removal.open) return;
+    const session = removing;
+    removing = null;
+    removal.close();
+    // A session that is gone by now is answered by the route: 200 when it is already out.
+    if (session) remove(session);
+  });
   get("close-archive").addEventListener("click", () => archive.close());
   archive.addEventListener("close", () => {
     subject = null;
@@ -234,5 +279,5 @@ export function sessionControls({request, changed, roomCommandError, sessionFor,
   selector.addEventListener("change", () => readHistory());
   get("archive-older").addEventListener("click", (event) => readHistory(event.currentTarget.dataset.before));
 
-  return {workspace, leave: act, canRetire, confirmRetirement};
+  return {workspace, leave: act, canRetire, confirmRetirement, confirmRemoval};
 }

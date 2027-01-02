@@ -269,9 +269,18 @@ async def _activate_client(
         deferred = await clean_answers(config.socket_path, commands, defer_locked=workers is not None)
         await startup.enter_async_context(coordinator.watching_inboxes())
         if workers is not None:
+            bindings = coordinator.bindings
+
+            def pending_message(identity, member, room):
+                bindings.require_session_binding(identity)
+                binding = bindings.binding_snapshot(bindings.sessions[identity])
+                if binding.member_id != member:
+                    return None
+                return commands.pending_message(binding, room)
+
             await startup.enter_async_context(workers.running(
-                coordinator.bindings.wake_allowed, coordinator.bindings.worker_actor, commands,
-                claim_leases=coordinator.bindings.claim_worker_leases, deferred=deferred,
+                bindings.wake_allowed, bindings.worker_actor, commands, pending_message,
+                claim_leases=bindings.claim_worker_leases, deferred=deferred,
             ))
         runtime.push_async_exit(startup.pop_all())
         return reader

@@ -989,6 +989,14 @@ class Coordinator:
     def _console_id(self, identity):
         return self.bindings.console_id(identity)
 
+    def _console_identity(self, session_id: str) -> tuple[str, str] | None:
+        """The identity behind a Console session ID, among the sessions this Client knows."""
+        known = {*self._sessions, *self.bindings.retired, *self.bindings.pending_retirements}
+        known.update(
+            (row["harness_instance_id"], row["session_key"]) for row in self._notices.sessions()
+        )
+        return next((identity for identity in known if self._console_id(identity) == session_id), None)
+
     def console_retired_sessions(self) -> list[dict]:
         return self.lifecycle.console_retired_sessions() if self.secure_private else []
 
@@ -1032,6 +1040,29 @@ class Coordinator:
                 result = await self._session_action(identity, room_id, membership_id)
                 return {"state": "ready", **result}
         raise ClientError("not_found", "Unknown or unapproved session")
+
+    async def console_remove_session(self, session_id: str) -> dict:
+        """The owner's rejection of one chat: what `teamup-client sessions reject` decides.
+
+        Only this decision: the Console cannot approve a session (joining.md).
+        """
+        identity = self._console_identity(session_id)
+        if identity is None:
+            raise ClientError("not_found", "Unknown session")
+        return await self._owner("decide_session", {
+            "harness_instance_id": identity[0], "session_key": identity[1], "state": "rejected",
+        })
+
+    async def console_sessions_seen(self, session_ids: list[str]) -> dict:
+        """What the page showed in My sessions is marked as seen (joining.md).
+
+        An ID this Client doesn't know is skipped; a chat that joins later is not marked.
+        """
+        identities = [
+            identity for identity in map(self._console_identity, session_ids) if identity is not None
+        ]
+        self._notices.mark_admissions_seen(identities)
+        return {"state": "ready"}
 
     async def console_retired_history(
         self,

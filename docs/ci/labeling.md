@@ -178,6 +178,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-workers-mentions-failed` | `3 · Linux ST · Workers · Mentions` |
 | `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
 | `gate/linux-st-workers-lifecycle-failed` | `3 · Linux ST · Workers · Lifecycle` |
+| `gate/linux-st-workers-notices-failed` | `3 · Linux ST · Workers · Notices` |
 | `gate/ai-review-failed` | `3 · AI Review` run failed for this pull request number and exact head commit |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
@@ -195,6 +196,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-st-failed` | `3 · Windows ST` |
 | `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
 | `gate/windows-st-chats-failed` | `3 · Windows ST · Chats` |
+| `gate/windows-st-joining-failed` | `3 · Windows ST · Joining` |
 | `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
@@ -274,6 +276,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-workers-mentions-failed | E99695 | Linux worker early mention integration tests failed |
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
 | gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
+| gate/linux-st-workers-notices-failed | E99695 | Linux worker open notice and first-turn permission tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
@@ -291,6 +294,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-st-failed | E99695 | Windows system tests failed |
 | gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
 | gate/windows-st-chats-failed | E99695 | Windows chat mark integration tests failed |
+| gate/windows-st-joining-failed | E99695 | Windows joining and worker integration tests failed |
 | gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
