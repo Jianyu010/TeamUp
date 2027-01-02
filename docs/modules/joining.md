@@ -57,15 +57,17 @@ The reason: an unreadable journal must not lock the person's ordinary chats out,
 
 ## Do its messages count as orders?
 
+Same-account orders are planned. So far no Client marks its messages or has the setting, so every message is information, whatever the member's kind is.
+
 **Not by joining.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
 
-Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. A yes at the terminal for a waiting session writes the [proof](member-origin.md#the-rules), and the member is then enrolled with the kind `normal`. In this candidate that kind makes no message count: the Client puts no mark on a message, so the Server's answer is false ([same-account orders](same-account-orders.md)). The mark comes with a later step.
+Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. Today a yes at the terminal lets the session in and writes the [proof](member-origin.md#the-rules). The second question will rest on that proof once the marks are there.
 
-It matters for few messages. They count only if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it. In this candidate no message counts yet, whatever the setting and the app: the Client puts no mark on a message. The mark comes with a later step.
+It will matter for few messages. A message will count only if the person switched on [same-account orders](same-account-orders.md), which will be off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it.
 
 - **Without a yes.** A session that joined by itself gets no proof. Its member has the kind `unknown`, and its messages are information. The person can still confirm single sessions with `teamup-client sessions origin`, as today.
 
-**Planned, step 9.** The question for each app, in Workspace and at the terminal, and taking the answer back. Until that step is there, every chat that joined by itself counts as one without a yes.
+**Planned, step 9.** The question for each app, in Workspace and at the terminal, and taking the answer back. Until that step is there, every chat that joined by itself is treated as a chat that nobody has said yes for, so its messages are information.
 
 ## Helper agents
 
@@ -218,7 +220,7 @@ Each step is one candidate with its tests. It also updates the older contract te
 | 6 | `dsh-setup`, and the setup sentence that names it | D1–D3, D6–D8, D10 |
 | 7 | The runs with a weaker model | W1–W3 |
 | 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
-| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself counts as one without a yes | B1–B4, and J19 with a yes for the app |
+| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself is treated as a chat that nobody has said yes for, so its messages are information | B1–B4, and J19 with a yes for the app |
 
 **Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
 
