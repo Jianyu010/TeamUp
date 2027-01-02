@@ -308,6 +308,58 @@ def world(socket_dir, profile):
     return run
 
 
+# A writer that is stopped hard in the middle of a write: the database is larger than its page
+# cache, so pages have been spilled and the journal is one that the next reader has to roll back
+# (#1152).
+STOPPED_WRITER = """
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.executemany("UPDATE sessions SET member_token = ?", [(f"half-written-{i}",) for i in range(2000)])
+print("ready", flush=True)
+time.sleep(120)
+"""
+
+
+def test_the_secret_check_survives_a_leftover_journal(tmp_path):
+    """The notices database of a Client that was stopped in the middle of a write."""
+    path = tmp_path / "client.sock.notices.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE sessions (id TEXT, member_token TEXT)")
+        db.executemany("INSERT INTO sessions VALUES (?, ?)", [(f"s{i}", f"old-token-{i}") for i in range(2000)])
+        db.commit()
+    writer = subprocess.Popen([sys.executable, "-c", STOPPED_WRITER, str(path)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert writer.stdout.readline().strip() == "ready", "the writer did not reach its write"
+    finally:
+        writer.kill()
+        writer.wait()
+    journal = path.with_name(path.name + "-journal")
+    assert journal.exists(), "the writer left no journal"
+    # The leftovers are what the check has to survive: a read-only connection cannot read them.
+    scratch = tmp_path / "scratch.sqlite3"
+    shutil.copyfile(path, scratch)
+    shutil.copyfile(journal, scratch.with_name(scratch.name + "-journal"))
+    with pytest.raises(sqlite3.OperationalError, match="readonly"), closing(
+            sqlite3.connect(f"{scratch.as_uri()}?mode=ro", uri=True)) as db:
+        db.execute("SELECT count(*) FROM sessions").fetchone()
+
+    here = World.__new__(World)
+    here.dsh = SimpleNamespace(socket_path=tmp_path / "client.sock", install_key="install-key",
+                               log=tmp_path / "client.log")
+    here.directory = tmp_path
+    here.printed = []
+    (tmp_path / "dsh.log").write_text("nothing secret in DSH's log", "utf-8")
+    (tmp_path / "client.log").write_text("nothing secret in the Client's log", "utf-8")
+    here.assert_no_secret_was_printed()
+    assert journal.exists(), "the check changed the stopped Client's files"
+    # The check is as strict as before: a token that was printed is still found.
+    here.printed = ["old-token-7 was printed"]
+    with pytest.raises(AssertionError, match="A binding key or member token was printed"):
+        here.assert_no_secret_was_printed()
+
+
 def chats(count):
     return [f"session-{uuid4()}" for _ in range(count)]
 
