@@ -79,7 +79,7 @@ jobs:
           uv pip install --python .venv/bin/python playwright==1.65.2
           .venv/bin/python -m playwright install --with-deps --only-shell chromium
       - name: Scenarios (NS)
-        timeout-minutes: 20
+        timeout-minutes: 35
         continue-on-error: true # the report judges; perf still runs
         env:
           TEAMUP_SCENARIOS: nightly

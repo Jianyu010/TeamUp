@@ -478,7 +478,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .task-lane[data-selected="false"] { display: none; }
 }
 
-.session-panel { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
+.session-panel { grid-template-rows: auto minmax(62px, 1fr) minmax(0, auto); }
+.session-options {
+  display: grid; grid-auto-rows: max-content; gap: 8px; min-height: 0;
+  overflow: hidden auto; scrollbar-width: thin;
+  /* Leave the focus outline inside the scroll area without moving the controls. */
+  margin: -4px; padding: 4px; scroll-padding: 6px;
+}
 #session-menu {
   position: fixed; z-index: 10; width: max-content; max-width: calc(100% - 12px);
   max-height: calc(100% - 12px); overflow: auto; padding: 4px; border: 1px solid var(--edge);
