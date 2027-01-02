@@ -653,6 +653,10 @@ the launch failure rules. If the journal cannot be written while the launch
 records its ending, the launch stays `queued` and this Client keeps trying
 to record that ending.
 
+A question that waits for its worker goes on waiting, under the same clock
+and the same limit, while that worker's row has no outcome yet or its
+consent cannot be read. A real refusal stays as it is.
+
 At the limit a worker is admitted only if every one of these calls has been
 answered: it has a member identity, belongs to the room, has acknowledged
 the current Board and participates in the task. An effect that is visible

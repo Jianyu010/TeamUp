@@ -455,14 +455,15 @@ class Supervisor:
                 continue
             if worker.task in self.unstopped:
                 continue  # Its group may still run: no new turn and no notice for it in this start.
-            self.unreadable.discard(worker.task)
             if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
                     and worker.kind in self.policy.harnesses
                     and ((is_uuid(worker.member) and is_integer(worker.epoch, 1))
                          or (row[7] == "queued" and worker.member is None and worker.epoch is None))):
+                self.unreadable.discard(worker.task)  # Really refused.
                 _log("restore_refused")
                 continue
             if worker.session in self.active:
+                self.unreadable.discard(worker.task)  # Restored.
                 continue
             # The Client delivers this worker's mentions from the claim on, also when
             # the attempt to take it back does not restore it.
@@ -473,6 +474,7 @@ class Supervisor:
                     # Identify the session even though this process cannot resume.
                     await self._child(worker, "binding_status")
                     if worker.member is None:
+                        self.unreadable.discard(worker.task)  # This start cannot resume it.
                         continue
                 if self.approvals:
                     worker.consent = self.approvals.restore(worker.task, worker.kind)
@@ -482,6 +484,7 @@ class Supervisor:
                     pending = self.pending_message((self.install_id, worker.session), worker.member, self.room)
                     self._resume_notice(worker, pending)
                 if rejected:
+                    self.unreadable.discard(worker.task)  # Only the notice can resume it.
                     continue  # Only the notice can resume. Its sender rechecks authority.
             except _FAILURES as exc:
                 if isinstance(exc, ClientError) and exc.code == "unavailable":
@@ -505,8 +508,10 @@ class Supervisor:
                         self.unreadable.add(worker.task)
                         _log("restore_unreadable", worker.number, journal)
                         continue
+                self.unreadable.discard(worker.task)  # Really refused.
                 _log("restore_refused", worker.number, exc)
                 continue
+            self.unreadable.discard(worker.task)  # Restored.
             self.active[worker.session] = worker
             # Schedule the approved first turn ahead of every queued mention.
             if row[7] == "queued":
@@ -518,7 +523,7 @@ class Supervisor:
                 (worker.task,),
             ):
                 self._schedule(self._reply(worker, event))
-        if temporary is not None:
+        if temporary is not None and only is None:
             raise temporary
         # A pass that ends has an outcome for every worker the journal holds.
         self.restored_once = True
@@ -993,8 +998,12 @@ class Supervisor:
         # verifiable room event. It must never be a reason to run a CLI.
         return False
 
-    def _held_worker(self, session):
-        """The worker this journal still holds for a session, or None."""
+    def _held_worker(self, session, *, raise_unreadable=False):
+        """The worker this journal still holds for a session, or None.
+
+        With `raise_unreadable`, a failed read of the Client's own saved data is raised
+        instead of being taken for "no worker".
+        """
         row = self.db.execute("""
             SELECT task, number, kind, session, member, epoch FROM launches
             WHERE session=? AND grant_id=? AND state IN ('active', 'queued')
@@ -1005,6 +1014,10 @@ class Supervisor:
         try:
             if self.approvals:
                 worker.consent = self.approvals.restore(worker.task, worker.kind)
+        except sqlite3.Error:
+            if raise_unreadable:
+                raise
+            return None
         except _FAILURES:
             return None
         return worker
@@ -1062,31 +1075,38 @@ class Supervisor:
         waits with it, and a real refusal is decided without waiting. A binding that
         cannot be confirmed for the moment is not a refusal either: the mention keeps
         waiting, and none of its time passes, until the Server answers about that
-        binding again.
+        binding again. A failed read of the Client's own saved data is no answer
+        either: the mention waits under the same clock and limit.
         """
         wake = self.restoring.setdefault(session, asyncio.Event())
         waited, reachable, probe = 0.0, True, 0.0
         while self.enabled:
-            worker = self._held_worker(session)
-            if worker is None or self._taken(session, event) is not None:
-                return
-            # A refusal that needs no answer from the Server is decided at once.
-            if self._refusal(worker, confirmed=False) is not None:
-                return
             now = time.monotonic()
-            unconfirmed = not self._permitted(worker)
-            if unconfirmed and now >= probe:
-                # The permission check reads this worker's own binding, so it is a
-                # refusal only in the pass in which the Server has answered about it.
-                reachable = await self._confirmed(worker)
-                probe = time.monotonic() + 2
-                unconfirmed = not reachable
-                if reachable and self._refusal(worker) is not None:
+            try:
+                worker = self._held_worker(session, raise_unreadable=True)
+                if worker is None or self._taken(session, event) is not None:
                     return
-            if unconfirmed:
-                reachable = False  # Nothing is decided, and no time passes, meanwhile.
-            elif session in self.active or self.restored_once:
-                return
+                # A refusal that needs no answer from the Server is decided at once.
+                if self._refusal(worker, confirmed=False) is not None:
+                    return
+                unconfirmed = not self._permitted(worker)
+            except sqlite3.Error:
+                # Not known yet, so nothing is decided.
+                worker = None
+                unconfirmed = False
+            if worker is not None:
+                if unconfirmed and now >= probe:
+                    # The permission check reads this worker's own binding, so it is a
+                    # refusal only in the pass in which the Server has answered about it.
+                    reachable = await self._confirmed(worker)
+                    probe = time.monotonic() + 2
+                    unconfirmed = not reachable
+                    if reachable and self._refusal(worker) is not None:
+                        return
+                if unconfirmed:
+                    reachable = False  # Nothing is decided, and no time passes, meanwhile.
+                elif session in self.active or (self.restored_once and worker.task not in self.unreadable):
+                    return
             protected = not self.restore_failed and (
                 self.restore_started is None or now - self.restore_started < FIRST_RESTORE_SECONDS
             )
@@ -1094,7 +1114,7 @@ class Supervisor:
                 # The Client checks the limit before it starts the next retry.
                 if waited >= MENTION_WAIT_SECONDS:
                     return
-                if now >= probe:
+                if worker is not None and now >= probe:
                     reachable = await self._reachable(worker)
                     probe = time.monotonic() + 2
             try:
