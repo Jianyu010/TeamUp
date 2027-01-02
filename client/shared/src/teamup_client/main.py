@@ -91,7 +91,7 @@ def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
     dsh_connect=None, dsh_state_reader=None, workers=None, read_worker_history=None,
-    worker_manager=None, console_mode=False,
+    worker_manager=None, console_mode=False, can_quit=False,
 ):
     if workers is not None:
         drivers = {**drivers, "managed-worker": workers}
@@ -111,7 +111,7 @@ def build_coordinator(
         bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console,
         sender=NativeSender, watcher=partial(NativeWatcher, upstream), inbox_reader=NativeInbox,
         review_worker=workers.review if workers is not None else None,
-        worker_manager=worker_manager,
+        worker_manager=worker_manager, profile_path=getattr(config, "profile_path", None), can_quit=can_quit,
     )
     bindings.set_lifecycle_callbacks(
         start_session=coordinator.start_session, stop_session=coordinator.stop_session,
@@ -172,7 +172,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, profile_path=None,
-    personal=None, worker_policy=None, worker_manager=None, console_mode=False,
+    personal=None, worker_policy=None, worker_manager=None, console_mode=False, can_quit=False,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(
@@ -226,7 +226,7 @@ async def _activate_client(
             read_worker_history=partial(worker_history, config.socket_path),
             worker_manager=worker_manager,
             signed_in_console=signed_in_console, console_mode=console_mode,
-            open_console=open_console,
+            open_console=open_console, can_quit=can_quit,
             transport_ready=transport_ready,
             dsh_connect=(
                 _dsh_connect_hook(profile_path, config.socket_path)
@@ -443,7 +443,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     reader = await _activate_client(
                                         replacement, updated, open_desktop, signed_in_console=True,
                                         transport_ready=transport_ready, renewal_secret=renewal_secret,
-                                        profile_path=path, worker_manager=manager,
+                                        profile_path=path, worker_manager=manager, can_quit=allow_stop_for_update,
                                     )
 
                                 updated = await sign_in_profile(
@@ -461,7 +461,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     attach = open_desktop if desktop else partial(open_desktop, session=session)
                     reader = await _activate_client(
                         activation, updated, attach, signed_in_console=True,
-                        transport_ready=transport_ready, profile_path=path, worker_manager=manager,
+                        transport_ready=transport_ready, profile_path=path, worker_manager=manager, can_quit=allow_stop_for_update,
                     )
                     served_destination[0] = updated.destination
                     served_key[0] = updated.destination_key
@@ -470,7 +470,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 reader = None if needs_login else await _activate_client(
                     activation, config, open_desktop, transport_ready=transport_ready, console_mode=console,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
-                    profile_path=path, personal=personal, worker_manager=manager,
+                    profile_path=path, personal=personal, worker_manager=manager, can_quit=allow_stop_for_update,
                     **({"worker_policy": worker_policy} if worker_policy else {}),
                 )
                 if desktop:
