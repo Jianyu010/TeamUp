@@ -613,7 +613,7 @@ jobs:
         run: |
           # Bash matches GLOBIGNORE against each expanded path, including the directory prefix.
           # Pytest would still run explicitly named files even with --ignore.
-          GLOBIGNORE='tests/integration/test_worker_approval.py:tests/integration/test_worker_client_loss.py:tests/integration/test_worker_first_turn_permission.py:tests/integration/test_worker_interruption_notices.py:tests/integration/test_worker_launch_outage.py:tests/integration/test_worker_open_notice.py:tests/integration/test_worker_sharing.py:tests/integration/test_worker_local_read_error.py:tests/integration/test_worker_notice_recovery.py:tests/integration/test_worker_early_mentions.py:tests/integration/test_worker_finished_answer.py'
+          GLOBIGNORE='tests/integration/test_worker_approval.py:tests/integration/test_worker_client_loss.py:tests/integration/test_worker_first_turn_permission.py:tests/integration/test_worker_interruption_notices.py:tests/integration/test_worker_launch_outage.py:tests/integration/test_worker_open_notice.py:tests/integration/test_worker_turn_outage.py:tests/integration/test_worker_sharing.py:tests/integration/test_worker_local_read_error.py:tests/integration/test_worker_notice_recovery.py:tests/integration/test_worker_early_mentions.py:tests/integration/test_worker_finished_answer.py'
           uv run --no-sync python -m pytest -q tests/integration/test_worker_* \
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers.jsonl
       - name: Keep outcomes
@@ -750,6 +750,7 @@ jobs:
           uv run --no-sync python -m pytest -q
           tests/integration/test_worker_first_turn_permission.py
           tests/integration/test_worker_open_notice.py
+          tests/integration/test_worker_turn_outage.py
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers-notices.jsonl
       - name: Keep outcomes
         if: ${{ !cancelled() }}

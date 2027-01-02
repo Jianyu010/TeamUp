@@ -49,7 +49,7 @@ All checks below are enabled and follow this contract. Checks marked required ap
 | `3 · Linux ST · Workers · Local Errors` | 3 | `ubuntu-24.04` | `test_worker_local_read_error.py` | Yes | `gate/linux-st-workers-local-errors-failed` | Enabled |
 | `3 · Linux ST · Workers · Recovery` | 3 | `ubuntu-24.04` | `test_worker_notice_recovery.py` | Yes | `gate/linux-st-workers-recovery-failed` | Enabled |
 | `3 · Linux ST · Workers · Lifecycle` | 3 | `ubuntu-24.04` | `test_worker_approval.py`, `test_worker_client_loss.py`, `test_worker_interruption_notices.py`, `test_worker_launch_outage.py`, `test_worker_sharing.py` | Yes | `gate/linux-st-workers-lifecycle-failed` | Enabled |
-| `3 · Linux ST · Workers · Notices` | 3 | `ubuntu-24.04` | `test_worker_first_turn_permission.py`, `test_worker_open_notice.py` | Yes | `gate/linux-st-workers-notices-failed` | Enabled |
+| `3 · Linux ST · Workers · Notices` | 3 | `ubuntu-24.04` | `test_worker_first_turn_permission.py`, `test_worker_open_notice.py`, `test_worker_turn_outage.py` | Yes | `gate/linux-st-workers-notices-failed` | Enabled |
 | `3 · Linux ST · Console` | 3 | `ubuntu-24.04` | `uv run --no-sync pytest -q tests/system/test_console_*.py` runs the Console against a real Server and Client: sign-in, revoked sessions, recovery, room reads and tasks | Yes | `gate/linux-st-console-failed` | Enabled |
 | `3 · Linux ST · 跨组件` | 3 | `ubuntu-24.04` | Remaining `tests/system/` files after excluding Console, Move and Personal | Yes | `gate/linux-st-cross-failed` | Enabled |
 | `3 · Linux ST · 跨组件 · Move` | 3 | `ubuntu-24.04` | `test_connection_move.py` and `test_credential_server_address.py` | Yes | `gate/linux-st-cross-move-failed` | Enabled |
