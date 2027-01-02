@@ -9,6 +9,7 @@ before it reports ready, and that the Windows TCP endpoint check is unchanged.
 import json
 import os
 import socket
+import sys
 import tempfile
 import types
 from pathlib import Path
@@ -59,7 +60,7 @@ def _fake_unix_socket_module(outcomes):
 
 
 def test_client_is_ready_waits_for_unix_socket_to_listen(tmp_path, monkeypatch):
-    if not hasattr(socket, "AF_UNIX"):
+    if sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
         # Windows has no AF_UNIX here: stand in for the bound socket file with a
         # file whose is_socket() is true, and for the connection with a fake.
         path = tmp_path / "client.sock"
