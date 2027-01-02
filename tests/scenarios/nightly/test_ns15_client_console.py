@@ -5,6 +5,7 @@ import sys
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -504,8 +505,10 @@ def test_browser_keeps_a_session_card_in_reach_in_a_small_window(client_workspac
     ) as (page, expect):
         page.goto(url, wait_until="domcontentloaded")
         cards = page.locator("#sessions button[data-session]")
+        removals = page.locator("#sessions").get_by_role("button", name=re.compile("^Remove "))
         retired = page.locator("#retired-sessions")
         expect(cards).to_have_count(len(developer.bindings))
+        expect(removals).to_have_count(len(developer.bindings))
         # Every control below the list takes its height before anything is measured.
         controls = ["open-retention", "wake-on-mention", "codex-owner-release", "retired-summary"]
         for control in controls:
@@ -527,17 +530,20 @@ def test_browser_keeps_a_session_card_in_reach_in_a_small_window(client_workspac
                 expect(card).to_have_attribute("aria-pressed", "true")
 
             # The keyboard reaches every control, and nothing cuts its focus outline.
+            # The first one is the button that removes the last chat.
             cards.last.focus()
             reached = []
-            for _ in controls:
+            for number in range(len(controls) + 1):
                 page.keyboard.press("Tab")
+                if not number:
+                    expect(removals.last).to_be_focused()
                 focused = page.evaluate(f"({VISIBLE})(document.activeElement)")
                 assert focused["outline"] > 0, f"no focus outline at {size}: {focused}"
                 assert focused["cut"] + focused["outline"] <= 0.5, (
                     f"the focus outline is cut at {size}: {focused}"
                 )
                 reached.append(focused["id"])
-            assert reached == controls, size
+            assert reached == ["", *controls], size
 
             # Opening the last one takes no room from the card either.
             page.keyboard.press("Enter")
@@ -547,6 +553,157 @@ def test_browser_keeps_a_session_card_in_reach_in_a_small_window(client_workspac
             expect(page.locator("#retired-summary")).to_be_focused()
             page.keyboard.press("Enter")
             expect(retired).not_to_have_attribute("open", "")
+
+
+# Every box of the session list, in the page's order, read in one step. ``text`` holds the
+# lines of a card that are shown, each cut to the card.
+LIST_BOXES = """(list) => {
+  const box = (element, within) => {
+    const own = element.getBoundingClientRect(), outer = within?.getBoundingClientRect() ?? own;
+    return {left: Math.max(own.left, outer.left), top: Math.max(own.top, outer.top),
+      right: Math.min(own.right, outer.right), bottom: Math.min(own.bottom, outer.bottom)};
+  };
+  return [...list.querySelectorAll("button")].map((button) => ({
+    kind: button.dataset.session ? "card" : button.textContent,
+    name: button.getAttribute("aria-label") ?? "",
+    box: box(button),
+    cut: [...button.querySelectorAll("strong")].some((line) => line.scrollWidth > line.clientWidth),
+    text: [...button.querySelectorAll("strong, small")]
+      .filter((line) => line.checkVisibility()).map((line) => box(line, button)),
+  }));
+}"""
+
+# The space at the sides of the focused button in the list, and what its outline needs.
+SIDES = """() => {
+  const button = document.activeElement, list = document.getElementById("session-scroll");
+  if (!list.contains(button)) return null;
+  const style = getComputedStyle(button), box = button.getBoundingClientRect();
+  const left = list.getBoundingClientRect().left + list.clientLeft;
+  return {
+    kind: button.dataset.session ? "card" : button.textContent,
+    outline: style.outlineStyle === "none" ? 0
+      : Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset)),
+    drawn: style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0,
+    space: Math.min(box.left - left, left + list.clientWidth - box.right),
+  };
+}"""
+
+
+def _overlap(one, other):
+    """How far two boxes lie over each other, in pixels; 0 when they only touch."""
+    wide = min(one["right"], other["right"]) - max(one["left"], other["left"])
+    high = min(one["bottom"], other["bottom"]) - max(one["top"], other["top"])
+    return min(wide, high) if min(wide, high) > 0.5 else 0
+
+
+@pytest.mark.parametrize("client_workspace", [{"bindings": 4}], indirect=True)
+@pytest.mark.scenario("NS-15.19", "Browser keeps Remove on the row of its session card")
+def test_browser_keeps_remove_on_the_row_of_its_card(client_workspace):
+    """Remove makes the list no longer, and no name or control covers it (#983)."""
+    api, developer, console, url, password, local, _peer = client_workspace
+    enrollment = api.call(
+        "POST",
+        "/v1/auth/login",
+        json={"username": "alice", "password": password},
+    )["access_token"]
+    # A long name of three words, a long one without a space, and a short one.
+    names = ["Nightlyconsole Accessibility Reviewer", "Accessibilityreviewerfornightlies", "Planner"]
+    for name, binding in zip(names, developer.bindings[1:], strict=True):
+        api.enroll(
+            enrollment,
+            name,
+            harness=binding["harness_instance_id"],
+            session=binding["session_key"],
+            token=binding["member_token"],
+        )
+    console_login(console, "alice", password)
+    with browser_page(
+        str(console.base_url), redact=(password, url.split("#", 1)[1])
+    ) as (page, expect):
+        loaded, held = [], []
+
+        def workspace(route):
+            # One chat has a blocked mention, so its card has a longer text and a third
+            # button. A later refresh waits: it would replace the rows that are measured.
+            if loaded:
+                held.append(route)
+                return
+            response = route.fetch()
+            body = response.json()
+            for session in body["sessions"]:
+                if session["member_id"] == local.member_id:
+                    session["wake_delivery"] = {
+                        "reason": "turn_uncertain",
+                        "action": "Open the chat and check its last turn.",
+                    }
+            route.fulfill(response=response, json=body)
+
+        page.route("**/api/workspace*", workspace)
+        page.goto(url, wait_until="domcontentloaded")
+        cards = page.locator("#sessions button[data-session]")
+        removals = page.locator("#sessions").get_by_role("button", name=re.compile("^Remove "))
+        expect(cards).to_have_count(len(developer.bindings))
+        expect(page.locator("#codex-owner-release")).to_be_enabled()
+        with page.expect_response("**/api/codex-owner-release"):
+            page.locator("#codex-owner-release").check()
+        page.reload(wait_until="domcontentloaded")
+        expect(page.get_by_role("button", name="Review blocked mentions")).to_be_visible()
+        expect(removals).to_have_count(len(developer.bindings))
+        loaded.append(True)
+
+        # A small browser window, and the narrowest one with styles of its own.
+        for width, height in ((860, 350), (390, 800)):
+            size = f"{width} x {height}"
+            page.set_viewport_size({"width": width, "height": height})
+            boxes = page.locator("#sessions").evaluate(LIST_BOXES)
+            rows = []
+            for box in boxes:
+                if box["kind"] == "card":
+                    rows.append([])
+                rows[-1].append(box)
+            assert len(rows) == len(developer.bindings), size
+
+            for row in rows:
+                card = row[0]
+                (remove,) = (box for box in row if box["kind"] == "Remove")
+                assert remove["box"]["top"] >= card["box"]["top"] - 0.5, (size, row)
+                assert remove["box"]["bottom"] <= card["box"]["bottom"] + 0.5, (size, row)
+                for other in row[1:]:
+                    if other is remove:
+                        continue
+                    assert not _overlap(card["box"], other["box"]), (size, card, other)
+                    assert not _overlap(remove["box"], other["box"]), (size, remove, other)
+                # A long name ends before the button, and something of it is left.
+                for text in card["text"]:
+                    assert not _overlap(text, remove["box"]), (size, text, remove)
+                name = card["text"][0]
+                assert name["right"] - name["left"] >= 40, (size, card)
+                if width == 390 and remove["name"].removeprefix("Remove ") in names[:2]:
+                    assert card["cut"], (size, card)
+
+            # A row ends where its own controls end: Remove adds nothing to the list.
+            for row, following in pairwise(rows):
+                last = max(box["box"]["bottom"] for box in row if box["kind"] != "Remove")
+                space = following[0]["box"]["top"] - last
+                assert 0 <= space <= 8 + 8 * (len(row) > 2), (size, space, row)
+
+            # Each of them is the one that a click there reaches.
+            for button in (*removals.all(), *cards.all()):
+                button.click(trial=True, timeout=3000)
+
+            # The sides of the list leave room for the whole outline of every button.
+            cards.first.focus()
+            seen = []
+            while len(seen) <= len(boxes) and (focused := page.evaluate(SIDES)):
+                assert focused["drawn"], f"no focus outline at {size}: {focused}"
+                assert focused["space"] >= focused["outline"] - 0.5, (
+                    f"the focus outline is cut at {size}: {focused}"
+                )
+                seen.append(focused["kind"])
+                page.keyboard.press("Tab")
+            assert seen == [box["kind"] for box in boxes], size
+        for route in held:
+            route.abort()
 
 
 @pytest.mark.parametrize("client_workspace", [{"bindings": 3}], indirect=True)
