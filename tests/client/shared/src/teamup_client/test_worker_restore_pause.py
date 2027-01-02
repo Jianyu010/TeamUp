@@ -53,9 +53,9 @@ def three_passes(supervisor, session):
     """How long three passes of the real wait take, each one a real journal read."""
     passes, real = [], supervisor._held_worker
 
-    def held(session_key):
+    def held(session_key, *, raise_unreadable=False):
         passes.append(time.monotonic())
-        return real(session_key) if len(passes) < 3 else None
+        return real(session_key, raise_unreadable=raise_unreadable) if len(passes) < 3 else None
 
     supervisor._held_worker = held
     try:

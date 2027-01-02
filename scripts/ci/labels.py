@@ -61,6 +61,7 @@ GATE_LABELS = {
     "3 · Linux ST · Workers": "gate/linux-st-workers-failed",
     "3 · Linux ST · Workers · Mentions": "gate/linux-st-workers-mentions-failed",
     "3 · Linux ST · Workers · Recovery": "gate/linux-st-workers-recovery-failed",
+    "3 · Linux ST · Workers · Local Errors": "gate/linux-st-workers-local-errors-failed",
     "3 · Linux ST · Workers · Lifecycle": "gate/linux-st-workers-lifecycle-failed",
     "3 · Linux ST · Workers · Notices": "gate/linux-st-workers-notices-failed",
     "3 · Linux ST · Console": "gate/linux-st-console-failed",

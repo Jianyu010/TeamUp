@@ -1054,7 +1054,9 @@ started ends within 2 seconds. Nothing has to be started again for that.
 - A keeper that ends while its Client is alive ends the turn as failed. The
   Client then stops the CLI's group itself, with the proof of the second check,
   or finds that only the gate is running, which ends by itself (see the start
-  of a turn).
+  of a turn). A proof that could not be read stops nothing there, and it does
+  not change the turn's own result or error. The turn's record is then settled
+  with the turn.
 
 **The start of a turn.** The CLI never runs before its identity is recorded, so
 there is no moment in which a CLI runs without a record, and nothing is ever
@@ -1108,6 +1110,15 @@ the first line of protection.
   together with the boot itself, as exact as the system gives it, so that it
   cannot repeat after a reboot. Otherwise the Client stops nothing and leaves a
   redacted line on stderr.
+- The proof has three answers, and a proof that could not be read is no answer.
+  It says "no" only where the system itself says so: the recorded numbers
+  cannot be a proof at all, the process or its group does not exist any more,
+  or the process has another start time, another boot or another group. On
+  Linux the boot is compared first, so another boot is a "no" even if the
+  process cannot be read. Every other end of a read is unreadable: too many
+  open files, no permission, a broken or empty answer, a library that cannot
+  be loaded. The Client stops nothing on an unreadable proof and keeps the
+  entry like one whose stop failed.
 - A turn that was interrupted is never run again, and it still counts against
   the launch budget.
 
@@ -1131,15 +1142,26 @@ the origin from a matching digest or fills in missing IDs from today’s policy.
 These checks govern only the notice. The process proof above applies to
 every entry, even when no notice is allowed.
 
-For an entry missing any of the three IDs, keep its record for the next
-start if stopping a proven group fails. Otherwise settle that entry locally
-after the process check. Clear the process record and reply link and mark its
+**A stop that failed.** If stopping a proven group fails and the proof still
+holds afterwards, the entry keeps its process record, its reply link and its
+running mark, whatever its three IDs are. The same holds when a proof could
+not be read, at the first proof or at the second: nothing is stopped, and the
+entry stays as it is. Each start writes one redacted line to stderr, and the
+next start of the Client tries again. Until a start settles the entry, the
+worker takes no new turn and the lead gets no notice. Ending the Client or
+withdrawing the policy does not clear such a record either. If the group is
+gone, because the system says so or because the proof no longer holds after
+the failed stop, the entry is settled in the same start like every other
+entry, with the notice if it is allowed.
+
+For an entry missing any of the three IDs, settle that entry locally after
+the process check. Clear the process record and reply link and mark its
 running replies `blocked` in one transaction. Write one redacted line to
 stderr. The launch still counts. A worker interrupted on a follow-up can answer new
 mentions after the usual checks. An interrupted first turn ends the worker. Keep a complete record for a different installation
 or room. In the same installation and room, a different lead means silent
 settlement. Complete records that reach the notice check follow normal
-settlement even if stopping the group failed.
+settlement.
 
 **What the lead sees.** A turn that was interrupted by the end of its Client
 sends no reply. When the checks above pass, the next Client that finds the
@@ -1544,7 +1566,8 @@ and one budget slot for the request.
 The Client saves the registered member and its binding epoch together in
 the queued launch before setting wake permission for the room and the lead.
 If interrupted before that save, it registers the same session again to
-recover the same member. A saved epoch does not prove that permission was set.
+recover the same member. A save that fails is made again with the next try
+of the launch. A saved epoch does not prove that permission was set.
 On each restart that resumes a queued first turn, the Client rechecks authority
 and the worker binding, then sets wake permission again. A temporary failure
 to set it retries under the same checks and time limit. Once the first turn
@@ -1558,6 +1581,25 @@ member. A real refusal ends the launch immediately except for the existing
 authorized invitation path after a confirmed `forbidden` on room join.
 Its reason goes only to stderr.
 Silence cannot trigger an invitation.
+
+**A failed read is no refusal.** While the launch is `queued`, a failed read
+or write of the Client's own saved data, the consent or the journal, leaves
+it `queued`, in the restore pass and in the launch itself. Nothing is
+recorded as `blocked` and nobody is told. The launch is tried again under
+the same checks and the same 30-minute clock; a retry does not reset the
+clock. Other workers are restored and new tasks are still taken, also when
+one row can never be read again: that row is tried again by itself on the
+next pass. Only errors of the Client's own saved data count. A missing
+program, a missing working folder or any other error ends the launch as
+before. Known refusals stay silent and final. After the start was recorded,
+nothing ever starts a second time, and a failed save of the start follows
+the launch failure rules. If the journal cannot be written while the launch
+records its ending, the launch stays `queued` and this Client keeps trying
+to record that ending.
+
+A question that waits for its worker goes on waiting, under the same clock
+and the same limit, while that worker's row has no outcome yet or its
+consent cannot be read. A real refusal stays as it is.
 
 At the limit a worker is admitted only if every one of these calls has been
 answered: it has a member identity, belongs to the room, has acknowledged
