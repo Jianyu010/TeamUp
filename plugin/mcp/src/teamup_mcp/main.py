@@ -840,6 +840,22 @@ def dsh_pin_notice(chat: str) -> str:
     )
 
 
+async def _dsh_setup_hint(socket_path, binding_key) -> str:
+    """An optional local hint must never hide or repeat the original operation."""
+    try:
+        async with asyncio.timeout(1):
+            result = await call(socket_path, binding_key, "dsh_setup_hint", {})
+    except (ClientError, OSError):
+        return ""
+    hint = result.get("hint") if isinstance(result, dict) else None
+    if (
+        isinstance(hint, str) and hint.startswith('Tell the person: "All chats in DeepSeek Harness ')
+        and hint.endswith('"') and " dsh-setup --config " in hint and len(hint.splitlines()) == 1
+    ):
+        return hint
+    return ""
+
+
 async def hold_attachment(
     socket_path: str,
     binding_key: str,
@@ -1287,14 +1303,17 @@ def create_mcp(
                         type="text",
                         text=f"TeamUp: {pending} pending invitation(s). Call teamup_list_my_invitations.",
                     ))
-            if session and shared_dsh and name in PIN_TOOLS:
-                content.append(TextContent(type="text", text=dsh_pin_notice(session["id"])))
             if pin and name in PIN_TOOLS:
                 content.append(TextContent(type="text", text=pin_notice(pin)))
             if name not in {"teamup_notifications", "teamup_retire_identity"} and (
                 hint := await unread_hint(socket_path, binding_key, session)
             ):
                 content.append(TextContent(type="text", text=hint))
+            if session and shared_dsh and name in PIN_TOOLS:
+                notice = dsh_pin_notice(session["id"])
+                if hint := await _dsh_setup_hint(socket_path, binding_key):
+                    notice += "\n" + hint
+                content.append(TextContent(type="text", text=notice))
             return content, result
         except ClientError as error:
             if error.code in ("invalid_request", "unavailable"):
@@ -1353,6 +1372,13 @@ def create_mcp(
                 detail += " " + DISPOSITION_UNKNOWN
             detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
+            if (
+                shared_dsh and (name in PIN_TOOLS or own_retirement)
+                and (hint := await _dsh_setup_hint(socket_path, binding_key))
+            ):
+                if own_retirement:
+                    detail += "\nThe retired identity belongs to the pinned chat, which may not be this chat."
+                instruction = hint
             if instruction:
                 detail += "\n" + instruction
             return CallToolResult(

@@ -44,8 +44,11 @@ class Coordinator:
     def __init__(
         self, bindings, delivery, inbox, lifecycle, upstream, notices, *,
         sender, watcher, inbox_reader, open_console=None, review_worker=None, worker_manager=None,
+        profile_path=None, can_quit=False,
     ):
         self.bindings = bindings
+        self._profile_path = profile_path
+        self._can_quit = can_quit
         self._tickets = Tickets()
         self.secure_private = bindings.secure_private
         self.delivery = delivery
@@ -330,6 +333,12 @@ class Coordinator:
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
+        if method == "dsh_setup_hint":
+            if is_owner or not self.bindings.knows_key(key) or self.bindings.ticket_installation(key):
+                raise _joining.unknown_key()
+            if params or session_ref is not None:
+                raise ClientError("invalid_request", "The DSH setup hint takes no parameters or session.")
+            return {"hint": _joining.dsh_setup_hint(self._profile_path, can_quit=self._can_quit)}
         if method == "adapter_features":
             # Answered by the Client alone: no Server, no approved session and nothing
             # about the session in it (member-origin.md#the-value-between-adapter-and-client).
