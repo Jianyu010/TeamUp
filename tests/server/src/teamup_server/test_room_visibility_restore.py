@@ -952,3 +952,102 @@ def test_a_replayed_revoke_does_not_leave_a_removed_leader_named(tmp_path: Path)
     assert bob["member_id"] not in _members(restored_db, room_id)
     assert _roles(restored_db, room_id)[0] in _members(restored_db, room_id) | {None}
     assert _roles(restored_db, room_id) == live
+
+
+def test_a_replayed_revoke_leaves_an_archived_room_alone(tmp_path: Path) -> None:
+    """The live succession skips an archived room, and so does the replay of a revoke.
+
+    A live Server refuses the revoke on an archived room, so the entry comes from another
+    history in which the room is still open. The snapshot holds the archived room with the
+    revoked account's member leading it; the replay must not write a leadership line into it.
+    """
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    pool = world.svc.room_trusted_pool(world.lead["token"], room_id)
+    world.svc.update_trusted_pool_directly(
+        world.sessions["alice"], room_id, pool["policy_revision"], [world.owners["bobby"]], []
+    )
+    world.svc.record_leadership_heartbeat(bob["token"])
+    world.svc.record_leadership_heartbeat(world.lead["token"])
+    epoch = world.svc.room_leadership_candidates(world.lead["token"], room_id)["leadership_epoch"]
+    world.svc.handoff_room_leadership(
+        world.lead["token"], room_id, epoch, "choose",
+        member_id=bob["member_id"], membership_id=_membership(world.live_db, room_id, bob),
+    )
+    open_backup = world.backup("open.db")
+    world.svc.archive_room(bob["token"], room_id)
+    archived_backup = world.backup("archived.db")
+
+    # The other history: bobby leaves without an entry of his own, and his account is
+    # taken off the list while the room is open.
+    other_db = tmp_path / "other.db"
+    shutil.copy2(open_backup, other_db)
+    Collaboration(other_db, {}, clock=world.clock).leave_room(bob["token"], room_id)
+    other = Collaboration(other_db, {}, clock=world.clock, reconciliation_ledger_path=world.ledger)
+    other.update_trusted_pool_directly(
+        world.sessions["alice"], room_id,
+        _query(other_db, "SELECT policy_revision FROM rooms WHERE room_id = ?", room_id)[0][0],
+        [], [world.owners["bobby"]],
+    )
+    other.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    assert len(world.ledger_entries("visible_to_revoked")) == 1
+
+    def state(db_path: Path) -> tuple:
+        return (
+            _query(db_path, "SELECT COUNT(*) FROM messages WHERE room_id = ?", room_id)[0][0],
+            _query(db_path, "SELECT COUNT(*) FROM room_log WHERE room_id = ?", room_id)[0][0],
+            _query(db_path, "SELECT COUNT(*) FROM inbox_events")[0][0],
+            _query(
+                db_path,
+                "SELECT leader_member_id, leadership_epoch FROM room_leadership WHERE room_id = ?",
+                room_id,
+            )[0],
+        )
+
+    before = state(archived_backup)
+    restored, restored_db = world.restore(archived_backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    # The revoke is applied; only the leadership line is not written into the archived room.
+    assert summary["applied_visibility_revocations"] == 1
+    assert bob["member_id"] not in _members(restored_db, room_id)
+    assert state(restored_db) == before
+
+
+def test_the_replayed_revoke_hands_the_leader_on_by_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the final sweep out of the way, the replay's own hand-over puts the room right."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    pool = world.svc.room_trusted_pool(world.lead["token"], room_id)
+    world.svc.update_trusted_pool_directly(
+        world.sessions["alice"], room_id, pool["policy_revision"], [world.owners["bobby"]], []
+    )
+    world.svc.record_leadership_heartbeat(bob["token"])
+    world.svc.record_leadership_heartbeat(world.lead["token"])
+    epoch = world.svc.room_leadership_candidates(world.lead["token"], room_id)["leadership_epoch"]
+    world.svc.handoff_room_leadership(
+        world.lead["token"], room_id, epoch, "choose",
+        member_id=bob["member_id"], membership_id=_membership(world.live_db, room_id, bob),
+    )
+    backup = world.backup()
+    alone = _ledger_with_one_entry(world, "visible_to_revoked", room_id, "bobby")
+    world.svc.leave_room(bob["token"], room_id)
+    live = _roles(world.live_db, room_id)
+    assert live[0] == world.lead["member_id"]
+
+    monkeypatch.setattr(Collaboration, "_repair_room_leadership", lambda *arguments, **fields: None)
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=alone, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert bob["member_id"] not in _members(restored_db, room_id)
+    assert _roles(restored_db, room_id)[0] in _members(restored_db, room_id) | {None}
+    assert _roles(restored_db, room_id) == live
