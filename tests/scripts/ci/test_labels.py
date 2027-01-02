@@ -125,14 +125,20 @@ def test_gate_labels_cover_the_required_checks() -> None:
         assert label in MANIFEST
 
 
+@pytest.mark.parametrize("name, label", [
+    ("Notices", "gate/linux-st-workers-notices-failed"),
+    ("Local Errors", "gate/linux-st-workers-local-errors-failed"),
+])
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
-def test_the_local_errors_part_of_the_linux_worker_tests_has_a_label_of_its_own(conclusion: str) -> None:
+def test_each_later_part_of_the_linux_worker_tests_has_a_label_of_its_own(
+    conclusion: str, name: str, label: str
+) -> None:
     check = {
-        "id": 1, "name": "3 · Linux ST · Workers · Local Errors", "status": "completed", "conclusion": conclusion,
+        "id": 1, "name": f"3 · Linux ST · Workers · {name}", "status": "completed", "conclusion": conclusion,
         "started_at": "2026-01-01T00:00:00Z", "workflow": "pr.yml", "workflow_run_id": 1,
     }
     assert check["name"] in gate.load_policy()["required_checks"]
-    assert labels.gate_failures([check], []) == {"gate/linux-st-workers-local-errors-failed"}
+    assert labels.gate_failures([check], []) == {label}
     assert labels.gate_failures([check | {"conclusion": "success"}], []) == set()
 
 

@@ -153,6 +153,8 @@ def listener(answer=teamup_answer, *, tls=None, port=0):
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+        # A Client start opens many connections at once; the default backlog of 5 loses the excess.
+        request_queue_size = 128
 
         def finish_request(self, request, client_address):
             """Runs in the connection's own thread, so a silent peer blocks nobody else."""

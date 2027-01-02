@@ -268,7 +268,7 @@ def test_mentions_that_arrive_before_the_worker_are_answered_once_and_in_order(l
         # A mention's event has a higher number the later it was sent.
         assert [row["client_message_id"] for row in rows] == [f"wake-{event}" for event in sorted(marks(lab, task))]
         assert all("SECOND" in row["text"] for row in rows)
-        assert set(marks(lab, task).values()) == {"sent"}
+        wait_until(lambda: set(marks(lab, task).values()) == {"sent"})
         assert turns(dsh) == before + 3, "a mention was answered more than once"
 
 
@@ -280,6 +280,9 @@ def test_a_mention_over_the_limit_is_refused_for_good(lab, reads):
         task = answered(lab, dsh, "dsh")
         ask(lab, task, "one")
         wait_until(lambda: len(answers(lab, task)) == 1)
+        # The process record is cleared when the answer is saved, before it is sent, so the
+        # allowed mark is waited for here: a stop before its settlement is a later start's work.
+        wait_until(lambda: "sent" in marks(lab, task).values())
         idle(lab, reads, task)
     allowed = marks(lab, task)
     over, = ask_while_stopped(lab, task, "two")
@@ -338,7 +341,7 @@ def test_a_mention_an_older_version_closed_stays_closed(lab, reads, state):
         wait_until(lambda: "sent" in marks(lab, task).values())
         idle(lab, reads, task)
         assert stored(lab)[old] == ("failed" if state == "failed" else "unknown")
-        assert list(marks(lab, task).values()) == ["sent"]
+        wait_until(lambda: list(marks(lab, task).values()) == ["sent"])
         assert [row["client_message_id"] for row in answers(lab, task)] == [key_of(lab, new)]
         assert turns(dsh) == before + 1, "a mention from before the update started by surprise"
 
