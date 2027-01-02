@@ -79,9 +79,9 @@ Add the row to `profiles/desktop/cordis.patch.yml` under `DSH_HOME` (`~/.dsh` on
 - Instead of the two values you can set `TEAMUP_PROFILE` to a private JSON file with `socket_path` and `binding_key`, mode `0600`, beside the Client configuration.
 - If the row still carries `perChat`, either value is ignored and the plugin says so once in its log. Remove the key.
 
-A row with its own connection takes precedence over the connection file. A row without a connection uses the file if present. Without either, the plugin is set up only for waking, also when it names a `command`: no chat process starts, nothing is refused, wakes keep working, and the plugin's log says that the connection is missing.
+A complete connection in the plugin row takes priority. If the row has only one of `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` and no `TEAMUP_PROFILE`, the plugin logs which field is missing and takes both values from `teamup-connection.json`. It never combines values from the two sources.
 
-A row with half a connection and no `TEAMUP_PROFILE`, `TEAMUP_SOCKET` without `TEAMUP_BINDING_KEY` or the reverse, is a mistake: no chat process starts, but the plugin refuses calls that would reach a shared entry, and its log names the missing field.
+If the file is damaged or unreadable, or the row is incomplete and there is no usable file, run `dsh-setup` again and follow the restart instructions. The plugin guards the shared entry while it waits for a complete connection. With no connection settings and no file, the plugin only wakes chats.
 
 Fully quit and reopen DSH Desktop after you change the row.
 

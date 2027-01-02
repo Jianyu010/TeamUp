@@ -79,9 +79,9 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 - 也可以不填这两个值，改为把 `TEAMUP_PROFILE` 指向 Client 配置旁边一个私密的 JSON 文件（权限 `0600`），其中包含 `socket_path` 和 `binding_key`。
 - 如果这一行里还留着 `perChat`，无论它的值是什么都会被忽略，插件会在日志里说明一次。请删除这个键。
 
-插件优先使用这一行里配置的连接。如果这一行没有连接，插件会读取连接文件。两者都没有时，插件就只用于唤醒，即使写了 `command` 也是如此：不会启动聊天进程，也不会拒绝任何调用，唤醒照常工作，插件日志会说明缺少连接。
+插件优先使用配置行中完整的连接。如果没有 `TEAMUP_PROFILE`，而 `TEAMUP_SOCKET` 和 `TEAMUP_BINDING_KEY` 只填了一个，插件会在日志中指出缺少的字段，并从 `teamup-connection.json` 读取两个值。它不会混用两个来源的值。
 
-如果没有 `TEAMUP_PROFILE`，而连接只写了一半（只有 `TEAMUP_SOCKET` 没有 `TEAMUP_BINDING_KEY`，或相反），这是配置错误：不会启动聊天进程，但插件会拒绝会到达共享条目的调用，并在日志里指出缺少的字段。
+如果文件损坏、无法读取，或者配置行不完整且没有可用的文件，请重新运行 `dsh-setup` 并按提示重启。连接不完整时，插件会阻止调用落到共享条目。如果既没有连接设置，也没有连接文件，插件就只负责唤醒聊天。
 
 修改这一行之后，请完全退出并重新打开 DSH Desktop。
 
