@@ -129,6 +129,8 @@ class Supervisor:
         self.policy_withdrawn = False
         self.approvals = None
         self.sharing = None
+        self.unstopped: set[str] = set()  # Records whose proven group could not be stopped.
+        self.unreadable: set[str] = set()  # Rows whose read failed in the last restore pass.
 
     def _lead(self, worker):
         return worker.consent.requester if worker.consent else self.lead
@@ -201,11 +203,14 @@ class Supervisor:
                 await asyncio.gather(*self.tasks, return_exceptions=True)
                 if self.revoked:
                     # A legacy group that failed to stop still needs its proof.
+                    # A group this start could not stop keeps its record for the next start.
+                    kept = ",".join("?" * len(self.unstopped))
                     self.db.execute(
                         "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
                         "WHERE grant_id=? AND pid IS NOT NULL "
-                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
-                        (self.policy.digest,),
+                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL"
+                        + (f" AND task NOT IN ({kept})" if self.unstopped else ""),
+                        (self.policy.digest, *self.unstopped),
                     )
 
     def _reserve(self, task, kind, consent=None):
@@ -279,10 +284,19 @@ class Supervisor:
             if proven:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # The system says the group is gone.
                 except OSError:
                     _log("leftover_stop_failed", number)
-                    if missing_origin:
-                        continue  # Keep the proof for the next start.
+                    try:
+                        still_ours = proves(pid, pgid, started)
+                    except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+                        still_ours = False
+                    if still_ours:
+                        # The group may still run: its process record, reply link and running mark
+                        # stay. No new turn and no notice until a start settles the entry.
+                        self.unstopped.add(task)
+                        continue
                 else:
                     _log("leftover_stopped", number)
             else:
@@ -427,7 +441,7 @@ class Supervisor:
             if pending:
                 await asyncio.sleep(30)
 
-    async def _restore(self):
+    async def _restore(self, only=None):
         rows = self.db.execute("""
             SELECT task, number, kind, session, member, epoch, pid, state FROM launches
             WHERE grant_id=? AND state IN ('active', 'queued')
@@ -435,6 +449,11 @@ class Supervisor:
         temporary = None
         for row in rows:
             worker = Worker(*row[:6])
+            if only is not None and worker.task not in only:
+                continue
+            if worker.task in self.unstopped:
+                continue  # Its group may still run: no new turn and no notice for it in this start.
+            self.unreadable.discard(worker.task)
             if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
                     and worker.kind in self.policy.harnesses
                     and ((is_uuid(worker.member) and is_integer(worker.epoch, 1))
@@ -466,6 +485,12 @@ class Supervisor:
                 if isinstance(exc, ClientError) and exc.code == "unavailable":
                     # A Server that does not answer must not hold up another worker.
                     temporary = temporary or exc
+                    continue
+                if isinstance(exc, sqlite3.Error):
+                    # A failed read of the Client's own saved data is no refusal: the row stays as
+                    # it is, and the next pass tries it again by itself. Nothing else waits for it.
+                    self.unreadable.add(worker.task)
+                    _log("restore_unreadable", worker.number, exc)
                     continue
                 if not rejected and row[7] == "queued":
                     self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
@@ -535,6 +560,9 @@ class Supervisor:
                         self._resume_failed_launch()
                         checked_launch = True
                     await self._restore()
+                elif self.unreadable:
+                    # A row whose read failed is tried again by itself; nothing else waits for it.
+                    await self._restore(only=set(self.unreadable))
                 while True:
                     page = await self._controller("list_tasks", room_id=self.room, after=cursor, limit=100)
                     for task in page["tasks"]:
@@ -818,11 +846,15 @@ class Supervisor:
             self._registering.pop(worker.session, None)
         worker.member = member["member_id"]
         await self._check_worker(worker)
-        saved = self.db.execute(
-            "UPDATE launches SET member=?, epoch=? WHERE task=? AND session=? AND state='queued'",
-            (worker.member, worker.epoch, worker.task, worker.session),
-        )
-        _require(saved.rowcount == 1)
+        try:
+            saved = self.db.execute(
+                "UPDATE launches SET member=?, epoch=? WHERE task=? AND session=? AND state='queued'",
+                (worker.member, worker.epoch, worker.task, worker.session),
+            )
+            _require(saved.rowcount == 1)
+        except BaseException:
+            worker.epoch = None  # The journal never learned the member: the next try saves it again.
+            raise
 
     async def _admit(self, worker):
         if worker.epoch is None:
@@ -908,8 +940,18 @@ class Supervisor:
         except _FAILURES as exc:
             if self.active.get(worker.session) is worker:
                 self.active.pop(worker.session)
-            self._clear_record(worker.task)
-            self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+            while True:
+                try:
+                    self._clear_record(worker.task)
+                    self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+                    break
+                except sqlite3.Error as journal:
+                    # The ending is not recorded while the journal can't be written. The launch stays
+                    # queued, and this Client keeps trying to record its ending.
+                    _log("launch_ending_waiting", worker.number, journal)
+                    if not self.enabled:
+                        return
+                    await asyncio.sleep(2)
             _log("blocked", worker.number, exc)
             return
         except asyncio.CancelledError:
@@ -1296,7 +1338,16 @@ class Supervisor:
 
     async def _admission_failed(self, worker, error):
         self.active.pop(worker.session, None)
-        self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+        while True:
+            try:
+                self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+                break
+            except sqlite3.Error as journal:
+                # The launch stays queued until its ending can be recorded.
+                _log("launch_ending_waiting", worker.number, journal)
+                if not self.enabled:
+                    return
+                await asyncio.sleep(2)
         reason = ("The Server did not confirm admission in time." if isinstance(error, TimeoutError)
                   else "The unanswered request cannot be repeated.")
         print(json.dumps({"worker_supervisor": "launch_failed", "task_number": worker.number,
@@ -1324,12 +1375,23 @@ class Supervisor:
                         await self._admission_failed(worker, exc)
                         return False
                     raise
+            except sqlite3.Error as exc:
+                # A failed read or write of the Client's own saved data is no refusal: the launch
+                # stays queued and is tried again under the same checks and the same clock.
+                if event is not None:
+                    raise
+                _log("launch_waiting", worker.number, exc)
             else:
                 return await self._run_checked_turn(worker, event, task, request)
             connected = await self._confirmed(worker)
             # Before the first grant answers, missing permission can be the reason to retry.
-            if connected and (event is not None or worker.wake_set):
-                _require(self._permitted(worker))
+            try:
+                if connected and (event is not None or worker.wake_set):
+                    _require(self._permitted(worker))
+            except sqlite3.Error as exc:
+                if event is not None:
+                    raise
+                _log("launch_waiting", worker.number, exc)
             await asyncio.sleep(min(2, MENTION_WAIT_SECONDS - waited))
             if connected:
                 waited += time.monotonic() - start
