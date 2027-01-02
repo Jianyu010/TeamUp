@@ -179,9 +179,27 @@ def endpoint_snapshot(path):
         return None
 
 
+def unix_is_ready(path):
+    """True once the Unix socket at ``path`` accepts a connection (#1173).
+
+    The file exists after bind(), before chmod() makes it private and before
+    listen() lets callers in; only a successful connect proves the Client can
+    take a call.
+    """
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(0.1)
+            connection.connect(os.fspath(path))
+            return True
+    except OSError:
+        # ConnectionRefusedError (bound but not listening yet), FileNotFoundError
+        # (not created or already removed) and other socket errors are not ready.
+        return False
+
+
 def client_is_ready(path, child=None):
     if not WINDOWS_ENDPOINT:
-        return path.is_socket()
+        return unix_is_ready(path)
     try:
         previous = child.previous_endpoint if child is not None else None
         # Opening the stale file for reading can block the restarting Client's
