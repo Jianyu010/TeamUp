@@ -64,10 +64,20 @@ def _stop_children():
     return False
 
 
+def _error(phase, detail, exc=None):
+    # Never include exception text: it can contain paths or command arguments.
+    if exc is not None and exc.errno is not None:
+        detail += f" (errno {exc.errno})"
+    # Keep the step ID for command outcomes, distinct from supervisor failures.
+    key = {"signal": "step", "waiting": "wait"}.get(phase, phase)
+    return _results.scenario_entry(f"scenarios-{key}", f"Scenarios (NS) {phase}", "error", 0, detail)
+
+
 def run(command, limit, out):
     started = _results.utc_now()
     rows = []
     no_children_left = False
+    cleanup_error = None
     code = 1
     output = os.environ.get("GITHUB_OUTPUT")
     env = os.environ.copy()
@@ -75,6 +85,9 @@ def run(command, limit, out):
     try:
         _adopt_orphans()
         child = subprocess.Popen(command, env=env)
+    except OSError as exc:
+        rows.append(_error("start", "Linux scenarios could not start. Performance skipped.", exc))
+    else:
         try:
             code = _wait_for_command(child, limit)
         except subprocess.TimeoutExpired:
@@ -88,21 +101,24 @@ def run(command, limit, out):
                     f"Linux scenarios timed out at the {limit:g} second limit.",
                 )
             )
-        no_children_left = _stop_children()
-    except OSError as exc:
-        # Keep paths and command arguments out of the report.
-        print(f"Scenario supervision failed (errno {exc.errno})", file=sys.stderr)
-    if not no_children_left:
-        rows.append(
-            _results.scenario_entry(
-                "scenarios-cleanup",
-                "Scenarios (NS) cleanup",
-                "error",
-                0,
-                "Performance skipped because the end of all Linux scenario processes could not be verified.",
+        except OSError as exc:
+            rows.append(_error("waiting", "Waiting for Linux scenarios failed.", exc))
+        finally:
+            try:
+                no_children_left = _stop_children()
+            except OSError as exc:
+                cleanup_error = exc
+        if not no_children_left:
+            if code < 0:
+                rows.append(_error("signal", f"Linux scenarios ended by signal {-code}."))
+            rows.append(
+                _error(
+                    "cleanup",
+                    "Performance skipped because the end of all Linux scenario processes could not be verified.",
+                    cleanup_error,
+                )
             )
-        )
-        code = code or 1
+            code = code or 1
     _results.write(out, _results.document("nightly", started, rows, []))
     if no_children_left and output:
         with open(output, "a", encoding="utf-8") as stream:

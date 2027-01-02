@@ -125,6 +125,17 @@ def test_gate_labels_cover_the_required_checks() -> None:
         assert label in MANIFEST
 
 
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
+def test_the_notices_part_of_the_linux_worker_tests_has_a_label_of_its_own(conclusion: str) -> None:
+    check = {
+        "id": 1, "name": "3 · Linux ST · Workers · Notices", "status": "completed", "conclusion": conclusion,
+        "started_at": "2026-01-01T00:00:00Z", "workflow": "pr.yml", "workflow_run_id": 1,
+    }
+    assert check["name"] in gate.load_policy()["required_checks"]
+    assert labels.gate_failures([check], []) == {"gate/linux-st-workers-notices-failed"}
+    assert labels.gate_failures([check | {"conclusion": "success"}], []) == set()
+
+
 # Jobs of pr.yml that are not required on purpose, by name, each with its reason. None today.
 OPTIONAL_JOBS: dict[str, str] = {}
 
@@ -433,18 +444,22 @@ def test_gate_failures_follow_required_checks_and_the_latest_review() -> None:
     }
 
 
-def test_a_cancelled_check_is_labelled_until_a_newer_run_replaces_it() -> None:
+@pytest.mark.parametrize("name, label", [
+    ("3 · Windows ST", "gate/windows-st-failed"),
+    ("3 · Windows ST · Joining", "gate/windows-st-joining-failed"),
+], ids=["the former job", "its joining part"])
+def test_a_cancelled_check_is_labelled_until_a_newer_run_replaces_it(name: str, label: str) -> None:
     """GitHub reports a job that hit its time limit as cancelled, and the gate blocks on it."""
     timed_out = {
         "id": 1,
-        "name": "3 · Windows ST",
+        "name": name,
         "status": "completed",
         "conclusion": "cancelled",
         "started_at": "2026-01-01T00:00:00Z",
         "workflow": ".github/workflows/pr.yml pull_request",
         "workflow_run_id": 1,
     }
-    assert labels.gate_failures([timed_out], []) == {"gate/windows-st-failed"}
+    assert labels.gate_failures([timed_out], []) == {label}
     newer = timed_out | {"id": 2, "workflow_run_id": 2, "started_at": None}
     for change in (
         {"status": "queued", "conclusion": None},

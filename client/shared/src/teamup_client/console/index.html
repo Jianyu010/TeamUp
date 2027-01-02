@@ -16,7 +16,7 @@
         <button id="desktop-updates" type="button" aria-haspopup="dialog" hidden>Updates</button>
       </div>
       <nav id="client-nav" aria-label="Client navigation" hidden>
-        <button type="button" id="workspace-nav" aria-pressed="true">Workspace</button>
+        <button type="button" id="workspace-nav" aria-pressed="true">Workspace <span id="new-sessions" class="new-count" hidden></span></button>
         <button type="button" id="team-nav" aria-pressed="false">Team</button>
         <button type="button" id="dm-nav" aria-pressed="false" hidden>Direct messages</button>
       </nav>
@@ -640,6 +640,14 @@
     <div class="session-dialog-actions">
       <button type="button" id="cancel-retirement" autofocus>Cancel</button>
       <button type="button" id="confirm-retirement" class="retire-action">Retire identity</button>
+    </div>
+  </dialog>
+  <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-description" class="session-dialog">
+    <h2 id="remove-title">Remove this chat</h2>
+    <p id="remove-description"></p>
+    <div class="session-dialog-actions">
+      <button type="button" id="cancel-removal" autofocus>Cancel</button>
+      <button type="button" id="confirm-removal" class="retire-action">Remove</button>
     </div>
   </dialog>
   <dialog id="retired-history" aria-labelledby="archive-title" class="session-dialog">

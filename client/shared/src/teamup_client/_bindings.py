@@ -2962,6 +2962,15 @@ class BindingManager:
         ``none`` when nothing is.
         """
         row = self._notices.session(*identity)
+        if row is not None and row["state"] == "rejected":
+            # Rejecting a rejected session again is no new decision (joining.md): nothing
+            # is written and no decision is counted, so a release that is under way goes
+            # on. While one is still owed, the watch for a late enrollment starts again.
+            if not self._owes_release(identity):
+                return "none"
+            self._refused_since.pop(identity, None)
+            self._release_owed.set()
+            return "pending"
         approved = row is not None and row["state"] == "approved"
         if not self._notices.decide_session(*identity, "rejected"):
             raise ClientError("not_found", "Unknown session")
@@ -3393,21 +3402,33 @@ class BindingManager:
         )
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
-        return tuple(
-            ConsoleSession(
+        admitted = self._notices.admissions()
+        listed = []
+        for identity, session in sorted(self.sessions.items()):
+            if self.suspended(session) or session.unbound or session.displaced_info is not None:
+                continue
+            # A chat that joined by itself has no member yet, so its identity isn't ready
+            # in a signed-in Console. It is listed as joined, without a member (joining.md).
+            if not (session.identity_ready.is_set() or identity in admitted and session.member_id is None):
+                continue
+            listed.append(ConsoleSession(
                 self.console_id(identity),
                 self.leases[identity].kind if identity in self.leases else identity[0],
                 identity[1],
                 session.binding.member_token,
                 session.revision,
                 session.member_id,
-            )
-            for identity, session in sorted(self.sessions.items())
-            if session.identity_ready.is_set()
-            and not self.suspended(session)
-            and not session.unbound
-            and session.displaced_info is None
-        )
+                # Read when the row is described: this list is built for every read.
+                partial(self._workspace_admission, identity, session),
+            ))
+        return tuple(listed)
+
+    def _workspace_admission(self, identity, session) -> dict:
+        """What a Workspace row says about how the chat joined: the five fields and `new`."""
+        report = self._notices.admission_report(identity, session)
+        report["new"] = report["joined_by_itself"] and not self._notices.admission_seen(identity)
+        return report
+
     def _history_warning(self, filename: str) -> None:
         if not self._history_warned:
             logging.getLogger(__name__).warning(

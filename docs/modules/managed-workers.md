@@ -1463,6 +1463,31 @@ settlement, and retrying never restarts the worker. A definitive block ends the
 retries, records a redacted reason and frees later answers for that task. No
 notice goes out under another key.
 
+After a restart the Client checks the original sender's open room command
+before letting later answers proceed. This also works for existing journals.
+It recognizes only the matching notice, with its original text, recipient and
+key. A mention can have a notice even if the worker never took the mention
+and there is no reply record. If the Client rejected the process record,
+it still checks for that notice. Settling it never makes the process record
+valid or restores the worker. Later notices for the same task wait their turn.
+The same rule covers the worker's first-turn
+notice and the controller's failed-launch notice. A pending ordinary answer
+remains an answer. Recovery checks authority again before each attempt and
+ends on refusal without holding the worker or starting another turn.
+
+An explicit withdrawal or expiry of the policy, loss of wake permission,
+membership or task participation, a closed task or a changed lead ends the
+notice permanently. Restoring permission cannot revive it. A failed read,
+timeout, unavailable service, local I/O or database error, or incomplete
+response cannot prove withdrawal. Keep the notice open and retry the same
+checks and operation when available.
+
+On definitive loss of authority the room queue waits for any send in progress
+and closes only the matching notice. The sender, room, full message including
+its key and recipient, operation ID and attempt must still match. A receipt,
+a later attempt or a different answer is left alone. An uncertain outcome
+stays unknown. Closing frees the queue for later messages across restarts.
+
 The message goes out only if the usual checks still allow it: the policy, the
 member and the open task. If they do not, the Client sends nothing, leaves a
 redacted line on stderr and keeps the final state locally. A task that has ended
@@ -1515,6 +1540,16 @@ this queued turn once under the same restart rule. An ambiguous `starting`
 row never suffices. Mentions wait behind the first turn, including after
 restart. Never repeat the probe or approval. Keep one worker, one member
 and one budget slot for the request.
+
+The Client saves the registered member and its binding epoch together in
+the queued launch before setting wake permission for the room and the lead.
+If interrupted before that save, it registers the same session again to
+recover the same member. A saved epoch does not prove that permission was set.
+On each restart that resumes a queued first turn, the Client rechecks authority
+and the worker binding, then sets wake permission again. A temporary failure
+to set it retries under the same checks and time limit. Once the first turn
+has started, restoration and follow-up turns respect the owner’s current
+permission and never set it again.
 
 Recheck permission before each retry. Repeat the unanswered call itself
 with the same credential and keys, even when its effect is visible, to
