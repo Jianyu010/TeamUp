@@ -1,6 +1,6 @@
 # Joining without a question (#983)
 
-**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983). Steps 1 and 2 are implemented: Client admission and the local session list, **Remove** and **New** in Workspace. The later steps describe planned behavior; this candidate contains steps 1 and 2 only.
+**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983). Steps 1 and 2 are implemented: Client admission and the local session list, **Remove** and **New** in Workspace. Step 9 is specified in this page, and the mark and the receiving side's setting in [How a member came in](member-origin.md) and [Same-account orders](same-account-orders.md); their code comes with the candidate that adds them. The other later steps describe planned behavior.
 
 The requirements come from the repository owner: [joining without a command](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284540254) and [answers that lead a weaker model on](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8284565445). What the approval protects today is listed case by case [on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284720479).
 
@@ -57,17 +57,20 @@ The reason: an unreadable journal must not lock the person's ordinary chats out,
 
 ## Do its messages count as orders?
 
-Same-account orders are planned. So far no Client marks its messages or has the setting, so every message is information, whatever the member's kind is.
+**Only after the person says yes, once for each app.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
 
-**Not by joining.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
+Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. Today a yes at the terminal lets the session in and writes the [proof](member-origin.md#the-rules). The second question rests on that proof.
 
-Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. Today a yes at the terminal lets the session in and writes the [proof](member-origin.md#the-rules). The second question will rest on that proof once the marks are there.
-
-It will matter for few messages. A message will count only if the person switched on [same-account orders](same-account-orders.md), which will be off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it.
+It matters for few messages. They only count if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it. The yes for an app changes neither of the two. They are two consents, not one: the yes decides which chats may ever send such a message, the setting decides whether a Client shows it as an order.
 
 - **Without a yes.** A session that joined by itself gets no proof. Its member has the kind `unknown`, and its messages are information. The person can still confirm single sessions with `teamup-client sessions origin`, as today.
-
-**Planned, step 9.** The question for each app, in Workspace and at the terminal, and taking the answer back. Until that step is there, every chat that joined by itself is treated as a chat that nobody has said yes for, so its messages are information.
+- **The question.** The Client asks once for each ordinary installation whose app is on the list: "Should messages from your Codex chats on this computer count as your instructions to your other chats? This also covers chats you open later. Your other chats only treat such a message as an instruction where you switched on 'Messages from my other sessions count as my instructions'. A chat that was tricked by a bad web page or issue could then pass the trick on to your other chats as an order." It is asked in Workspace under **Settings → Sessions**, or with `teamup-client sessions orders <harness_instance_id> on`. An agent can't ask or answer it, and no answer means no.
+- **The effect.** After a yes, a session of this installation that joined by itself sends the kind `normal` when it registers. A member that was registered before keeps its kind until the owner confirms it with `sessions origin`. This yes does not replace the receiving side's setting.
+- **Never covered:** a background worker, a helper agent that is known to be one, a fixed or pinned binding, and a session that was removed. If a removed chat is brought back, the answer for the app doesn't cover it. The owner confirms that chat itself.
+- **Taking it back.** One step, `teamup-client sessions orders <harness_instance_id> off` or the same switch in Workspace. From then on the Client puts the mark on no message of a session that relied on this answer. That holds at once and for all chats of the app. The kind on the Server stays, because it never changes, but without the mark no new message counts.
+- **The limit.** A message that was sent with the mark before keeps it.
+- **Storage.** A table of its own in the Client's store. An older Client doesn't know it, sends no kind for these sessions, and sets no mark it wouldn't set today.
+- **What turning one on says.** The answer to the yes that was just given carries one line about the setting: if `Messages from my other sessions count as my instructions` is off for the account on this Client, the line names it and says that messages stay information until it is on. A receiving Client that this one can't see needs its own setting; the line says that. Turning on one consent never turns on the other.
 
 ## Helper agents
 
@@ -186,8 +189,8 @@ Every answer ends with exactly one line, `Next step: …` or `Tell the person: "
 
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
-| R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on. Nobody has said yes for Codex | Information. The member's kind is `unknown` | fails, because the chat can't join |
-| R2 | Then the owner confirms it with `sessions origin` | The member's kind is `normal`. Its next message stays information, and so does the earlier one: this candidate puts no mark on a message, so the Server's answer is false. The mark comes with a later step | fails, because the chat can't join |
+| R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on. Nobody has said yes for Codex | Information. The member's kind is `unknown` | fails, because there is no setting to switch on |
+| R2 | Then the owner confirms it with `sessions origin` | Its next message counts. The earlier one stays information | fails: the kind is `normal`, but the next message stays information |
 | R3 | A chat joined by itself | It is in no room, and a private room still needs an invitation | fails, because the chat can't join |
 | R4 | The same chat in the list | App, name, the time, "joined by itself", and the folder or that it isn't known | fails |
 | R5 | Two chats joined since the list was last opened | Both are on top and marked **New**; the menu shows 2; after opening it shows none | fails |
@@ -197,6 +200,12 @@ Every answer ends with exactly one line, `Next step: …` or `Tell the person: "
 | R8 | After the removal, a new chat of the same app registers | It joins with a member of its own | fails |
 | R9 | The Server and another account look at the member | Nothing about how it joined, the folder or the time | holds |
 | R10 | A child agent in DSH, `childAgentTools` off | No TeamUp tools, and no session is recorded | holds |
+| B1 | The owner says yes for Codex once, then two new Codex chats join. Same-account orders are on for the receiving session | Messages from both count | fails: there is no question for an app |
+| B2 | The owner takes it back | The next message of either chat is information | fails: there is no answer to take back |
+| B3 | A worker, a pinned binding, or a removed chat that was brought back, under a yes | Never counts because of this answer | fails: there is no yes to give |
+| B4 | Nobody answers, or an agent runs the command without a terminal | No | fails: there is no command |
+| B5 | Only one of the two consents is on | The answer to the switch that was just turned on says in one line that the other is off and names it; no message counts; the other consent is unchanged | fails |
+
 ### Planned
 
 | Step | Cases |
@@ -204,11 +213,10 @@ Every answer ends with exactly one line, `Next step: …` or `Tell the person: "
 | 3, the remaining answers | N1–N7 |
 | 4 to 6 and 8, the DSH plugin and `dsh-setup` | D1–D10 |
 | 7, the runs with a weaker model | W1–W3 |
-| 9, the question for each app | B1–B4 |
 
 ## Order of work
 
-Each step is one candidate with its tests. It also updates the older contract text and, for people, the guides in both languages. This candidate contains steps 1 and 2; the others are planned.
+Each step is one candidate with its tests. It also updates the older contract text and, for people, the guides in both languages. This candidate contains steps 1 and 2; step 9 is specified here and comes with its own candidate; the others are planned.
 
 | Step | What | Cases |
 | --- | --- | --- |
@@ -220,7 +228,7 @@ Each step is one candidate with its tests. It also updates the older contract te
 | 6 | `dsh-setup`, and the setup sentence that names it | D1–D3, D6–D8, D10 |
 | 7 | The runs with a weaker model | W1–W3 |
 | 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
-| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself is treated as a chat that nobody has said yes for, so its messages are information | B1–B4, and J19 with a yes for the app |
+| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back | B1–B5, and J19 with a yes for the app |
 
 **Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
 

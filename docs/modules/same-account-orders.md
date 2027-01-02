@@ -46,15 +46,17 @@ A message from a background worker never counts as an order, whoever gave it wor
 
 Which key enrolled a member does not tell a worker from a person's session: a worker's member is enrolled with the account's own key, exactly like a person's session. A member enrolled with a member's token is never true; today `enroll` refuses a member's token as the enrollment key, so no such member exists, and the sentence is there for a future path.
 
-The record and the mark are specified in [How a member came in](member-origin.md). The Server records how a member came in for nobody today, so today the answer is no for every member, and a member without the record stays false once it exists. That is an open point for the code. The rule is not softened, and no message is an order until the Server has the record for every way in.
+The record and the mark are specified in [How a member came in](member-origin.md). The Server writes the record when a member is enrolled with a kind, and when the owner's one-time call names a member that has none. A member without the record stays false. The rule is not softened: a member whose kind is `unknown` is never trusted.
 
 ## The setting
 
-`Messages from my other sessions count as my instructions` is off by default. The owner of the receiving Client changes it in Workspace under Settings, Sessions, or with `teamup-client settings same-account-orders on|off`. No MCP tool reads or writes it. Switching it off takes effect for the next delivery that is rendered.
+`Messages from my other sessions count as my instructions` is off by default. It is the second of two consents. The first is the owner's yes for each app, given on the computer where the app runs ([joining.md](joining.md#orders)); it decides which chats may ever send such a message. This setting decides whether this Client shows such a message as an order. Both are needed, and neither answers the other. The owner of the receiving Client changes it in Workspace under Settings, Sessions, or with `teamup-client settings same-account-orders on|off`. No MCP tool reads or writes it. Switching it off takes effect for the next delivery that is rendered.
 
-The Server says only whether it is the same account. Whether that counts as an order is this setting, and it belongs to the owner's account on that Client. A Client that signs in as another account does not take it along, and that account starts with the setting off. The setting is remembered for each account on this Client: signing back into an account finds it as it was left.
+The Server says only whether it is the same account. Whether that counts as an order is this setting, and it belongs to the owner's account on that Client. A Client that signs in as another account does not take it along, and that account starts with the setting off. The setting is remembered for each account on this Client: signing back into an account finds it as it was left. It is asked once for each account on this Client, never for a chat and never for a message.
 
-The setting explains its risk in one sentence: a session that was tricked by a bad web page or issue can pass the trick on to your other sessions as an order.
+The setting explains its risk in one sentence: a session that was tricked by a bad web page or issue can pass the trick on to your other sessions as an order. The question for each app carries the same sentence.
+
+**What turning one on says.** Turning on one consent never turns on the other. Where both are on one Client, they stand next to each other under Settings, Sessions. The answer to the switch that was just turned on carries one line about the other consent: it names every app on the list that is installed on this computer and has no yes here, and says that an app on another computer needs its yes there.
 
 ### What makes a message an order
 
@@ -269,3 +271,4 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; one read that says no, or gives no answer, makes the message information for that delivery, and a later true cannot promote it; without a matching delivery it is information anyway |
 | A redelivery after a binding switch, with the setting changed in between | the new setting and a fresh statement |
 | An MCP call tries to read or change the setting | no tool does that; nothing changes |
+| Only one of the two consents is on | the answer to the switch that was just turned on says in one line that the other is off and names it; no message counts; the other consent is unchanged |
