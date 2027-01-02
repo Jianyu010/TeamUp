@@ -147,11 +147,11 @@ def _observed_revision(slot: DispatchSlot, observation: WakeObservation) -> str 
 def _valid_capabilities(caps: object) -> bool:
     if not isinstance(caps, dict):
         return False
-    flags = ("reachability_held", "wake_settlement")
+    flags = ("reachability_held", "wake_settlement", "message_chat_marks")
     if any(key in caps and not isinstance(caps[key], bool) for key in flags):
         return False
-    # A complete legacy envelope can omit both optional flags. A response
-    # containing only the explicit wake flags also answers the question.
+    # A complete legacy envelope can omit the optional flags. A response
+    # containing only the explicit flags also answers the question.
     if "version" in caps or "server_generation" in caps:
         return is_integer(caps.get("version"), 1, 1) and is_string(caps.get("server_generation"), 1024)
     return any(key in caps for key in flags)
@@ -159,11 +159,12 @@ def _valid_capabilities(caps: object) -> bool:
 
 @dataclass
 class _WakeSupport:
-    """One answer for both extensions, scoped to a binding on one connection."""
+    """One answer for wake extensions and chat marks, scoped to a binding on one connection."""
 
     target: WakeTarget
     known: bool = False
     held: bool = False
+    chat_marks: bool = False
     settlement: bool = False
     verified: bool = False
     reading: bool = False
@@ -723,8 +724,10 @@ class DeliveryManager:
             self._bindings.require_session_binding(target.identity, target.revision)
             if not self._current_support(support):
                 return
-            support.held = caps.get("reachability_held") is True
-            support.settlement = caps.get("wake_settlement") is True
+            support.chat_marks = caps.get("message_chat_marks") is True
+            if self.has_queue_driver():
+                support.held = caps.get("reachability_held") is True
+                support.settlement = caps.get("wake_settlement") is True
             support.known = True
         except (ClientError, OSError):
             return
@@ -733,11 +736,16 @@ class DeliveryManager:
             if not support.known:
                 support.retry_at = self._monotonic() + self.capability_retry_interval
 
-    async def negotiate(self, session: DeliverySession, ready: asyncio.Event, epoch: int | None) -> None:
+    async def negotiate(
+        self, session: DeliverySession, ready: asyncio.Event, epoch: int | None,
+        report_marks: Callable[[bool], None] | None = None,
+    ) -> None:
         """Only the first attempt gates the initial inbox handout."""
         try:
             if not self.has_queue_driver():
-                return
+                ready.set()  # A mark-only probe never gates an inbox read.
+                if report_marks is None:
+                    return
             target = self._bindings.wake_target(session.identity)
             if target is None or self._connecting.get(session.identity) is not ready:
                 return
@@ -746,7 +754,11 @@ class DeliveryManager:
             while self._current_support(support):
                 await self._read_support(support)
                 ready.set()
-                if support.known or not self._current_support(support):
+                if not self._current_support(support):
+                    return
+                if support.known:
+                    if report_marks is not None:
+                        report_marks(support.chat_marks)
                     return
                 await asyncio.sleep(max(0, support.retry_at - self._monotonic()))
         finally:

@@ -132,6 +132,7 @@ class Session:
     withheld: bool = False
     # The member belongs to another account, which alone can record whether it is pinned.
     pin_refused: bool = False
+    unpinned: bool = False
     message_approval: str | None = None
     # The Server's bare 401 for a credential that can still work elsewhere: since when, and
     # the last one's time and error, which other calls repeat for a while.
@@ -880,6 +881,7 @@ class BindingManager:
         self._notices.sync_member_wake_permission(
             self.state_profile, member_id, *session.identity
         )
+        session.unpinned = profile.get("binding_pinned") is False and is_integer(profile.get("binding_epoch"), 1)
         if is_integer(profile.get("binding_epoch"), 1):
             session.binding_epoch = int(profile["binding_epoch"])
         if isinstance(profile.get("wake_connected"), bool):
@@ -3432,6 +3434,19 @@ class BindingManager:
             self._history_warning(self._journal_basename + ".notices.sqlite3 (worker_installations)")
             return False
         return True
+
+    def may_mark_chat(self, binding: ConfirmedBinding) -> bool:
+        session = self.console_session(binding.session_id)
+        if not session or session.kind != "codex" or not session.unpinned:
+            return False
+        try:
+            return (
+                not self.is_static(session.identity)
+                and self.worker_history_available(recheck=True)
+                and not self._worker_reserved(session.identity[0])
+            )
+        except (ClientError, sqlite3.Error, OSError):
+            return False
 
     def _admission_reservation(self, install: str) -> bool | None:
         """Unknown permits waiting for approval only. Proof checks stay strict."""
