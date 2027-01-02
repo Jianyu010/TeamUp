@@ -113,27 +113,34 @@ def test_the_answer_the_server_never_received_is_delivered_once_after_a_restart(
         assert_delivered_once(lab, relay, task, name, word)
         assert_one_operation(relay.answers(start))
         assert len(relay.answers(restarted)) == 1 and turns(home) == ran
+        wait_until(lambda: list(marks(lab, task).values()) == ["sent"] * (turn == "later"))
         assert_no_text_kept(lab, task)
         assert_next_answer(lab, relay, task)
 
 
-def test_the_answer_the_server_had_received_is_not_sent_again(lab, relay):  # noqa: F811
-    """2. The same, but the Server had received it."""
+@pytest.mark.parametrize("turn", ["first", "later"])
+def test_the_answer_the_server_had_received_is_not_sent_again(lab, relay, turn):  # noqa: F811
+    """2. The same, but the Server had received it. The mention is still marked as running at that moment."""
     home = lab.root / "dsh"
-    relay.on(answer, hold_reply)
     with worker_client(lab, "before") as proc:
-        task = finished(lab)
+        task, name, word = pending_answer(lab, turn)
+        start = relay.now()
+        relay.on(answer, hold_reply)
         release(lab)
-        wait_until(lambda: relay.answers() and relay.answers()[0].status == 200, 30)
+        wait_until(lambda: relay.answers(start) and relay.answers(start)[0].status == 200, 30)
         kill(proc)
-    before = messages_at(relay, task)
-    assert len(before) == 1
+    assert launched(lab, task)["pid"] is None
+    assert list(marks(lab, task).values()) == ["running"] * (turn == "later")
+    before, ran = messages_at(relay, task), turns(home)
+    assert [word in row["text"] for row in before if row["client_message_id"] == name] == [True]
     with worker_client(lab, "after", impatient=True):
-        assert spoken(lab) == before and relay.others() == []
+        # The Server is asked about the answer and not sent it again, and the mention gets its final state.
+        wait_until(lambda: "running" not in marks(lab, task).values(), 30)
+        assert list(marks(lab, task).values()) == ["sent"] * (turn == "later")
         quiet()
         assert spoken(lab) == before and relay.others() == []
-        assert_one_operation(relay.answers())
-        assert turns(home) == 2
+        assert_one_operation(relay.answers(start))
+        assert turns(home) == ran
         assert_next_answer(lab, relay, task)
         assert_no_text_kept(lab, task)
 

@@ -564,9 +564,10 @@ def test_a_proof_that_cannot_be_read_keeps_everything_until_the_next_start(lab, 
         wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
         # The question that waited is answered now, in one new turn.
         wait_until(lambda: len(set(sent(lab, task)) & {f"wake-{number}" for number in marks(lab, task)}) == 2, 30)
-        wait_until(lambda: launched(lab, task)["pid"] is None)
+        # The process record goes when the answer is saved, and the mark once it has arrived.
+        wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
         assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == ran + 1
-        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
+        assert marks(lab, task)[event] == "blocked"
 
 
 def test_a_first_turn_whose_proof_cannot_be_read_is_kept_too(lab, other_answers):
