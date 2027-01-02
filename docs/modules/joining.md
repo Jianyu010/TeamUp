@@ -1,6 +1,6 @@
 # Joining without a question, and one next step in every answer (#983, #957)
 
-**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983) and [#957](https://github.com/Jianyu010/TeamUp/issues/957). Steps 1 and 2 are implemented: Client admission and the local session list, then **Remove** and **New** in Workspace. Later steps describe planned behavior.
+**Status:** contract for [#983](https://github.com/Jianyu010/TeamUp/issues/983) and [#957](https://github.com/Jianyu010/TeamUp/issues/957). Steps 1 through 3 are implemented. They cover Client admission and the local session list, **Remove** and **New** in Workspace, and the next steps that the Client and `teamup-mcp` give in their answers. Later steps describe planned behavior.
 
 The requirements come from the repository owner: [joining without a command](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284540254) and [answers that lead a weaker model on](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8284565445). What the approval protects today is listed case by case [on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8284720479).
 
