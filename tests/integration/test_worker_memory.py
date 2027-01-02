@@ -389,35 +389,47 @@ def test_a_launch_without_an_exact_match_names_no_installation(after_v0_5_3, lau
 
 @contextmanager
 def launched_later(desk):  # noqa: F811
-    """The Client starts while the journal names no worker. ``appears`` puts the launch back while it runs."""
+    """The Client starts while the journal names no worker. ``appears`` puts the launch back while it runs.
+
+    The second value is a session of the worker's installation that waits for the owner's decision. It
+    made its first call before the person signed in, so it hasn't joined by itself.
+    """
     launches(desk, "ALTER TABLE launches RENAME TO later")
     launches(desk, "CREATE TABLE launches AS SELECT * FROM later WHERE 0")
 
     def appears():
         launches(desk, "INSERT INTO launches SELECT * FROM later")
 
+    with desk.signed_out():
+        waiting = desk.knock("workers", waits=True)
     with desk.client():
         assert desk.sql("SELECT * FROM worker_installations") == []
-        yield appears
+        yield appears, waiting
 
 
 @posix_workers
-@pytest.mark.parametrize("check", ["approval", "one-time call", "session list", "origin list"])
+@pytest.mark.parametrize("check", [
+    "approval", "approval after joining", "one-time call", "session list", "origin list",
+])
 def test_a_launch_that_appears_later_counts_at_the_next_check(after_v0_5_3, check):
     """Each of these reads the journal again. The one that finds the launch already goes by it."""
     desk = after_v0_5_3  # noqa: F811
-    with launched_later(desk) as appears:
+    with launched_later(desk) as (appears, waiting):
         session, member = member_without_a_kind(desk, "workers")
-        newcomer = desk.knock("workers")
+        joined, proofs = desk.knock("workers"), desk.proofs()
         appears()
         if check == "approval":
+            with pytest.raises(ClientError) as error:
+                desk.decide(waiting, install="workers", owner_decision=True)
+            assert (error.value.code, desk.state(waiting)) == ("conflict", "pending")
+            assert desk.proofs() == proofs
+        elif check == "approval after joining":
             # The chat called before anything named its installation as one for workers, so it joined like
             # any other chat, without a proof (joining.md, condition 3). The launch found now still refuses
             # the owner's proof, and that refusal writes none.
-            proofs = desk.proofs()
             with pytest.raises(ClientError) as error:
-                desk.decide(newcomer, install="workers", owner_decision=True)
-            assert (error.value.code, desk.state(newcomer)) == ("conflict", "approved")
+                desk.decide(joined, install="workers", owner_decision=True)
+            assert (error.value.code, desk.state(joined)) == ("conflict", "approved")
             assert desk.proofs() == proofs
         elif check == "one-time call":
             assert refused(desk, session, member, "workers") == "conflict"
@@ -433,7 +445,7 @@ def test_a_chat_that_calls_after_the_launch_was_found_waits_for_the_owner(after_
     """J13: once a check has found the launch, a new chat with that key gets ``session_pending`` and does
     not join by itself. The chat that joined before the launch was found keeps working."""
     desk = after_v0_5_3  # noqa: F811
-    with launched_later(desk) as appears:
+    with launched_later(desk) as (appears, _):
         early = desk.knock("workers")  # Nothing names the installation as one for workers yet.
         appears()
         desk.owner("sessions")  # A check finds the launch.
@@ -456,7 +468,7 @@ def test_a_later_launch_without_one_exact_match_names_no_installation(after_v0_5
         saved_for(desk, "ordinary", "saved binding")
     else:
         launches(desk, "UPDATE launches SET member = ?", str(uuid4()) if launch == "another member" else None)
-    with launched_later(desk) as appears:
+    with launched_later(desk) as (appears, _):
         appears()
         for method in ("sessions", "session_origins"):
             desk.owner(method)
