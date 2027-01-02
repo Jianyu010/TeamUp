@@ -41,10 +41,17 @@ from tests._source import MCP_PYTHONPATH
 FIXTURE = ROOT / "tests/fixtures/dsh_profile"
 INSTALL = "claude-code@mac"  # The name InstallDeveloper gives its one installation.
 PIN = "TEAMUP_DSH_SESSION"
-REFUSAL = (
-    "TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat "
-    "made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; "
-    "TeamUp's DSH plugin then gives every chat its own TeamUp tools."
+# The last line of each answer that the plugin gives itself, from docs/modules/joining.md#dsh.
+OWN_TOOL = "Next step: use the TeamUp tool {} instead."
+WAIT = "Next step: wait ten seconds, then call the same tool again."
+NOT_STARTED = (
+    'Tell the person: "TeamUp couldn\'t start for this chat. Please quit DeepSeek Harness '
+    "completely and open it again. If that doesn't help, the reason is in its log.\""
+)
+CHILD = "Next step: let the chat that started you make this TeamUp call."
+NOT_CONNECTED = (
+    "Tell the person: \"DeepSeek Harness isn't connected to TeamUp yet. The DeepSeek Harness guide "
+    'of your TeamUp version shows the one command that connects it."'
 )
 # teamup-mcp from this checkout, which also records when it starts and when it ends by itself.
 # Each process has a file of its own: on Windows, two processes that append to one file at the
@@ -136,6 +143,17 @@ class DshHost:
         )
         return settle(answer, error)
 
+    async def refused(self, chat, name, /, *, entry="teamup", **arguments):
+        """The last line of a call that the plugin refuses before it leaves DSH."""
+        answer = await self.ask(
+            "call_named", chat=chat, name=f"mcp__{entry}__teamup_{name}", args=arguments
+        )
+        text = answer["text"]
+        assert answer["isError"], text
+        for code in ("invalid_request", "unauthorized", "session_pending", "member_retired"):
+            assert code not in text, text
+        return text.splitlines()[-1]
+
     async def crash(self, pid):
         """Kill this TeamUp process and return once DSH has handled its closed connection.
 
@@ -195,6 +213,9 @@ class World:
         else:
             self.keys["bob"] = self.dsh.enrollment_key
         self.state = directory / "wake.json"
+        # The plugin looks for its connection file there.
+        self.dsh_home = directory / "dsh-home"
+        self.dsh_home.mkdir()
         self.journal = directory / "processes"
         self.journal.mkdir()
         self.printed = []
@@ -230,10 +251,22 @@ class World:
             "env": connection, **connection, **settings,
         }
 
-    def shared_entry(self, pin, *arguments):
+    def unconnected_row(self):
+        """The plugin's row with how to start teamup-mcp, and without any connection."""
+        return self.launch("--identity-source", "dsh")
+
+    def write_connection_file(self, **connection):
+        """What `dsh-setup` leaves in DSH_HOME."""
+        path = self.dsh_home / "teamup-connection.json"
+        path.touch(mode=0o600)
+        path.write_text(json.dumps({
+            "socket_path": str(self.dsh.socket_path), "binding_key": self.dsh.install_key, **connection,
+        }))
+
+    def shared_entry(self, pin, *arguments, name="teamup"):
         """The profile's shared MCP entry, which pins a chat or, with None, names none."""
         env = self.connection() | ({PIN: pin} if pin else {})
-        return {"teamup": {**self.launch(*arguments), "env": env}}
+        return {name: {**self.launch(*arguments), "env": env}}
 
     def journaled(self):
         return [
@@ -258,7 +291,7 @@ class World:
             child = await asyncio.create_subprocess_exec(
                 self.profile.node, self.profile.host, "serve", json.dumps(options),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
-                env=minimal_env({"PATH": str(path)} if path else None), limit=2**24,
+                env=minimal_env({"DSH_HOME": str(self.dsh_home)} | ({"PATH": str(path)} if path else {})), limit=2**24,
             )
         host = DshHost(child, self)
         ready = host.waiting[0] = asyncio.get_running_loop().create_future()
@@ -531,9 +564,7 @@ def test_a_leftover_pinned_entry_is_never_reached_while_the_route_is_on(world):
                 for chat, member in zip((first, second), members, strict=True):
                     await assert_member(host, chat, member)
                 # A scope without a chat has only the shared entry's name to call.
-                text = await host.shared(None, "register", error=REFUSAL, **role(pinned))
-                for code in ("invalid_request", "unauthorized", "session_pending", "member_retired"):
-                    assert code not in text
+                assert await host.refused(None, "register", **role(pinned)) == NOT_STARTED
             assert set(here.dsh.sessions()) == {first, second}  # The pinned chat never called.
 
     world(scenario)
@@ -591,8 +622,7 @@ def test_two_chats_after_a_retired_pin_are_two_new_members(world, entry, old_set
                     # In a chat, the entry's name belongs to the chat's own tool.
                     for chat, member in zip((first, second), members, strict=True):
                         assert (await host.shared(chat, "register", **role(chat)))["member_id"] == member
-                    text = await host.shared(None, "register", error=REFUSAL, **role(first))
-                    assert "member_retired" not in text
+                    assert await host.refused(None, "register", **role(first)) == NOT_STARTED
 
                 # The retired chat itself has its own process, which doesn't bring its identity back.
                 await host.open(pinned, op="reopen")
@@ -633,9 +663,13 @@ def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, old_sett
                 await host.ask("reopen", chat=pinned)
                 await host.ask("chat", chat=other)
                 for chat in (pinned, other):
-                    if lacks != "connection":
-                        text = await host.shared(chat, "register", error=REFUSAL, **role(chat))
-                        assert "member_retired" not in text
+                    if lacks == "command":
+                        async with asyncio.timeout(allow(20)):
+                            while (line := await host.refused(chat, "register", **role(chat))) == WAIT:
+                                await asyncio.sleep(0.1)
+                        assert line == NOT_STARTED
+                    elif lacks != "connection":
+                        assert await host.refused(chat, "register", **role(chat)) == NOT_CONNECTED
                     elif pin == "retired":
                         text = await host.shared(chat, "register", error="member_retired", **role(chat))
                         assert has_notice(text, pinned)
@@ -727,7 +761,7 @@ def test_a_child_agent_without_the_setting_cannot_act_at_all(world):
                 await host.ask("child", chat=child, parent=parent)
                 await host.ask("fork", chat=fork, parent=parent)
                 for chat in (child, fork):
-                    await host.shared(chat, "register", error=REFUSAL, **role(chat))
+                    assert await host.refused(chat, "register", **role(chat)) == CHILD
                     assert await host.ask("own_tools", chat=chat) == {}
                     assert here.processes(chat=chat) == []
             assert set(here.dsh.sessions()) == {parent}
@@ -827,13 +861,13 @@ def test_a_mention_for_a_closed_chat_waits_until_it_is_open_again(world):
     world(scenario)
 
 
-async def assert_woken_without_tools(room, chat, member, text):
+async def assert_woken_without_tools(room, chat, member, text, reason):
     """The mention prompts this open chat and nobody else, and it cannot act as another chat."""
     host = room.host
     await room.mention(member, text)
     assert await prompted(host, text) == [chat]
     assert await host.ask("own_tools", chat=chat) == {}
-    await host.shared(chat, "binding_status", error=REFUSAL)
+    assert await host.refused(chat, "binding_status") == reason
 
 
 def test_a_mention_wakes_an_open_chat_whose_start_failed(world):
@@ -853,7 +887,7 @@ def test_a_mention_wakes_an_open_chat_whose_start_failed(world):
                     await asyncio.sleep(0.05)
             assert await host.ask("own_tools", chat=first) == {}
 
-            await assert_woken_without_tools(room, first, members[first], "Your start failed.")
+            await assert_woken_without_tools(room, first, members[first], "Your start failed.", NOT_STARTED)
             # The other chat is itself all along, and gets its own mention only.
             await room.mention(members[second], "Yours works.")
             assert await prompted(host, "Yours works.") == [second]
@@ -884,7 +918,7 @@ def test_a_mention_wakes_a_child_agent_whose_tools_were_switched_off(world, kind
             host = room.host
             await host.open(parent, op="reopen")
             await host.ask("reopen", chat=child)
-            await assert_woken_without_tools(room, child, members[child], "This is for the child.")
+            await assert_woken_without_tools(room, child, members[child], "This is for the child.", CHILD)
             await room.mention(members[parent], "This is for the parent.")
             assert await prompted(host, "This is for the parent.") == [parent]
             await assert_member(host, parent, members[parent])
@@ -920,6 +954,51 @@ def test_the_connection_of_a_row_may_be_a_private_profile(world):
             async with here.host(here.row({"TEAMUP_PROFILE": str(path)})) as host:
                 await host.open(first, second)
                 assert await host.register(first) != await host.register(second)
+
+    world(scenario)
+
+
+def test_a_leftover_entry_under_another_name_sends_a_chat_to_its_own_tool(world):
+    """Case D4 of docs/modules/joining.md."""
+    async def scenario(here):
+        pinned, first, second = chats(3)
+        with here.dsh.daemon():
+            async with here.host(shared=here.shared_entry(pinned, name="company_chat")) as host:
+                await host.open(first, second)
+                members = []
+                for chat in (first, second):
+                    line = await host.refused(chat, "register", entry="company_chat", **role(chat))
+                    name = (await host.ask("own_tools", chat=chat))["teamup_register"]
+                    assert line == OWN_TOOL.format(name)
+                    answer = await host.ask("call_named", chat=chat, name=name, args=role(chat))
+                    members.append(settle(answer, None)["member_id"])
+                assert len(set(members)) == 2
+                for chat, member in zip((first, second), members, strict=True):
+                    await assert_member(host, chat, member)
+            assert set(here.dsh.sessions()) == {first, second}
+
+    world(scenario)
+
+
+def test_the_connection_file_connects_a_row_that_names_none(world):
+    async def scenario(here):
+        here.write_connection_file()
+        first, second, child = chats(3)
+        with here.dsh.daemon():
+            async with here.host(here.unconnected_row()) as host:
+                await host.open(first, second)
+                members = [await host.register(chat) for chat in (first, second)]
+                assert len(set(members)) == 2
+                await host.ask("child", chat=child, parent=first)
+                assert await host.ask("own_tools", chat=child) == {}
+            assert set(here.dsh.sessions()) == {first, second}
+
+            # The same chats keep their members when the row names the same connection itself.
+            here.write_connection_file(socket_path=str(here.directory / "nobody.sock"), binding_key="nobody")
+            async with here.host() as host:
+                await host.open(first, second, op="reopen")
+                for chat, member in zip((first, second), members, strict=True):
+                    await assert_member(host, chat, member)
 
     world(scenario)
 

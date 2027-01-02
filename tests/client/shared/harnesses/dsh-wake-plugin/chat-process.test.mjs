@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -19,9 +19,17 @@ import { installProfile } from '../../../../fixtures/dsh_profile/install.mjs';
 const STAND_IN = fileURLToPath(new URL('../../../../fixtures/dsh_profile/stand_in_mcp.mjs', import.meta.url));
 const TASKKILL = fileURLToPath(new URL('../../../../fixtures/dsh_profile/stand_in_taskkill.cjs', import.meta.url));
 const KEY = 'binding-key-that-nobody-may-print';
-const REFUSAL = 'TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. '
-  + 'Remove that entry from the profile\'s cordis.patch.yml and restart DSH Desktop; '
-  + 'TeamUp\'s DSH plugin then gives every chat its own TeamUp tools.';
+const FILE_KEY = 'zq7-key-in-the-connection-file';
+/** The last line of each answer, from the table "DSH" in docs/modules/joining.md. */
+const OWN_TOOL = (tool) => `Next step: use the TeamUp tool ${tool} instead.`;
+const WAIT = 'Next step: wait ten seconds, then call the same tool again.';
+const NOT_STARTED = 'Tell the person: "TeamUp couldn\'t start for this chat. Please quit DeepSeek Harness completely and open it again. '
+  + 'If that doesn\'t help, the reason is in its log."';
+const CHILD = 'Next step: let the chat that started you make this TeamUp call.';
+const NOT_CONNECTED = 'Tell the person: "DeepSeek Harness isn\'t connected to TeamUp yet. '
+  + 'The DeepSeek Harness guide of your TeamUp version shows the one command that connects it."';
+/** For a ready chat that calls a tool which it doesn't have itself. */
+const OWN_TOOLS = (server = 'teamup') => `Next step: use your own TeamUp tools. Their names start with mcp__${server}__teamup_.`;
 const UNKNOWN_RESULT = /unknown/i;
 const NOT_SENT = /not sent/i;
 const A = 'session-aaaaaaaa-0000-4000-8000-00000000000a';
@@ -34,15 +42,24 @@ let root;
 let profile;
 let openHost;
 let sharedName;
+let home;
 
 before(async () => {
   root = mkdtempSync(join(tmpdir(), 'dsh-chat-process-'));
+  // The plugin looks for its connection file there, and must never find one of this computer.
+  home = process.env.DSH_HOME;
+  process.env.DSH_HOME = join(root, 'dsh-home');
+  mkdirSync(process.env.DSH_HOME);
   mkdirSync(join(root, 'profile'));
   profile = installProfile(join(root, 'profile'));
   ({ openHost, sharedName } = await import(pathToFileURL(profile.host)));
 }, { timeout: 300_000 });
 
-after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+after(() => {
+  if (home === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = home;
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
 
 async function until(probe, what, limitMs = 20_000) {
   const deadline = Date.now() + limitMs;
@@ -126,10 +143,18 @@ const value = ({ isError, text }) => {
   return JSON.parse(text.split('\n')[0]);
 };
 
-function refused(result) {
+/** A call that never left DSH, and the one line that its answer ends with. */
+function refused(result, next) {
   assert.equal(result.isError, true, result.text);
-  assert.ok(result.text.includes(REFUSAL), result.text);
+  assert.match(result.text, /teamup/i);
   assert.doesNotMatch(result.text, /invalid_request|member_retired|unauthorized|session_pending/);
+  for (const secret of [KEY, FILE_KEY, root]) assert.ok(!result.text.includes(secret), result.text);
+  assert.ok(next, 'every answer has a last line');
+  const lines = result.text.split('\n');
+  assert.equal(lines.at(-1), next);
+  assert.equal(result.text.match(/Next step:|Tell the person:/g).length, 1, result.text);
+  // Nobody has to edit a file, and nothing is left for the reader to fill in.
+  assert.doesNotMatch(result.text, /cordis\.patch|TEAMUP_DSH_SESSION|[{}<>]|\bforce\b|undefined|null/);
 }
 
 /** What the plugin itself wrote to DSH's log. */
@@ -233,7 +258,7 @@ for (const missing of ['TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY']) {
     const host = await start(t, { plugin: without(perChatRow(script), missing), shared: { teamup: sharedEntry(shared) } });
     await host.chat(A);
     await host.child(C, A);
-    for (const chat of [A, C, null]) refused(await host.callNamed(chat, sharedName('teamup_register')));
+    for (const chat of [A, C, null]) refused(await host.callNamed(chat, sharedName('teamup_register')), NOT_CONNECTED);
     await delay(500);
     for (const chat of [A, C]) assert.deepEqual(host.ownTools(chat), {});
     assert.deepEqual([...script.events('start'), ...shared.events('call')], []);
@@ -270,7 +295,7 @@ for (const old of [{}, { perChat: true }]) {
       await host.chat(chat);
       await host.ready(chat);
       assert.equal(value(await host.call(chat, 'teamup_register')).chat, chat);
-      refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat')));
+      refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat')), OWN_TOOL(host.ownTools(chat).teamup_register));
     }
     assert.deepEqual(script.events('start').map(({ chat }) => chat), [A, B]);
     assert.deepEqual(shared.events('call'), []);
@@ -290,7 +315,7 @@ for (const old of [{}, { perChat: true }]) {
     assert.equal(reason().length, 1, host.logs.join('\n'));
     assert.doesNotMatch(reason()[0], /time.?out|time limit|too long/i);
     assert.deepEqual(host.ownTools(A), {});
-    for (const chat of [A, null]) refused(await host.callNamed(chat, sharedName('teamup_register')));
+    for (const chat of [A, null]) refused(await host.callNamed(chat, sharedName('teamup_register')), NOT_STARTED);
     assert.deepEqual([...script.events('start'), ...shared.events('call')], []);
   }));
 }
@@ -311,9 +336,9 @@ for (const perChat of [undefined, true, false]) {
     // In a chat, the name of the entry `teamup` belongs to the chat's own tool.
     for (const chat of [A, B]) {
       assert.equal(value(await host.callNamed(chat, sharedName('teamup_register'))).chat, chat);
-      refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat')));
+      refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat')), OWN_TOOL(host.ownTools(chat).teamup_register));
     }
-    refused(await host.callNamed(null, sharedName('teamup_register')));
+    refused(await host.callNamed(null, sharedName('teamup_register')), NOT_STARTED);
     assert.deepEqual(shared.events('call'), []);
     const named = ownLines(host).filter((line) => line.includes('perChat'));
     assert.equal(named.length, perChat === undefined ? 0 : 1, host.logs.join('\n'));
@@ -327,12 +352,12 @@ test('the chat that a shared entry pins is refused there like every other chat, 
   const name = sharedName('teamup_register', 'company_chat');
   const opening = Promise.all([host.chat(A), host.chat(B)]);
   await until(() => script.events('start').length === 2 && [A, B].every((chat) => host.ctx.agents.get(chat)), 'both processes to be starting');
-  for (const chat of [A, B]) refused(await host.callNamed(chat, name));
+  for (const chat of [A, B]) refused(await host.callNamed(chat, name), WAIT);
   assert.deepEqual(script.events('listed'), [], 'both were still starting');
   await opening;
   for (const chat of [A, B]) {
     await host.ready(chat);
-    refused(await host.callNamed(chat, name));
+    refused(await host.callNamed(chat, name), OWN_TOOL(host.ownTools(chat).teamup_register));
     assert.equal(value(await host.call(chat, 'teamup_register')).chat, chat);
   }
 
@@ -340,7 +365,7 @@ test('the chat that a shared entry pins is refused there like every other chat, 
   await host.chat(C);
   await until(() => host.logs.length > logged, 'the reason of the failed start');
   assert.deepEqual(host.ownTools(C), {});
-  refused(await host.callNamed(C, name));
+  refused(await host.callNamed(C, name), NOT_STARTED);
   assert.deepEqual(shared.events('call'), []);
 });
 
@@ -361,7 +386,7 @@ test('a start that misses the start limit gives the chat no tools and leaves not
   assert.deepEqual(host.ownTools(A), {});
   assert.equal(script.events('start').length, 1);
   assert.ok(host.logs.length > 0, 'the plugin wrote the reason to its log');
-  refused(await host.callNamed(A, sharedName('teamup_register')));
+  refused(await host.callNamed(A, sharedName('teamup_register')), NOT_STARTED);
   assert.deepEqual(shared.events('call'), []);
 });
 
@@ -777,25 +802,316 @@ test('with the route on, no call reaches a shared entry, whatever its name', LON
   const host = await start(t, {
     plugin: perChatRow(script), shared: { teamup: sharedEntry(pinned), company_chat: sharedEntry(plain, null) },
   });
-  const calls = async (chat) => {
-    refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat'), { tag: 'shared' }));
-    refused(await host.callNamed(chat, sharedName('teamup_send_message', 'company_chat'), { tag: 'shared' }));
+  // The chat has no teamup_send_message of its own, so nothing may send it to one.
+  const calls = async (chat, next, other = next) => {
+    refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat'), { tag: 'shared' }), next);
+    refused(await host.callNamed(chat, sharedName('teamup_send_message', 'company_chat'), { tag: 'shared' }), other);
   };
   const opening = host.chat(A);
   await until(() => script.events('start', A)[0] && host.ctx.agents.get(A), 'the process to be starting');
   assert.deepEqual(script.events('listed', A), []);
-  refused(await host.callNamed(A, sharedName('teamup_register'), { tag: 'shared' }));
-  await calls(A);
+  refused(await host.callNamed(A, sharedName('teamup_register'), { tag: 'shared' }), WAIT);
+  await calls(A, WAIT);
   await opening;
   await host.ready(A);
-  await calls(A);
-  await calls(null);
-  refused(await host.callNamed(null, sharedName('teamup_register'), { tag: 'shared' }));
+  await calls(A, OWN_TOOL(host.ownTools(A).teamup_register), OWN_TOOLS());
+  await calls(null, NOT_STARTED);
+  refused(await host.callNamed(null, sharedName('teamup_register'), { tag: 'shared' }), NOT_STARTED);
 
   assert.equal(value(await host.call(A, 'teamup_register')).chat, A, "the chat's own entry still answers");
   assert.deepEqual(await host.callNamed(A, 'other_tool'), { isError: false, text: 'other tool answered' });
   assert.deepEqual([...pinned.events('call'), ...plain.events('call')], [], 'TeamUp received nothing');
 });
+
+/** The name of the tool that an answer sends the chat to. */
+const sentTo = ({ text }) => /^Next step: use the TeamUp tool (\S+) instead\.$/.exec(text.split('\n').at(-1))?.[1];
+
+for (const serverName of [undefined, 'my-teamup']) {
+  test(`D4: a ready chat that calls a leftover entry hears the full name of its own tool${serverName ? ', also with a name of its own in the row' : ''}, which then works`, LONG, async (t) => {
+    const script = scripted('answer-own');
+    const shared = scripted('answer-own-shared');
+    const host = await start(t, {
+      plugin: perChatRow(script, serverName ? { serverName } : {}), shared: { company_chat: sharedEntry(shared) },
+    });
+    for (const chat of [A, B]) {
+      await host.chat(chat);
+      await host.ready(chat);
+      for (const tool of ['teamup_register', 'teamup_list_rooms']) {
+        const answer = await host.callNamed(chat, sharedName(tool, 'company_chat'));
+        refused(answer, OWN_TOOL(sharedName(tool, serverName)));
+        const own = value(await host.callNamed(chat, sentTo(answer)));
+        assert.deepEqual([own.chat, own.tool], [chat, tool]);
+      }
+      refused(await host.callNamed(chat, sharedName('teamup_send_message', 'company_chat')), OWN_TOOLS(serverName));
+      assert.ok(Object.values(host.ownTools(chat)).every((name) => name.startsWith(sharedName('teamup_', serverName))));
+    }
+    // After a crash the chat still has its tools, and the one it is sent to starts a new process.
+    await crash(script, A);
+    const answer = await host.callNamed(A, sharedName('teamup_register', 'company_chat'));
+    refused(answer, OWN_TOOL(sharedName('teamup_register', serverName)));
+    assert.equal(value(await host.callNamed(A, sentTo(answer))).chat, A);
+    assert.deepEqual(shared.events('call'), []);
+  });
+}
+
+for (const entry of ['teamup', 'company_chat']) {
+  test(`D5: while its process is starting, a chat that calls the leftover entry ${entry} waits, and the repeat works`, LONG, async (t) => {
+    const script = scripted('answer-wait', { [A]: [{ listAfterMs: 2500 }] });
+    const shared = scripted('answer-wait-shared');
+    const host = await start(t, { plugin: perChatRow(script), shared: { [entry]: sharedEntry(shared) } });
+    const opening = host.chat(A);
+    await until(() => script.events('start', A)[0] && host.ctx.agents.get(A), 'the process to be starting');
+    const name = sharedName('teamup_register', entry);
+    refused(await host.callNamed(A, name), WAIT);
+    assert.deepEqual(script.events('listed'), [], 'it was still starting');
+    await opening;
+    await host.ready(A);
+    let repeat = await host.callNamed(A, name);
+    if (entry !== 'teamup') {
+      // The same call can't reach the chat's own tool under this name, so it says which one does.
+      refused(repeat, OWN_TOOL(sharedName('teamup_register')));
+      repeat = await host.callNamed(A, sentTo(repeat));
+    }
+    assert.equal(value(repeat).chat, A);
+    assert.deepEqual(shared.events('call'), []);
+  });
+}
+
+test('a chat whose process failed to start hears that, and no longer once it is open again', LONG, async (t) => {
+  const script = scripted('answer-failed', { [A]: [{ exit: 23 }, { listAfterMs: 2500 }] });
+  const shared = scripted('answer-failed-shared');
+  const host = await start(t, { plugin: perChatRow(script), shared: { company_chat: sharedEntry(shared) } });
+  const name = sharedName('teamup_register', 'company_chat');
+  for (const chat of [A, B]) await host.chat(chat);
+  await host.ready(B);
+  await settledLog(host, /chat tools unavailable|failed while/i, 'the reason of the failed start');
+  refused(await host.callNamed(A, name), NOT_STARTED);
+  refused(await host.callNamed(B, name), OWN_TOOL(sharedName('teamup_register')));
+
+  await host.close(A);
+  const opening = host.reopen(A);
+  await until(() => script.events('start', A).length === 2 && host.ctx.agents.get(A), 'the second process to be starting');
+  refused(await host.callNamed(A, name), WAIT);
+  await opening;
+  await host.ready(A);
+  refused(await host.callNamed(A, name), OWN_TOOL(sharedName('teamup_register')));
+  assert.deepEqual(shared.events('call'), []);
+});
+
+test('only a start that is under way tells a chat to wait', LONG, async (t) => {
+  const script = scripted('answer-no-start', { [A]: [{ listAfterMs: 2500 }] });
+  const shared = scripted('answer-no-start-shared');
+  const host = await start(t, { plugin: perChatRow(script), shared: { company_chat: sharedEntry(shared) } });
+  const name = sharedName('teamup_register', 'company_chat');
+  // The plugin starts no process for a chat ID that TeamUp can't take.
+  const odd = 'session with spaces';
+  await host.chat(odd);
+  const opening = host.chat(A);
+  await until(() => script.events('start', A)[0] && host.ctx.agents.get(A), 'the process to be starting');
+  refused(await host.callNamed(A, name), WAIT);
+  for (const chat of [odd, null]) refused(await host.callNamed(chat, name), NOT_STARTED);
+  await opening;
+  await host.ready(A);
+  for (const chat of [odd, null]) refused(await host.callNamed(chat, name), NOT_STARTED);
+  assert.deepEqual(script.events('start').map(({ chat }) => chat), [A]);
+  assert.deepEqual(shared.events('call'), []);
+});
+
+test('a child agent with tools of its own hears the same answers as a chat', LONG, async (t) => {
+  const script = scripted('answer-child', { [C]: [{ listAfterMs: 2500 }], [B]: [{ exit: 23 }] });
+  const shared = scripted('answer-child-shared');
+  const host = await start(t, {
+    plugin: perChatRow(script, { childAgentTools: true }), shared: { company_chat: sharedEntry(shared) },
+  });
+  const name = sharedName('teamup_register', 'company_chat');
+  await host.chat(A);
+  await host.ready(A);
+  const opening = host.child(C, A);
+  await until(() => script.events('start', C)[0] && host.ctx.agents.get(C), 'the process to be starting');
+  refused(await host.callNamed(C, name), WAIT);
+  await opening;
+  await host.ready(C);
+  refused(await host.callNamed(C, name), OWN_TOOL(sharedName('teamup_register')));
+  const logged = host.logs.length;
+  await host.child(B, A);
+  await until(() => host.logs.length > logged, 'the reason of the failed start');
+  refused(await host.callNamed(B, name), NOT_STARTED);
+  assert.deepEqual(shared.events('call'), []);
+});
+
+/** Run with a DSH_HOME that has this connection file: its text, its data, or what makes it. */
+async function withConnectionFile(content, run) {
+  const directory = mkdtempSync(join(root, 'dsh-home-'));
+  const file = join(directory, 'teamup-connection.json');
+  const connection = { socket_path: join(directory, 'zq7.sock'), binding_key: FILE_KEY };
+  const made = typeof content === 'function' ? content(connection, file) : content;
+  if (made !== undefined) writeFileSync(file, typeof made === 'string' ? made : JSON.stringify(made), { mode: 0o600 });
+  const before = process.env.DSH_HOME;
+  process.env.DSH_HOME = directory;
+  try {
+    await run(connection, directory);
+  } finally {
+    process.env.DSH_HOME = before;
+  }
+}
+
+/** Which Client the processes were told to reach, in whichever of its two forms. */
+function reached(script) {
+  return script.events('start').map(({ chat, environment }) => {
+    const { TEAMUP_PROFILE: path } = environment;
+    const profile = path && JSON.parse(readFileSync(path, 'utf8'));
+    return [chat, environment.TEAMUP_SOCKET ?? profile?.socket_path, environment.TEAMUP_BINDING_KEY ?? profile?.binding_key];
+  });
+}
+
+/** No part of a connection is in the log, not even the piece that a JSON error quotes. */
+function silent(host, directory) {
+  const log = host.logs.join('\n');
+  for (const secret of ['zq7', KEY, directory]) assert.ok(!log.includes(secret), log);
+}
+
+test('a row that names no connection takes the one in teamup-connection.json', LONG, (t) => withConnectionFile((connection) => connection, async (connection, directory) => {
+  const script = scripted('file');
+  const shared = scripted('file-shared');
+  const host = await start(t, { plugin: wakeRow(script), shared: { company_chat: sharedEntry(shared) } });
+  for (const chat of [A, B]) {
+    await host.chat(chat);
+    await host.ready(chat);
+    assert.equal(value(await host.call(chat, 'teamup_register')).chat, chat);
+    refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat')), OWN_TOOL(sharedName('teamup_register')));
+  }
+  await host.child(C, A);
+  refused(await host.callNamed(C, sharedName('teamup_register', 'company_chat')), CHILD);
+  refused(await host.callNamed(null, sharedName('teamup_register', 'company_chat')), NOT_STARTED);
+  assert.deepEqual(reached(script), [A, B].map((chat) => [chat, connection.socket_path, connection.binding_key]));
+  assert.deepEqual(shared.events('call'), []);
+  assert.deepEqual(ownLines(host).filter((line) => /no connection|no chat process/i.test(line)), []);
+  silent(host, directory);
+  // As with a connection in the row, a wake is for open chats only.
+  assert.equal((await wake(host, '/wake', { sessionId: A, text: 'for A' })).status, 200);
+  assert.equal((await wake(host, '/wake', { sessionId: PINNED, text: 'for nobody' })).status, 404);
+}));
+
+test('without DSH_HOME the connection file is in .dsh of the home directory', LONG, (t) => withConnectionFile(undefined, async (_, directory) => {
+  const names = ['HOME', 'USERPROFILE', 'DSH_HOME'];
+  const before = names.map((name) => process.env[name]);
+  const connection = { socket_path: join(directory, 'zq7.sock'), binding_key: FILE_KEY };
+  mkdirSync(join(directory, '.dsh'));
+  writeFileSync(join(directory, '.dsh', 'teamup-connection.json'), JSON.stringify(connection), { mode: 0o600 });
+  process.env.HOME = directory;
+  process.env.USERPROFILE = directory;
+  delete process.env.DSH_HOME;
+  try {
+    const script = scripted('file-home');
+    const host = await start(t, { plugin: wakeRow(script) });
+    await host.chat(A);
+    await host.ready(A);
+    assert.deepEqual(reached(script), [[A, connection.socket_path, connection.binding_key]]);
+  } finally {
+    names.forEach((name, at) => {
+      if (before[at] === undefined) delete process.env[name];
+      else process.env[name] = before[at];
+    });
+  }
+}));
+
+/** A row that names a command and no connection. */
+const wakeRow = (script) => without(perChatRow(script), 'TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY');
+
+for (const form of ['a socket and a key', 'a private profile']) {
+  for (const damaged of [false, true]) {
+    test(`D9: the connection in the row, ${form}, wins over ${damaged ? 'a damaged' : 'the'} connection file`, LONG, (t) => withConnectionFile((connection) => (damaged ? FILE_KEY : connection), async (connection, directory) => {
+      const script = scripted('row-wins');
+      const row = perChatRow(script);
+      if (form === 'a private profile') {
+        const path = join(script.directory, 'profile.json');
+        writeFileSync(path, JSON.stringify({ socket_path: row.TEAMUP_SOCKET, binding_key: KEY }), { mode: 0o600 });
+        without(row, 'TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY');
+        row.TEAMUP_PROFILE = row.env.TEAMUP_PROFILE = path;
+      }
+      const host = await start(t, { plugin: row });
+      await host.chat(A);
+      await host.ready(A);
+      assert.equal(value(await host.call(A, 'teamup_register')).chat, A);
+      assert.deepEqual(reached(script), [[A, join(script.directory, 'client.sock'), KEY]]);
+      silent(host, directory);
+      await host.stop();
+      if (damaged) return;
+
+      // The same file is the one that counts as soon as the row names nothing.
+      const bare = scripted('row-gone');
+      const next = await start(t, { plugin: wakeRow(bare) });
+      await next.chat(A);
+      await next.ready(A);
+      assert.deepEqual(reached(bare), [[A, connection.socket_path, connection.binding_key]]);
+    }));
+  }
+}
+
+for (const missing of ['TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY']) {
+  test(`a row that lacks ${missing} uses the connection file, both of its values, and the log says so once`, LONG, (t) => withConnectionFile((connection) => connection, async (connection, directory) => {
+    const script = scripted('half-file');
+    const shared = scripted('half-file-shared');
+    const host = await start(t, { plugin: without(perChatRow(script), missing), shared: { company_chat: sharedEntry(shared) } });
+    for (const chat of [A, B]) {
+      await host.chat(chat);
+      await host.ready(chat);
+      assert.equal(value(await host.call(chat, 'teamup_register')).chat, chat);
+      refused(await host.callNamed(chat, sharedName('teamup_register', 'company_chat')), OWN_TOOL(sharedName('teamup_register')));
+    }
+    assert.deepEqual(reached(script), [A, B].map((chat) => [chat, connection.socket_path, connection.binding_key]));
+    assert.deepEqual(shared.events('call'), []);
+    const log = ownLines(host);
+    assert.equal(log.filter((line) => line.includes(missing)).length, 1, host.logs.join('\n'));
+    assert.equal(log.filter((line) => line.includes('teamup-connection.json')).length, 1, host.logs.join('\n'));
+    assert.deepEqual(log.filter((line) => /no chat process/i.test(line)), []);
+    silent(host, directory);
+  }));
+}
+
+const DAMAGED = [
+  ['is a directory', (_, file) => mkdirSync(file)],
+  ['is empty', () => ''],
+  ['is not JSON', () => FILE_KEY],
+  ['ends in the middle', (connection) => JSON.stringify(connection).slice(0, -6)],
+  ['holds null', () => 'null'],
+  ['holds a list', (connection) => [connection]],
+  ['lacks socket_path', ({ binding_key }) => ({ binding_key })],
+  ['lacks binding_key', ({ socket_path }) => ({ socket_path })],
+  ['has a blank binding_key', (connection) => ({ ...connection, binding_key: ' ' })],
+  ['has a socket_path that is not text', (connection) => ({ ...connection, socket_path: 7 })],
+];
+// Neither Windows nor an administrator is kept out by the mode of a file.
+if (process.platform !== 'win32' && process.getuid() !== 0) {
+  DAMAGED.push(['may not be read', (connection, file) => {
+    writeFileSync(file, JSON.stringify(connection));
+    chmodSync(file, 0);
+  }]);
+}
+for (const [what, content] of DAMAGED) {
+  for (const missing of [undefined, 'TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY']) {
+    // Half a row reaches the same code, so two kinds of damage are enough there.
+    if (missing && !['is a directory', 'is not JSON'].includes(what)) continue;
+    const title = `a connection file that ${what} is not a missing one${missing ? `, beside a row that lacks ${missing}` : ''}`;
+    test(`${title}: the log says so once, no chat starts, and the shared entry is refused`, LONG, (t) => withConnectionFile((connection, file) => content(connection, file), async (_, directory) => {
+      const script = scripted('bad-file');
+      const shared = scripted('bad-file-shared');
+      const row = missing ? without(perChatRow(script), missing) : wakeRow(script);
+      const host = await start(t, { plugin: row, shared: { teamup: sharedEntry(shared) } });
+      await host.chat(A);
+      await host.child(C, A);
+      for (const chat of [A, C, null]) refused(await host.callNamed(chat, sharedName('teamup_register')), NOT_CONNECTED);
+      await delay(300);
+      for (const chat of [A, C]) assert.deepEqual(host.ownTools(chat), {});
+      assert.deepEqual([...script.events('start'), ...shared.events('call')], []);
+      const log = ownLines(host);
+      assert.equal(log.filter((line) => line.includes('teamup-connection.json')).length, 1, host.logs.join('\n'));
+      if (missing) assert.equal(log.filter((line) => line.includes(missing)).length, 1, host.logs.join('\n'));
+      silent(host, directory);
+      assert.equal((await wake(host, '/wake', { sessionId: A, text: 'for A' })).status, 200, 'wakes go on');
+    }));
+  }
+}
 
 for (const kind of ['child agent', 'fork', 'side conversation']) {
   const open = (host, id, parent) => (kind === 'child agent'
@@ -825,7 +1141,7 @@ for (const kind of ['child agent', 'fork', 'side conversation']) {
     // Give a wrong start the time that the parent's start took, and more.
     await delay(1500);
     assert.deepEqual(host.ownTools(C), {});
-    refused(await host.callNamed(C, sharedName('teamup_register')));
+    refused(await host.callNamed(C, sharedName('teamup_register')), CHILD);
     assert.deepEqual(script.events('start').map(({ chat }) => chat), [A]);
     assert.deepEqual(shared.events('call'), []);
     assert.equal(value(await host.call(A, 'teamup_register')).chat, A, 'the parent keeps its tools');
@@ -858,7 +1174,7 @@ for (const setting of ['startLimitMs', 'callLimitMs', 'maxFailedStarts']) {
       await delay(500);
       assert.deepEqual(host.ownTools(A), {});
       assert.deepEqual(script.events('start'), [], `${setting}: ${JSON.stringify(wrong)} started a process`);
-      refused(await host.callNamed(A, sharedName('teamup_register')));
+      refused(await host.callNamed(A, sharedName('teamup_register')), NOT_STARTED);
       assert.deepEqual(shared.events('call'), []);
       assert.ok(existsSync(host.statePath), 'wake does not depend on the route');
       await host.stop();
@@ -921,7 +1237,7 @@ test('a DSH without a session controller: every chat still has its own process a
     await host.ready(chat);
     assert.equal(value(await host.call(chat, 'teamup_register')).chat, chat);
   }
-  refused(await host.callNamed(null, sharedName('teamup_register')));
+  refused(await host.callNamed(null, sharedName('teamup_register')), NOT_STARTED);
   assert.deepEqual(shared.events('call'), []);
   assert.ok(host.guards.length > 0);
   assert.ok(!existsSync(host.statePath), 'there is nothing for a wake bridge to prompt');
@@ -943,18 +1259,18 @@ test('a session controller that arrives later: the guard was active all along an
   await host.ready(A);
   const { pid } = script.events('start', A)[0];
   const guards = host.guards.length;
-  refused(await host.callNamed(null, sharedName('teamup_register')));
+  refused(await host.callNamed(null, sharedName('teamup_register')), NOT_STARTED);
   assert.ok(!existsSync(host.statePath));
 
   host.provideController();
   // Refused while the bridge is starting, too.
-  refused(await host.callNamed(null, sharedName('teamup_register')));
+  refused(await host.callNamed(null, sharedName('teamup_register')), NOT_STARTED);
   assert.equal((await wake(host, '/wake', { sessionId: A, text: 'for A' })).status, 200);
   const state = readFileSync(host.statePath, 'utf8');
   await delay(1000);
   assert.equal(readFileSync(host.statePath, 'utf8'), state, 'a second bridge would write its own address and token');
   assert.deepEqual(host.prompts.map(({ sessionId }) => sessionId), [A]);
-  refused(await host.callNamed(null, sharedName('teamup_register')));
+  refused(await host.callNamed(null, sharedName('teamup_register')), NOT_STARTED);
   assert.deepEqual(shared.events('call'), []);
   assert.equal(host.guards.length, guards, 'the guard is not installed a second time');
   assert.deepEqual(script.events('start').map((row) => row.pid), [pid], 'the chat keeps its process');
