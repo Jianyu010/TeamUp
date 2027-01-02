@@ -182,7 +182,7 @@ def test_the_shared_entry_keeps_its_answer_and_puts_the_hint_last(socket_dir):
     stay, and the hint is the one last line. An unknown key gets its usual answer, without a hint
     and without a path, and no session is recorded for it."""
     chat = str(uuid4())
-    with client_behind_a_relay(socket_dir) as (developer, relay):
+    with client_behind_a_relay(socket_dir) as (developer, _):
         async def scenario():
             async with peer(developer, {PIN: chat}) as session:
                 await tool(session, "register", **REGISTER)
