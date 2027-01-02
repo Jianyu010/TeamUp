@@ -56,7 +56,7 @@ The limits, and what they are based on:
 - **Call limit: 300 seconds** (`callLimitMs`, default 300000). The Client's own budget for one call is 15 seconds and 60 seconds for a history read (`client/shared/src/teamup_client/ipc.py`), and DSH's own MCP bridge defaults to 60 seconds. A TeamUp call can also wait for the owner to answer a form, so the limit sits above those budgets. A call still waiting after the limit is cut with the result-unknown error, and what TeamUp already did stands.
 - **Failed starts in a row: 3** (`maxFailedStarts`, default 3). A transient failure, such as a Client that is restarting, clears on the next try. Three failures with no successful start between them point at a standing problem, and stopping avoids a start loop. A successful start resets the count.
 
-No call reaches a shared entry: not while a chat's process is starting, not after a failed start, and not from a child agent whose tools are off. In all three cases no per-chat tools exist, and the plugin refuses any TeamUp tool name that does not resolve to a per-chat process it started.
+No call reaches a shared entry: not while a chat's process is starting, not after a failed start, and not from a child agent whose tools are off. In all three cases no per-chat tools exist, and the plugin refuses any TeamUp tool name that does not resolve to a per-chat process it started. A chat whose own tools are ready is refused the same way when it calls a tool of a leftover entry, and is told to use its own tool.
 
 ## What each operation does for that chat
 
@@ -90,14 +90,22 @@ A missing `sessionController` means the wake bridge cannot mount yet. Allow ten 
 | This chat's member was taken over by another session | `binding_displaced`, as for every app. The chat does not act as the member any more and does not get it back by itself. |
 | Without the plugin's guard, a call reaches a shared entry that pins a chat with `TEAMUP_DSH_SESSION`, and that identity is retired | `member_retired`, then: the MCP entry that started this process pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and that chat's identity is retired; the pin is the cause, because every chat that uses this entry reaches TeamUp as the pinned chat, and reloading MCP changes nothing; a retired identity cannot be reused; the supported route is one `teamup-mcp` process per chat from TeamUp's DSH plugin. It never suggests opening a new chat, because that reaches the same pin. |
 | Without the plugin's guard, a call reaches a shared entry with a live pin | The unchanged result, plus one text block on `teamup_register`, `teamup_binding_status` and `teamup_release_binding`: this MCP entry pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and every chat that uses it is answered as that chat. |
-| A call that would reach a shared entry, the plugin set up | Refused inside DSH, before the call leaves: the model sees a tool error with the message below, and TeamUp receives nothing. It carries no TeamUp error code. This holds in every case: while a chat's process is starting, after a failed start, and for a pin whose identity is retired. |
-| A scope without an agent | There are no TeamUp tools at all. If a call for a shared entry's tool name arrives anyway, it gets the same refusal inside DSH. |
+| A call that would reach a shared entry, the plugin set up | Refused inside DSH, before the call leaves: the model sees a tool error with the message below, and TeamUp receives nothing. It carries no TeamUp error code. This holds in every case: while a chat's process is starting, after a failed start, and for a pin whose identity is retired. The message says which case it is, with exactly one last line; see below. |
+| A scope without an agent | There are no TeamUp tools at all. If a call for a shared entry's tool name arrives anyway, it gets the refusal of a chat whose process is still starting. |
 | The plugin's row has no connection | No chat process, no TeamUp tools, nothing refused; wakes keep working. One line in the plugin's log says that the connection is missing. |
-| The plugin's row has half a connection | No chat process and no TeamUp tools; the guard refuses a shared entry. One line in the plugin's log names the missing half. |
+| The plugin's row has half a connection | No chat process and no TeamUp tools; the guard refuses a shared entry with the answer for a missing connection. One line in the plugin's log names the missing half. |
 | The plugin's row still carries `perChat` | The setting no longer counts, whatever its value, and no chat is answered as another chat because of it. One line in the plugin's log names the setting. |
 | The guard is missing or fails to install | No chat process and no TeamUp tools. The plugin's log gives the reason and the DSH version, once. |
 
-The refusal message inside DSH is: `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.`
+The refusal message inside DSH starts with `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it.` and ends with exactly one last line, which says which case it is ([Joining without a question](joining.md#dsh)):
+
+- The chat's own TeamUp tools are ready, and it called a tool of the leftover entry: `Next step: use the TeamUp tool {tool} instead.` with the full name of the chat's own tool.
+- The chat's own TeamUp process is still starting: `Next step: wait ten seconds, then call the same tool again.`
+- The chat's own process failed to start: `Tell the person: "TeamUp couldn't start for this chat. Please quit DeepSeek Harness completely and open it again. If that doesn't help, the reason is in its log."`
+- A child agent without TeamUp tools: `Next step: let the chat that started you make this TeamUp call.`
+- The plugin has no complete connection: `Tell the person: "DeepSeek Harness isn't connected to TeamUp yet."`, followed by the setup sentence.
+
+The setup command of step 6 doesn't exist yet. Until it does, the setup sentence points to the guide that the installed version carries: `Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, follow the DSH setup guide that your TeamUp version carries."`
 
 **Planned change, not built yet.** [Joining without a question](joining.md#dsh) replaces this one message with one next step for each case, and [one command](joining.md#setting-up-dsh-and-moving-an-old-setup) sets up the plugin and moves an old setup. The plugin will then also take its connection from a file when its row names none. Until then this page applies unchanged.
 

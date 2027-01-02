@@ -264,9 +264,21 @@ function mountWake(ctx, config, isLive) {
 
 // Per-chat MCP lifecycle. The SDK loads only for an enabled chat.
 
-const REFUSAL = 'TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. '
-  + 'Remove that entry from the profile\'s cordis.patch.yml and restart DSH Desktop; '
-  + 'TeamUp\'s DSH plugin then gives every chat its own TeamUp tools.';
+const REFUSAL = 'TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it.';
+// The plugin says which case it is, with exactly one last line (docs/modules/joining.md, "DSH").
+// Step 6 brings the command of the setup sentence; until then it points to the guide that the
+// installed version carries, and this constant is the one place that changes then.
+const SETUP = 'Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. '
+  + 'To give each chat its own, follow the DSH setup guide that your TeamUp version carries."';
+const LAST_LINE = {
+  ownTool: (tool) => `Next step: use the TeamUp tool ${tool} instead.`,
+  starting: 'Next step: wait ten seconds, then call the same tool again.',
+  failed: 'Tell the person: "TeamUp couldn\'t start for this chat. Please quit DeepSeek Harness completely '
+    + 'and open it again. If that doesn\'t help, the reason is in its log."',
+  child: 'Next step: let the chat that started you make this TeamUp call.',
+  noConnection: 'Tell the person: "DeepSeek Harness isn\'t connected to TeamUp yet."\n' + SETUP,
+};
+const refusal = (lastLine) => REFUSAL + '\n' + lastLine;
 const UNKNOWN = 'TeamUp: the result is unknown. Check with teamup_read_messages or teamup_binding_status before repeating the call.';
 const DEFAULTS = { startLimitMs: 10000, callLimitMs: 300000, maxFailedStarts: 3 };
 
@@ -305,7 +317,7 @@ function installGuardOnly(ctx, config) {
   const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
   const guard = exec => {
     if (!exec.name.startsWith(prefix) && !/^mcp__.+__teamup_/.test(exec.name)) return;
-    return { reason: REFUSAL };
+    return { reason: refusal(LAST_LINE.noConnection) };
   };
   let unguard;
   try {
@@ -522,13 +534,34 @@ function hostVersion(ctx) {
 function installPerChat(ctx, config) {
   const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
   const entries = new Map();
+  const failed = new Set();
   const limits = { ...DEFAULTS };
+  // Which case a refused call is in. Its own tools are ready, its process is still starting, its
+  // process failed to start, it is a child agent without tools, or the row has no connection.
+  function refusalFor(exec) {
+    const agent = exec.agent;
+    const entry = entries.get(agent?.id);
+    if (entry && entry.agent === agent) {
+      const own = [...entry.definitions.keys()].map(item => item.name);
+      if (!own.length) return refusal(LAST_LINE.starting);
+      const tool = exec.name.slice(exec.name.lastIndexOf('__') + 2);
+      return refusal(LAST_LINE.ownTool(own.includes(prefix + tool) ? prefix + tool : own[0]));
+    }
+    if (agent && failed.has(agent.id)) return refusal(LAST_LINE.failed);
+    const header = agent?.session?.header;
+    if (agent && config.childAgentTools !== true
+        && (header?.parentSession || header?.isSeeded || ['subagent', 'fork'].includes(header?.origin))) {
+      return refusal(LAST_LINE.child);
+    }
+    return refusal(LAST_LINE.starting);
+  }
   // Install before validating or starting anything. A shared entry may have a different name.
   const guard = exec => {
     if (!exec.name.startsWith(prefix) && !/^mcp__.+__teamup_/.test(exec.name)) return;
     const entry = entries.get(exec.agent?.id);
-    if (!entry || entry.agent !== exec.agent || exec.definition?.name !== exec.name
-        || !entry.definitions.has(exec.definition)) return { reason: REFUSAL };
+    if (entry && entry.agent === exec.agent && exec.definition?.name === exec.name
+        && entry.definitions.has(exec.definition)) return;
+    return { reason: refusalFor(exec) };
   };
   let unguard;
   try {
@@ -578,6 +611,7 @@ function installPerChat(ctx, config) {
     const chat = chatProcess(ctx, config, limits, agent.id, cleanup);
     const entry = { agent, chat, definitions: new Map() };
     entries.set(agent.id, entry);
+    failed.delete(agent.id);
     try {
       const tools = await chat.ensureStarted();
       if (entries.get(agent.id) !== entry) return;
@@ -586,6 +620,7 @@ function installPerChat(ctx, config) {
         entry.definitions.set(item, agent.ctx.tools.register(item));
       }
     } catch {
+      if (entries.get(agent.id) === entry) failed.add(agent.id);
       disposed({ agent });
       ctx.logger?.warn?.('TeamUp: chat tools unavailable. Check the plugin installation and launch configuration.');
     }
