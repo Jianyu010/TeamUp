@@ -411,9 +411,14 @@ def test_a_launch_that_appears_later_counts_at_the_next_check(after_v0_5_3, chec
         newcomer = desk.knock("workers")
         appears()
         if check == "approval":
+            # The chat called before anything named its installation as one for workers, so it joined like
+            # any other chat, without a proof (joining.md, condition 3). The launch found now still refuses
+            # the owner's proof, and that refusal writes none.
+            proofs = desk.proofs()
             with pytest.raises(ClientError) as error:
                 desk.decide(newcomer, install="workers", owner_decision=True)
-            assert (error.value.code, desk.state(newcomer)) == ("conflict", "pending")
+            assert (error.value.code, desk.state(newcomer)) == ("conflict", "approved")
+            assert desk.proofs() == proofs
         elif check == "one-time call":
             assert refused(desk, session, member, "workers") == "conflict"
         else:
@@ -421,6 +426,25 @@ def test_a_launch_that_appears_later_counts_at_the_next_check(after_v0_5_3, chec
         assert desk.sql("SELECT * FROM worker_installations") == [("workers",)]
         is_for_workers(desk)
         assert desk.sql("SELECT * FROM worker_installations") == [("workers",)], "the other one stays ordinary"
+
+
+@posix_workers
+def test_a_chat_that_calls_after_the_launch_was_found_waits_for_the_owner(after_v0_5_3):
+    """J13: once a check has found the launch, a new chat with that key gets ``session_pending`` and does
+    not join by itself. The chat that joined before the launch was found keeps working."""
+    desk = after_v0_5_3  # noqa: F811
+    with launched_later(desk) as appears:
+        early = desk.knock("workers")  # Nothing names the installation as one for workers yet.
+        appears()
+        desk.owner("sessions")  # A check finds the launch.
+        assert desk.sql("SELECT * FROM worker_installations") == [("workers",)]
+        late, proofs = str(uuid4()), desk.proofs()
+        with pytest.raises(ClientError) as error:
+            desk.ask(late, "list_rooms", "workers")
+        assert (error.value.code, desk.state(late), desk.proofs()) == ("session_pending", "pending", proofs)
+        # The chat that joined earlier keeps working.
+        member = desk.register(early, "workers")
+        assert desk.ask(early, "binding_status", "workers")["bound_member"]["member_id"] == member
 
 
 @posix_workers
