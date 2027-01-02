@@ -31,6 +31,10 @@ packages = ["src/teamup_client", "harnesses/teamup_harnesses"]
 "harnesses/dsh-wake-plugin/package.json" = "teamup_harnesses/dsh-wake-plugin/package.json"
 "harnesses/dsh-wake-plugin/queue.js" = "teamup_harnesses/dsh-wake-plugin/queue.js"
 
+# hatch_build.py packs the plugin into teamup_harnesses/dsh-wake-plugin/teamup-dsh-wake.tgz
+# while the wheel is built, also when it is built from a source distribution.
+[tool.hatch.build.targets.wheel.hooks.custom]
+
 [tool.hatch.version]
 source = "code"
 path = "../../scripts/package_version.py"

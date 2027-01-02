@@ -18,6 +18,7 @@ export function validatePayload(resources, app) {
     "runtime/bin/python", "runtime/bin/teamup-client", "runtime/bin/teamup-mcp",
     "runtime/bin/teamup-server",
     "runtime/skills/teamup-collaboration/SKILL.md",
+    "runtime/lib/python3.12/site-packages/teamup_harnesses/dsh-wake-plugin/teamup-dsh-wake.tgz",
   ];
   const requiredApp = ["/main.cjs", "/settings.cjs", "/startup.cjs", "/views.cjs", "/console/console-settings.mjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
   const missing = requiredResources.find((file) => !resources.includes(file)) ??
