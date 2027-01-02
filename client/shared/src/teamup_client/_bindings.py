@@ -3283,9 +3283,8 @@ class BindingManager:
                     self._history_imported = False
                     self._history_warning(self._journal_basename + ".workers.sqlite3")
                     return False
-                if not self._history_imported:
-                    self._notices.remember_worker_history(pairs)
-                    self._history_imported = True
+                self._notices.remember_worker_history(pairs)
+                self._history_imported = True
         except sqlite3.Error:
             self._history_warning(self._journal_basename + ".notices.sqlite3 (worker_installations)")
             return False
