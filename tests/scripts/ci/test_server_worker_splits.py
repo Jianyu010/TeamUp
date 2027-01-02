@@ -1,4 +1,4 @@
-"""The split of the Windows Server unit tests and of the Linux system tests (#1045, #1052).
+"""The split of the Server unit tests and of the Linux system tests (#1045, #1052, task 332).
 
 docs/ci/README.md, "Windows test runs", and docs/ci/contract.md, "Pull request Windows coverage".
 What a job runs is read from its command, so a new test file has to be in exactly one part,
@@ -237,6 +237,25 @@ def test_pytest_itself_collects_every_server_test_in_exactly_one_job():
     with ThreadPoolExecutor(len(commands) + 1) as pool:
         whole, *parts = pool.map(_collect, [(SERVER,), *commands])
     # Sorted lists, not sets: a test that two jobs run is an error too.
+    assert sorted(node for part in parts for node in part) == sorted(whole)
+
+
+def test_pytest_itself_collects_every_server_test_in_exactly_one_linux_job():
+    """The same for the Linux jobs, which test_linux_coverage.py checks by their commands."""
+    files = _existing(SERVER)
+    commands = []
+    for runs in _runs("ubuntu").values():
+        for run in runs:
+            if any(map(run.covers, files)):
+                # Of a job that also runs other folders, only the Server paths count here.
+                paths = [path for path in _expanded(run.paths) if path.startswith(SERVER)]
+                commands.append((
+                    *(f"--ignore-glob={value}" if is_glob else f"--ignore={value}" for is_glob, value in run.ignored),
+                    *paths,
+                ))
+    assert len(commands) >= 3, commands
+    with ThreadPoolExecutor(len(commands) + 1) as pool:
+        whole, *parts = pool.map(_collect, [(SERVER,), *commands])
     assert sorted(node for part in parts for node in part) == sorted(whole)
 
 
