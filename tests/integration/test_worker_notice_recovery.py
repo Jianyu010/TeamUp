@@ -1466,9 +1466,15 @@ def test_a_worker_takes_no_new_turn_while_its_old_group_may_run(lab):  # noqa: F
         mention(lab, record["member"], "two")
         assert_failed_start(lab, "after", task, event, record, seconds=5)
         assert turns(dsh) == 3, "a turn started next to the old group"
+        before = {*sent(lab, task), f"wake-{event}"}
     with client(lab, "again"):
         assert_gone(dsh)
-        assert_one_notice(lab, task, event)
+        wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
+        # The question that waited is answered now, in one new turn with a record of its own.
+        wait_until(lambda: set(sent(lab, task)) - before, 30)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
+        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
         following = ask(lab, task, "three")
         wait_until(lambda: f"wake-{following}" in sent(lab, task), 30)
         assert launched_state(lab, task) == "active"
