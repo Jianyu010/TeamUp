@@ -526,7 +526,8 @@ turn is finished: no interruption notice goes out for it. If the write fails,
 for example because the disk is full, the Client keeps the answer in memory and
 repeats the write every 30 seconds while it runs. Later mentions for this worker
 wait. Only if the Client ends before the write succeeds does the turn count as
-interrupted. The journal holds one saved answer per task, the task number prefix and up to 7,800 characters of the answer. A later turn of the
+interrupted. The journal holds one saved answer per task. Each message includes
+the task number prefix and up to 7,800 characters of the answer. A later turn of the
 same task does not start until the first answer is settled, so two answers of
 one task are never in the journal at the same time.
 
@@ -632,6 +633,9 @@ settles a confirmed receipt without sending again. A later reply recorded as
 `running` or `sent`, an expired answer or a closed request ends normal retry
 and leaves the failure notice due under the checks above. Otherwise delivery
 resumes under the original key. A pending notice has no text to recover.
+If the older Client stopped during that later turn, its interruption notice can
+arrive first. It describes the later turn. The saved answer has its own notice
+under the original answer’s notice key.
 
 **Limit.** An answer that is in the queue and was never sent can go out when the
 Client reconnects, before the supervisor has checked the permission again. The
