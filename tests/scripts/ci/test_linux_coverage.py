@@ -115,8 +115,9 @@ def test_the_check_of_the_server_core_job_fails_when_its_files_change(breakage, 
     option = re.search(rf"--ignore(?:-glob)?=(['\"]?){re.escape(file)}\1", broken[rest])
     assert option and broken[core].count(file) == 1
     if breakage == "back_in_the_remainder":
-        broken[rest] = broken[rest].replace(option[0], "")
-        broken[core] = broken[core].replace(file, "")
+        # A line with nothing else goes as a whole: a blank one would end the folded command.
+        broken[rest] = re.sub(rf"(?:\n *(?=\S+\n))?{re.escape(option[0])}", "", broken[rest])
+        broken[core] = re.sub(rf"(?:\n *(?=\S+\n))?{re.escape(file)}", "", broken[core])
     else:
         broken[rest] = broken[rest].replace(option[0], f"{option[0]} {option[0].replace(file, other)}")
         broken[core] = broken[core].replace(file, f"{file} {other}")
