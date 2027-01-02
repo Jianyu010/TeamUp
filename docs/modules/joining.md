@@ -175,6 +175,7 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | The session gave up its member earlier | `binding_unbound` | `Next step: call teamup_register.` |
 | Another session took this chat's member over | `binding_displaced` | `Tell the person: "Another session took over this chat's TeamUp identity. I've stopped. Please tell me if you want me to take it back."` |
 | The Server holds this session's place under another credential | `conflict` | `Tell the person: "An old TeamUp connection of this chat is in the way. To end it, run: {client} sessions --config {profile} release {installation} {chat}"` |
+| The app identifies a new or pending session as a helper | `invalid_request` | `Next step: let the chat that started you make this TeamUp call.` |
 | The app didn't say which chat is calling | `invalid_request` | `Tell the person: "This app didn't tell TeamUp which chat I am. Please check the TeamUp entry in this app."` |
 | A room was joined, but its Board isn't confirmed yet | `board_read_required`, `board_ack_required` | `Next step: call teamup_get_board for this room, then teamup_ack_board with its version.` |
 | The room to join can't be found | `not_found` on `teamup_join_room` | `Tell the person: "I can't find this room. It may be private. Please ask its leader to invite me."` |
