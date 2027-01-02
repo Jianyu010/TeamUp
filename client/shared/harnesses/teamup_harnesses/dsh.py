@@ -341,6 +341,7 @@ class DshQueueDriver:
             or not isinstance(receipt.get("status"), str)
         ):
             return WakeObservation("unknown")
+        self._refusals.forget(address)
 
         self._refusals.forget(address)
         return receipt
