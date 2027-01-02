@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import hmac
 import json
 import os
@@ -42,6 +43,12 @@ class SocketPathError(LocalError):
         self.over = over
 
 
+def _socket_path_limit():
+    """The longest encoded Unix socket path this system binds (without the NUL)."""
+    # sockaddr_un.sun_path holds the encoded path and a final NUL.
+    return (108 if sys.platform.startswith("linux") else 104) - 1
+
+
 def require_socket_path(path, advice="Use a shorter Client directory: the socket path"):
     """Refuse a socket path that this system cannot bind or connect to.
 
@@ -53,8 +60,7 @@ def require_socket_path(path, advice="Use a shorter Client directory: the socket
     """
     if sys.platform == "win32":
         return
-    # sockaddr_un.sun_path holds the encoded path and a final NUL.
-    limit = (108 if sys.platform.startswith("linux") else 104) - 1
+    limit = _socket_path_limit()
     size = len(os.fsencode(path))
     if size > limit:
         raise SocketPathError(
@@ -464,6 +470,92 @@ async def open_endpoint(path, *, limit):
     return reader, writer
 
 
+def _unix_socket_temp_path(path):
+    """A short temporary sibling path to bind the Unix socket under (#1173).
+
+    The socket is made private and starts listening before the final path
+    appears, so a caller never sees it too early. The temporary name stays in
+    the same folder (the rename is atomic) and within the same ``sun_path``
+    limit as ``path``, including a path exactly at the limit. Returns ``None``
+    when the final path exists or no sibling name fits; the caller then binds
+    the final path directly.
+    """
+    if os.path.lexists(path):
+        return None
+    room = _socket_path_limit() - len(os.fsencode(path.parent)) - 1
+    if room < 1:
+        return None
+    final = os.fsencode(path.name)
+    for _ in range(16):
+        token = secrets.token_hex(8).encode()
+        name = b"." + token[: room - 1] if room >= 2 else token[:room]
+        if name == final:
+            continue
+        candidate = path.with_name(os.fsdecode(name))
+        if not os.path.lexists(candidate):
+            return candidate
+    return None
+
+
+def _unlink_owned_socket(path, entry):
+    """Remove ``path`` only if it is still the socket file described by ``entry``."""
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if (entry.st_dev, entry.st_ino) == (current.st_dev, current.st_ino):
+        path.unlink()
+
+
+def _bind_unix_socket(path):
+    """Bind, make private and listen on a Unix socket before publishing ``path``.
+
+    Binds under a short temporary sibling, chmod(0o600), listener.listen(),
+    then atomically renames it onto ``path`` (#1173). Returns
+    ``(listener, owned_path, entry)``: the listening socket, the path holding
+    it (``path`` once published), and the socket file's ``lstat`` entry so a
+    later stop removes only this listener's file. On failure nothing of this
+    listener is left behind.
+    """
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    owned_path = None
+    owned_entry = None
+    try:
+        staging = None
+        for _ in range(8):
+            candidate = _unix_socket_temp_path(path)
+            if candidate is None:
+                break
+            try:
+                listener.bind(os.fspath(candidate))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    continue
+                raise
+            staging = candidate
+            break
+        if staging is None:
+            listener.bind(os.fspath(path))
+            owned_path = path
+        else:
+            owned_path = staging
+        owned_entry = owned_path.lstat()
+        owned_path.chmod(0o600)
+        listener.listen(socket.SOMAXCONN)
+        if staging is not None:
+            if os.path.lexists(path):
+                raise LocalError("Client socket is already in use")
+            os.replace(staging, path)
+            owned_path = path
+        return listener, owned_path, owned_entry
+    except BaseException:
+        listener.close()
+        if owned_entry is not None:
+            with suppress(OSError):
+                _unlink_owned_socket(owned_path, owned_entry)
+        raise
+
+
 @asynccontextmanager
 async def listen(path, handle):
     require_socket_path(path)
@@ -529,29 +621,19 @@ async def listen(path, handle):
         clients.add(task)
         task.add_done_callback(clients.discard)
 
-    entry = None
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    listener, owned_path, entry = _bind_unix_socket(path)
+    try:
+        server = await asyncio.start_unix_server(
+            connected, sock=listener, limit=REQUEST_LIMIT
+        )
         try:
-            listener.bind(str(path))
-            entry = path.lstat()
-            path.chmod(0o600)
-            listener.listen(socket.SOMAXCONN)
-            server = await asyncio.start_unix_server(
-                connected, sock=listener, limit=REQUEST_LIMIT
-            )
-            try:
-                yield
-            finally:
-                server.close()
-                for task in clients:
-                    task.cancel()
-                await asyncio.gather(*clients, return_exceptions=True)
-                await server.wait_closed()
+            yield
         finally:
-            if entry is not None:
-                try:
-                    current = path.lstat()
-                    if (entry.st_dev, entry.st_ino) == (current.st_dev, current.st_ino):
-                        path.unlink()
-                except FileNotFoundError:
-                    pass
+            server.close()
+            for task in clients:
+                task.cancel()
+            await asyncio.gather(*clients, return_exceptions=True)
+            await server.wait_closed()
+    finally:
+        listener.close()
+        _unlink_owned_socket(owned_path, entry)
