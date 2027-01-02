@@ -128,7 +128,7 @@ def running_bridge(state_path, controller=LEGACY_CONTROLLER):
     node = shutil.which("node")
     assert node is not None, "Node.js is required for the DSH wake integration test"
     profile = state_path.parent
-    shutil.copytree(PLUGIN, profile / "node_modules/teamup-dsh-wake")
+    shutil.copytree(PLUGIN, profile / "node_modules/teamup-dsh-wake", dirs_exist_ok=True)
     capture = profile / "prompts.jsonl"
     runner = profile / "run.mjs"
     runner.write_text(
@@ -142,7 +142,9 @@ const record = (row) => appendFileSync(capture, JSON.stringify(row) + '\\n', 'ut
 """
         + controller
         + """
-const bridge = await startWakeBridge(controller, { statePath });
+// As with one TeamUp process per chat, the app refuses a chat that it does not have open.
+const isLive = () => !existsSync(join(dirname(capture), 'chat-closed'));
+const bridge = await startWakeBridge(controller, { statePath, isLive });
 process.once('SIGTERM', async () => {
   await bridge.close();
   process.exit(0);
