@@ -49,7 +49,10 @@ NOT_STARTED = (
     "completely and open it again. If that doesn't help, the reason is in its log.\""
 )
 CHILD = "Next step: let the chat that started you make this TeamUp call."
-NOT_CONNECTED = "Tell the person: \"DeepSeek Harness isn't connected to TeamUp yet."
+NOT_CONNECTED = (
+    "Tell the person: \"DeepSeek Harness isn't connected to TeamUp yet. The DeepSeek Harness guide "
+    'of your TeamUp version shows the one command that connects it."'
+)
 # teamup-mcp from this checkout, which also records when it starts and when it ends by itself.
 # Each process has a file of its own: on Windows, two processes that append to one file at the
 # same time overwrite each other's lines.
@@ -561,7 +564,7 @@ def test_a_leftover_pinned_entry_is_never_reached_while_the_route_is_on(world):
                 for chat, member in zip((first, second), members, strict=True):
                     await assert_member(host, chat, member)
                 # A scope without a chat has only the shared entry's name to call.
-                await host.refused(None, "register", **role(pinned))
+                assert await host.refused(None, "register", **role(pinned)) == NOT_STARTED
             assert set(here.dsh.sessions()) == {first, second}  # The pinned chat never called.
 
     world(scenario)
@@ -619,7 +622,7 @@ def test_two_chats_after_a_retired_pin_are_two_new_members(world, entry, old_set
                     # In a chat, the entry's name belongs to the chat's own tool.
                     for chat, member in zip((first, second), members, strict=True):
                         assert (await host.shared(chat, "register", **role(chat)))["member_id"] == member
-                    await host.refused(None, "register", **role(first))
+                    assert await host.refused(None, "register", **role(first)) == NOT_STARTED
 
                 # The retired chat itself has its own process, which doesn't bring its identity back.
                 await host.open(pinned, op="reopen")
@@ -666,8 +669,7 @@ def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, old_sett
                                 await asyncio.sleep(0.1)
                         assert line == NOT_STARTED
                     elif lacks != "connection":
-                        line = await host.refused(chat, "register", **role(chat))
-                        assert line.startswith(NOT_CONNECTED), line
+                        assert await host.refused(chat, "register", **role(chat)) == NOT_CONNECTED
                     elif pin == "retired":
                         text = await host.shared(chat, "register", error="member_retired", **role(chat))
                         assert has_notice(text, pinned)
