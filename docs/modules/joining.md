@@ -154,47 +154,47 @@ Every answer ends with exactly one line, `Next step: …` or `Tell the person: "
 
 ## Use cases
 
-"Now" says what the same test does before the change: **fails**, or **holds** and has to go on holding.
+"Now" says what the same test does at this commit: **holds**, or **fails** because the step that makes it true is not there.
 
 ### Joining
 
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
-| J1 | Signed in, no `auto_approve` in the profile. A new chat calls `teamup_register` | It is a member after this one call. No command, no alert | fails |
-| J2 | The same for Codex, Claude Code, ZCode and DSH, each with its real session reference | The same, and each chat has its own member | fails |
-| J3 | Two new chats of one installation register at the same time | Two members | fails |
-| J4 | The same new chat makes two first calls at the same time | One session and one member | fails |
-| J5 | A new chat first calls `teamup_binding_status`, then takes over a free member of the account | It gets that member, and no second one is created | fails |
-| J6 | A new chat first calls `teamup_send_message` | `not_registered`, with the next step `teamup_register`; no member is created | fails |
-| J7 | `auto_approve: false` in the profile | The chat joins; one warning at the start of the Client names the command to remove a chat | fails |
-| J8 | A session was waiting before the update | It still waits after the start, and joins with its own next call | fails |
+| J1 | Signed in, no `auto_approve` in the profile. A new chat calls `teamup_register` | It is a member after this one call. No command, no alert | holds |
+| J2 | The same for Codex, Claude Code, ZCode and DSH, each with its real session reference | The same, and each chat has its own member | holds |
+| J3 | Two new chats of one installation register at the same time | Two members | holds |
+| J4 | The same new chat makes two first calls at the same time | One session and one member | holds |
+| J5 | A new chat first calls `teamup_binding_status`, then takes over a free member of the account | It gets that member, and no second one is created | holds |
+| J6 | A new chat first calls `teamup_send_message` | `not_registered`, with the next step `teamup_register`; no member is created | holds |
+| J7 | `auto_approve: false` in the profile | The chat joins; one warning at the start of the Client names the command to remove a chat | holds |
+| J8 | A session was waiting before the update | It still waits after the start, and joins with its own next call | holds |
 | J9 | A session was rejected before the update, and calls `teamup_register` | Refused. Its state is unchanged, also after a restart | holds |
 | J10 | The person rejects a waiting chat at the same moment as its next call | It ends as rejected, in either order of arrival | holds |
-| J11 | Nobody is signed in | The sentence about signing in. No session is recorded. After the sign-in the next call joins | fails |
-| J12 | A profile with only `enrollment_key` | `session_pending`, with a command that works as it stands | fails |
+| J11 | Nobody is signed in | The sentence about signing in. No session is recorded. After the sign-in the next call joins | holds |
+| J12 | A profile with only `enrollment_key` | `session_pending`, with a command that works as it stands | holds |
 | J13 | A session with the key of a worker installation that the supervisor didn't start, also after the policy is gone | `session_pending`. It never joins by itself | holds |
-| J19 | The worker journal can't be read. A session calls with the key of an installation that the Client's memory or the policy names as a worker installation, and another with a key that only the journal could show to be one | The first gets `session_pending`. The second joins without a proof and the Client sends no kind for it | fails |
+| J19 | The worker journal can't be read. A session calls with the key of an installation that the Client's memory or the policy names as a worker installation, and another with a key that only the journal could show to be one | The first gets `session_pending`. The second joins without a proof and the Client sends no kind for it | holds |
 | J14 | The supervisor starts a worker | The worker starts as today, with the kind `worker` | holds |
 | J15 | An unknown key | Refused, and nothing is recorded | holds |
-| J16 | The Server can't be reached at the first `teamup_register` | `unavailable` with its next step. The repeat gives one member | fails |
-| J17 | A session that joined by itself, then an older Client with the same data | The session works. A new one waits. After the update it joins | fails |
-| J18 | The registration hook runs in the chosen folder | The chat is a member without a question. Outside the folder nothing happens | fails |
-| J20 | A Codex call carries `subagent_kind`, then the same call omits it | Refuse a new or waiting helper with `invalid_request` and the helper next step, without recording a session. The unmarked chat joins. Approved helpers keep working, rejected ones stay out and unreadable metadata keeps its existing handling | fails |
-| J21 | The Client cannot read its own memory of worker installations | Record a new chat as pending and return the approval command. Approval gives no proof. Existing chats work. After recovery an ordinary waiting chat joins on its next call and a rejected one stays out | fails |
+| J16 | The Server can't be reached at the first `teamup_register` | `unavailable` with its next step. The repeat gives one member | holds |
+| J17 | A session that joined by itself, then an older Client with the same data | The session works. A new one waits. After the update it joins | holds |
+| J18 | The registration hook runs in the chosen folder | The chat is a member without a question. Outside the folder nothing happens | holds |
+| J20 | A Codex call carries `subagent_kind`, then the same call omits it | Refuse a new or waiting helper with `invalid_request` and the helper next step, without recording a session. The unmarked chat joins. Approved helpers keep working, rejected ones stay out and unreadable metadata keeps its existing handling | holds |
+| J21 | The Client cannot read its own memory of worker installations | Record a new chat as pending and return the approval command. Approval gives no proof. Existing chats work. After recovery an ordinary waiting chat joins on its next call and a rejected one stays out | holds |
 
 ### Rights, list and removal
 
 | # | Situation | What must be seen | Now |
 | --- | --- | --- | --- |
-| R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on. Nobody has said yes for Codex | Information. The member's kind is `unknown` | fails, because the chat can't join |
-| R2 | Then the owner confirms it with `sessions origin` | The member's kind is `normal`. Its next message stays information, and so does the earlier one: this candidate puts no mark on a message, so the Server's answer is false. The mark comes with a later step | fails, because the chat can't join |
-| R3 | A chat joined by itself | It is in no room, and a private room still needs an invitation | fails, because the chat can't join |
-| R4 | The same chat in the list | App, name, the time, "joined by itself", and the folder or that it isn't known | fails |
-| R5 | Two chats joined since the list was last opened | Both are on top and marked **New**; the menu shows 2; after opening it shows none | fails |
-| R6 | **Remove** in Workspace | The chat's next call is refused, its member is free, and the chat stays out after a restart and an update | fails |
+| R1 | A Codex chat joined by itself and sends a message to another session of the account, whose owner switched same-account orders on. Nobody has said yes for Codex | Information. The member's kind is `unknown` | fails, because there is no setting to switch on |
+| R2 | Then the owner confirms it with `sessions origin` | The member's kind is `normal`. Its next message stays information, and so does the earlier one: this candidate puts no mark on a message, so the Server's answer is false. The mark comes with a later step | fails: the kind is `normal`, but the next message stays information |
+| R3 | A chat joined by itself | It is in no room, and a private room still needs an invitation | holds |
+| R4 | The same chat in the list | App, name, the time, "joined by itself", and the folder or that it isn't known | holds |
+| R5 | Two chats joined since the list was last opened | Both are on top and marked **New**; the menu shows 2; after opening it shows none | holds |
+| R6 | **Remove** in Workspace | The chat's next call is refused, its member is free, and the chat stays out after a restart and an update | holds |
 | R7 | The person runs the approval command and the chat takes its member back with `teamup_connect_binding` | It works again | holds |
-| R7 (answer) | A removed chat calls again | The answer names the exact approval command | fails |
-| R8 | After the removal, a new chat of the same app registers | It joins with a member of its own | fails |
+| R7 (answer) | A removed chat calls again | The answer names the exact approval command | holds |
+| R8 | After the removal, a new chat of the same app registers | It joins with a member of its own | holds |
 | R9 | The Server and another account look at the member | Nothing about how it joined, the folder or the time | holds |
 | R10 | A child agent in DSH, `childAgentTools` off | No TeamUp tools, and no session is recorded | holds |
 ### Planned
