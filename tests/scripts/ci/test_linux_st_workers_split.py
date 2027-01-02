@@ -1,4 +1,4 @@
-"""The split of ``3 · Linux ST`` into two system jobs and the worker jobs (#992, #1045, #1052).
+"""The split of ``3 · Linux ST`` into two system jobs and the worker jobs (#992, #1045, #1052, #1143).
 
 The worker jobs run exactly ``tests/integration/test_worker_*.py``. ``3 · Linux ST · Identity``
 names its files, and ``3 · Linux ST`` runs everything else under both roots, so a new file
@@ -15,16 +15,21 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 from test_linux_coverage import _jobs
+from test_system_jobs import _conclusion, _key, _needs
 
-from scripts.ci import labels
+from scripts.ci import gate, labels
+from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
 ROOT = Path(__file__).resolve().parents[3]
 SYSTEM = "linux-st"
 IDENTITY = "linux-st-identity"
+LOCAL_ERRORS = "linux-st-workers-local-errors"
+LOCAL_ERROR_FILE = "tests/integration/test_worker_local_read_error.py"
 WORKERS_GLOB = "tests/integration/test_worker_*.py"
 ROOTS = ("tests/integration", "tests/plugin/mcp")
 # Files that do not exist yet, or that a later task adds.
@@ -36,6 +41,7 @@ NEW = {
     "tests/integration/test_worker_approval_new.py",
     "tests/integration/test_worker_notice_recovery_new.py",
     "tests/integration/test_worker_sharing_new.py",
+    "tests/integration/test_worker_local_read_error_new.py",
     # Files of the two system jobs: a new name, names like the ones the identity job takes,
     # the same name in another folder, and the second root.
     "tests/integration/test_new.py",
@@ -175,6 +181,74 @@ def test_the_lifecycle_job_runs_the_launch_and_first_turn_files():
         "tests/integration/test_worker_sharing.py",
     }
     assert not moved & worker_files_of("3 · Linux ST · Workers")
+
+
+def test_the_local_errors_job_runs_exactly_its_file():
+    """No other worker job has room for it in its 20 minutes (#1143). Every split that runs each
+    file once passes the first check, also one that puts it back into another job."""
+    assert (ROOT / LOCAL_ERROR_FILE).is_file()
+    assert worker_files_of("3 · Linux ST · Workers · Local Errors") == {LOCAL_ERROR_FILE}
+    for name in worker_jobs(jobs()):
+        if name != LOCAL_ERRORS:
+            command, ignored = pytest_command(jobs()[name]), tuple(shell_ignored(jobs()[name]))
+            assert not covers(command, LOCAL_ERROR_FILE, ignored), name
+
+
+def test_bash_gives_every_worker_file_to_exactly_one_job(tmp_path):
+    """Bash itself expands the glob and applies GLOBIGNORE here, as it does in the workflow."""
+    from test_server_worker_splits import _bash  # That module imports this one.
+
+    files = {file for file in {*test_files(), *NEW} if is_worker(file)}
+    for file in files:
+        (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / file).touch()
+    jobs_ = jobs()
+    given = {}
+    for name in worker_jobs(jobs_):
+        paths = " ".join(word for word in pytest_command(jobs_[name]).split() if word.startswith("tests/"))
+        ignored = ":".join(shell_ignored(jobs_[name]))
+        given[name] = subprocess.run(
+            [_bash(), "-c", f"GLOBIGNORE='{ignored}'\nprintf '%s\\n' {paths}"], cwd=tmp_path,
+            env=minimal_env(), capture_output=True, text=True, check=True, timeout=allow(PROCESS_START_TIMEOUT),
+        ).stdout.split()
+    for file in sorted(files):
+        ran = [name for name, paths in given.items() if file in paths]
+        assert len(ran) == 1, (file, ran)
+
+
+def test_every_worker_job_keeps_its_limit_of_20_minutes():
+    """A job that grows too long is split; its limit stays."""
+    assert LOCAL_ERRORS in worker_jobs(jobs())
+    for name in worker_jobs(jobs()):
+        assert _key(jobs()[name], "timeout-minutes") == "20", name
+
+
+@pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
+@pytest.mark.parametrize("result, ended", [
+    ("success", "success"), ("failure", "failure"), (None, "failure"),
+    # GitHub does not start Windows Coverage then, so it ends without a verdict, never green.
+    ("cancelled", "skipped"), ("skipped", "skipped"),
+], ids=["passed", "failed", "missing", "cancelled", "skipped"])
+def test_windows_coverage_is_green_only_when_the_local_errors_job_passed(result, ended, event):
+    """Its first step runs here as the workflow has it, with the results GitHub would give it."""
+    jobs_ = jobs()
+    coverage = jobs_["windows-coverage"]
+    results = {**dict.fromkeys(_needs(coverage), "success"), LOCAL_ERRORS: result}
+    assert LOCAL_ERRORS in _needs(coverage)
+    told = {name: value for name, value in results.items() if value}
+    assert _conclusion(coverage, event, False, told) == ended
+
+    # What the merge gate says about the two checks of this run.
+    required = [_key(jobs_[name], "name") for name in (LOCAL_ERRORS, "windows-coverage")]
+    assert set(required) <= set(gate.load_policy()["required_checks"])
+    runs = [
+        {"id": number, "name": name, "workflow": "pr.yml", "status": "completed", "conclusion": conclusion,
+         "started_at": "2026-12-30T10:00:00Z"}
+        for number, (name, conclusion) in enumerate(zip(required, (result, ended), strict=True)) if conclusion
+    ]
+    problems = gate.tier1_problems(runs, required)
+    for name in required:
+        assert any(name in problem for problem in problems) is (result != "success"), (name, problems)
 
 
 def test_every_path_and_exclusion_of_these_jobs_names_an_existing_file():
@@ -322,3 +396,27 @@ def test_the_check_of_the_slow_cases_fails_when_their_job_changes(breakage, monk
     test_every_system_test_file_runs_in_exactly_one_job()
     with pytest.raises(AssertionError):
         test_the_slow_mention_cases_have_a_job_of_their_own()
+
+
+@pytest.mark.parametrize("breakage", ["back_in_the_remainder", "in_lifecycle", "a_later_file"])
+def test_the_check_of_the_local_errors_job_fails_when_its_file_changes(breakage, monkeypatch):
+    """Each of these still runs every file exactly once, so only that check can notice."""
+    broken, file = dict(jobs()), LOCAL_ERROR_FILE
+    (rest,) = [name for name in worker_jobs(broken) if shell_ignored(broken[name])]
+    assert broken[rest].count(file) == broken[LOCAL_ERRORS].count(file) == 1
+    other = "tests/integration/test_worker_memory.py"
+    if breakage == "a_later_file":
+        broken[LOCAL_ERRORS] = broken[LOCAL_ERRORS].replace(file, f"{file} {other}")
+        broken[rest] = broken[rest].replace(file, f"{file}:{other}")
+    elif breakage == "in_lifecycle":
+        # The two jobs swap a file, so that the new job still runs one.
+        first = "tests/integration/test_worker_approval.py"
+        broken["linux-st-workers-lifecycle"] = broken["linux-st-workers-lifecycle"].replace(first, file)
+        broken[LOCAL_ERRORS] = broken[LOCAL_ERRORS].replace(file, first)
+    else:
+        broken[LOCAL_ERRORS] = broken[LOCAL_ERRORS].replace(file, other)
+        broken[rest] = broken[rest].replace(file, other)
+    monkeypatch.setitem(globals(), "jobs", lambda: broken)
+    test_every_system_test_file_runs_in_exactly_one_job()
+    with pytest.raises(AssertionError):
+        test_the_local_errors_job_runs_exactly_its_file()
