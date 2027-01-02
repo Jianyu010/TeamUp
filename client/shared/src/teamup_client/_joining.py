@@ -92,17 +92,36 @@ def missing_chat() -> ClientError:
     )
 
 
+_SERVER_MOVED = (
+    "If this is the same Server at a new address, the owner can run "
+    "teamup-client server-moved with the Client stopped."
+)
+
+
 def held(profile: Path, identity: tuple[str, str]) -> ClientError:
     command = _command(profile, "sessions", "release", *identity)
     return ClientError(
         "conflict",
-        "This Server already holds a binding for this session under another credential.\n"
+        "This Server already holds a binding for this session under another credential. "
+        f"{_SERVER_MOVED}\n"
         f'Tell the person: "An old TeamUp connection of this chat is in the way. To end it, run: {command}"',
     )
 
 
 _REGISTER = "Next step: call teamup_register."
 _OWN_MEMBER = _REGISTER + " You get an identity of your own."
+
+
+def withheld(*, static: bool) -> ClientError:
+    line = (
+        'Tell the person: "This static binding needs its owner to join this Server."'
+        if static else _REGISTER
+    )
+    return ClientError(
+        "binding_unbound",
+        "This session's TeamUp credential belongs to another Server address, so the Client "
+        f"did not send it to this one. {_SERVER_MOVED}\n{line}",
+    )
 
 
 def _with_line(error: ClientError, text: str, line: str) -> ClientError:

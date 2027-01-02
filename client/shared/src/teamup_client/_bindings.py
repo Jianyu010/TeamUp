@@ -692,19 +692,7 @@ class BindingManager:
     def unbound_error(session: Session) -> ClientError:
         if session.withheld:
             # Only a static binding has a key of its own, and it cannot register anew.
-            join = (
-                "a static binding needs its owner to join this Server"
-                if session.binding.binding_key
-                else "to join this Server as a new member, call teamup_register"
-            )
-            return ClientError(
-                "binding_unbound",
-                "This session's TeamUp credential belongs to another Server address, so the "
-                f"Client did not send it to this one; {join}. If this is the same Server at a "
-                "new address, stop and ask the owner to run teamup-client sessions release for "
-                "this session, or teamup-client server-moved for all of them with the Client "
-                "stopped.",
-            )
+            return _joining.withheld(static=bool(session.binding.binding_key))
         return ClientError(
             "binding_unbound",
             "This session has no active TeamUp member binding. Call "
