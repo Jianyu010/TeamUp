@@ -1,4 +1,4 @@
-"""The split of ``3 · Linux ST`` into three system jobs and the worker jobs (#992, #1045, #1052, #1118, #1128).
+"""The split of ``3 · Linux ST`` into three system jobs and the worker jobs (#992, #1045, #1052, #1118, #1128, #1143).
 
 The worker jobs run exactly ``tests/integration/test_worker_*.py``. ``3 · Linux ST · Identity``
 names its files, ``3 · Linux ST · Chats`` takes ``tests/integration/test_own_chat_mark*``, and
@@ -32,6 +32,8 @@ CHATS = "linux-st-chats"
 CHAT_FILES = "tests/integration/test_own_chat_mark"  # And whatever follows.
 NOTICES = "linux-st-workers-notices"
 NOTICE_FILES = tuple(f"tests/integration/test_worker_{name}.py" for name in ("first_turn_permission", "open_notice"))
+LOCAL_ERRORS = "linux-st-workers-local-errors"
+LOCAL_ERROR_FILE = "tests/integration/test_worker_local_read_error.py"
 WORKERS_GLOB = "tests/integration/test_worker_*.py"
 ROOTS = ("tests/integration", "tests/plugin/mcp")
 # Files that do not exist yet, or that a later task adds.
@@ -48,6 +50,7 @@ NEW = {
     "tests/integration/test_worker_finished_answer_new.py",
     "tests/integration/test_worker_first_turn_permission_new.py",
     "tests/integration/test_worker_open_notice_new.py",
+    "tests/integration/test_worker_local_read_error_new.py",
     # Folders instead of files.
     "tests/integration/test_worker_new/test_new.py",
     "tests/integration/test_worker_new/new/test_worker_open_notice.py",
@@ -206,6 +209,17 @@ def test_the_notices_job_runs_exactly_its_two_files():
             assert not [file for file in NOTICE_FILES if covers(command, file, ignored)], name
 
 
+def test_the_local_errors_job_runs_exactly_its_file():
+    """No other worker job has room for it in its 20 minutes (#1143). Every split that runs each
+    file once passes the first check, also one that puts it back into another job."""
+    assert (ROOT / LOCAL_ERROR_FILE).is_file()
+    assert worker_files_of("3 · Linux ST · Workers · Local Errors") == {LOCAL_ERROR_FILE}
+    for name in worker_jobs(jobs()):
+        if name != LOCAL_ERRORS:
+            command, ignored = pytest_command(jobs()[name]), tuple(shell_ignored(jobs()[name]))
+            assert not covers(command, LOCAL_ERROR_FILE, ignored), name
+
+
 def test_bash_gives_every_worker_file_and_folder_to_exactly_one_job(tmp_path):
     """Bash expands the globs, and its ``*`` stops at a slash, unlike the one of the checks above.
     So a glob that ends in ``.py`` would leave a new folder out of every job."""
@@ -231,28 +245,29 @@ def test_bash_gives_every_worker_file_and_folder_to_exactly_one_job(tmp_path):
 
 def test_every_worker_job_keeps_its_limit_of_20_minutes():
     """A job that grows too long is split; its limit stays."""
-    assert NOTICES in worker_jobs(jobs())
+    assert {NOTICES, LOCAL_ERRORS} <= set(worker_jobs(jobs()))
     for name in worker_jobs(jobs()):
         assert _key(jobs()[name], "timeout-minutes") == "20", name
 
 
+@pytest.mark.parametrize("part", [NOTICES, LOCAL_ERRORS], ids=["notices", "local errors"])
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 @pytest.mark.parametrize("result, ended", [
     ("success", "success"), ("failure", "failure"), (None, "failure"),
     # GitHub does not start Windows Coverage then, so it ends without a verdict, never green.
     ("cancelled", "skipped"), ("skipped", "skipped"),
 ], ids=["passed", "failed", "missing", "cancelled", "skipped"])
-def test_windows_coverage_is_green_only_when_the_notices_job_passed(result, ended, event):
+def test_windows_coverage_is_green_only_when_each_later_worker_job_passed(result, ended, event, part):
     """Its first step runs here as the workflow has it, with the results GitHub would give it."""
     jobs_ = jobs()
     coverage = jobs_["windows-coverage"]
-    results = {**dict.fromkeys(_needs(coverage), "success"), NOTICES: result}
-    assert NOTICES in _needs(coverage)
+    results = {**dict.fromkeys(_needs(coverage), "success"), part: result}
+    assert part in _needs(coverage)
     told = {name: value for name, value in results.items() if value}
     assert _conclusion(coverage, event, False, told) == ended
 
     # What the merge gate says about the two checks of this run.
-    required = [_key(jobs_[name], "name") for name in (NOTICES, "windows-coverage")]
+    required = [_key(jobs_[name], "name") for name in (part, "windows-coverage")]
     assert set(required) <= set(gate.load_policy()["required_checks"])
     runs = [
         {"id": number, "name": name, "workflow": "pr.yml", "status": "completed", "conclusion": conclusion,
@@ -479,6 +494,30 @@ def test_the_check_of_the_notices_job_fails_when_its_files_change(breakage, file
     test_every_system_test_file_runs_in_exactly_one_job()
     with pytest.raises(AssertionError):
         test_the_notices_job_runs_exactly_its_two_files()
+
+
+@pytest.mark.parametrize("breakage", ["back_in_the_remainder", "in_lifecycle", "a_later_file"])
+def test_the_check_of_the_local_errors_job_fails_when_its_file_changes(breakage, monkeypatch):
+    """Each of these still runs every file exactly once, so only that check can notice."""
+    broken, file = dict(jobs()), LOCAL_ERROR_FILE
+    (rest,) = [name for name in worker_jobs(broken) if shell_ignored(broken[name])]
+    assert broken[rest].count(file) == broken[LOCAL_ERRORS].count(file) == 1
+    other = "tests/integration/test_worker_memory.py"
+    if breakage == "a_later_file":
+        broken[LOCAL_ERRORS] = broken[LOCAL_ERRORS].replace(file, f"{file} {other}")
+        broken[rest] = broken[rest].replace(file, f"{file}:{other}")
+    elif breakage == "in_lifecycle":
+        # The two jobs swap a file, so that the new job still runs one.
+        first = "tests/integration/test_worker_approval.py"
+        broken["linux-st-workers-lifecycle"] = broken["linux-st-workers-lifecycle"].replace(first, file)
+        broken[LOCAL_ERRORS] = broken[LOCAL_ERRORS].replace(file, first)
+    else:
+        broken[LOCAL_ERRORS] = broken[LOCAL_ERRORS].replace(file, other)
+        broken[rest] = broken[rest].replace(file, other)
+    monkeypatch.setitem(globals(), "jobs", lambda: broken)
+    test_every_system_test_file_runs_in_exactly_one_job()
+    with pytest.raises(AssertionError):
+        test_the_local_errors_job_runs_exactly_its_file()
 
 
 @pytest.mark.parametrize("breakage", ["back_in_the_remainder", "both_moved"])
