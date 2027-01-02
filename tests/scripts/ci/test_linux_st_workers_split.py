@@ -1,5 +1,5 @@
 """The split of ``3 · Linux ST`` into four system jobs and the worker jobs (#992, #1045, #1052, #1118, #1128,
-#1143, task 326).
+#1143, tasks 326 and 332).
 
 The worker jobs run exactly ``tests/integration/test_worker_*.py``. ``3 · Linux ST · Identity``
 names its files, ``3 · Linux ST · Chats`` takes ``tests/integration/test_own_chat_mark*``, and
@@ -40,6 +40,8 @@ MESSAGES_JOINING_FILES = (
 )
 NOTICES = "linux-st-workers-notices"
 NOTICE_FILES = tuple(f"tests/integration/test_worker_{name}.py" for name in ("first_turn_permission", "open_notice"))
+ANSWERS = "linux-st-workers-answers"
+ANSWER_FILE = "tests/integration/test_worker_finished_answer.py"
 LOCAL_ERRORS = "linux-st-workers-local-errors"
 LOCAL_ERROR_FILE = "tests/integration/test_worker_local_read_error.py"
 WORKERS_GLOB = "tests/integration/test_worker_*.py"
@@ -229,16 +231,17 @@ def worker_files_of(label: str) -> set[str]:
     return {file for file in set(test_files()) | NEW if is_worker(file) and covers(command, file, ignored)}
 
 
-def test_the_mentions_job_runs_exactly_its_two_files():
-    """The 27 early mention cases take most of ten minutes (#1055), and the cases of a worker's
-    finished answer (#1003) go to the job with the most room. Every split that runs each file once
-    passes the check above, also one that puts them back into the job for all other files."""
-    named = {f"tests/integration/test_worker_{name}.py" for name in ("early_mentions", "finished_answer")}
-    for file in sorted(named):
-        assert (ROOT / file).is_file(), file
-    assert worker_files_of("3 · Linux ST · Workers · Mentions") == named
+@pytest.mark.parametrize("label, name", [("Mentions", "early_mentions"), ("Answers", "finished_answer")],
+                         ids=["mentions", "answers"])
+def test_the_mentions_and_answers_jobs_run_exactly_one_file_each(label, name):
+    """The early mentions (#1055) and the cases of a worker's finished answer (#1003) took 16 minutes
+    33 s together (task 332). Every split that runs each file once passes the check above, also one
+    that puts them back into one job or into the job for all other files."""
+    file = f"tests/integration/test_worker_{name}.py"
+    assert (ROOT / file).is_file(), file
+    assert worker_files_of(f"3 · Linux ST · Workers · {label}") == {file}
     rest = worker_files_of("3 · Linux ST · Workers")
-    assert not named & rest
+    assert file not in rest
     # Background came with #1060; the others stand for any new file.
     assert {
         "tests/integration/test_worker_background.py", "tests/integration/test_worker_new.py",
@@ -294,12 +297,12 @@ def test_bash_gives_every_worker_file_and_folder_to_exactly_one_job(tmp_path):
 
 def test_every_worker_job_keeps_its_limit_of_20_minutes():
     """A job that grows too long is split; its limit stays."""
-    assert {NOTICES, LOCAL_ERRORS} <= set(worker_jobs(jobs()))
+    assert {NOTICES, ANSWERS, LOCAL_ERRORS} <= set(worker_jobs(jobs()))
     for name in worker_jobs(jobs()):
         assert _key(jobs()[name], "timeout-minutes") == "20", name
 
 
-@pytest.mark.parametrize("part", [NOTICES, LOCAL_ERRORS], ids=["notices", "local errors"])
+@pytest.mark.parametrize("part", [NOTICES, ANSWERS, LOCAL_ERRORS], ids=["notices", "answers", "local errors"])
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 @pytest.mark.parametrize("result, ended", [
     ("success", "success"), ("failure", "failure"), (None, "failure"),
@@ -496,28 +499,35 @@ def test_the_chats_split_checks_fail_when_the_workflow_is_broken(breakage, monke
         test_every_system_test_file_runs_in_exactly_one_job()
 
 
-@pytest.mark.parametrize("file", ["early_mentions", "finished_answer"])
-@pytest.mark.parametrize("breakage", ["swapped", "a_later_file", "back_in_the_remainder"])
-def test_the_check_of_the_mentions_job_fails_when_its_files_change(breakage, file, monkeypatch):
+@pytest.mark.parametrize("label, name", [("Mentions", "early_mentions"), ("Answers", "finished_answer")],
+                         ids=["mentions", "answers"])
+@pytest.mark.parametrize("breakage", ["swapped", "a_later_file", "back_in_the_remainder", "together_again"])
+def test_the_check_of_the_mentions_and_answers_jobs_fails_when_a_file_moves(breakage, label, name, monkeypatch):
     """Each of these still runs every file exactly once, so only that check can notice."""
     real = jobs()
-    file = f"tests/integration/test_worker_{file}.py"
+    file = f"tests/integration/test_worker_{name}.py"
     (own,) = [name for name in worker_jobs(real) if file in pytest_command(real[name]).split()]
     (rest,) = [name for name in worker_jobs(real) if shell_ignored(real[name])]
     other = "tests/integration/test_worker_" + ("background.py" if breakage == "a_later_file" else "memory.py")
     broken = dict(real)
-    for name in (own, rest):
-        assert broken[name].count(file) == 1, name
+    for job in (own, rest):
+        assert broken[job].count(file) == 1, job
         if breakage == "swapped":
-            broken[name] = broken[name].replace(file, other)
+            broken[job] = broken[job].replace(file, other)
         elif breakage == "a_later_file":
-            broken[name] = broken[name].replace(file, f"{file}{':' if name == rest else ' '}{other}")
-        else:
-            broken[name] = re.sub(rf":?{re.escape(file)}", "", broken[name])
+            broken[job] = broken[job].replace(file, f"{file}{':' if job == rest else ' '}{other}")
+        elif breakage == "back_in_the_remainder":
+            broken[job] = re.sub(rf":{re.escape(file)}|{re.escape(file)}:?", "", broken[job])
+    if breakage == "together_again":
+        pair = {"linux-st-workers-mentions": "early_mentions", ANSWERS: "finished_answer"}
+        (neighbour, its_file), = [(job, f"tests/integration/test_worker_{kept}.py")
+                                  for job, kept in pair.items() if job != own]
+        broken[own] = broken[own].replace(file, "")
+        broken[neighbour] = broken[neighbour].replace(its_file, f"{its_file} {file}")
     monkeypatch.setitem(globals(), "jobs", lambda: broken)
     test_every_system_test_file_runs_in_exactly_one_job()
     with pytest.raises(AssertionError):
-        test_the_mentions_job_runs_exactly_its_two_files()
+        test_the_mentions_and_answers_jobs_run_exactly_one_file_each(label, name)
 
 
 @pytest.mark.parametrize("file", NOTICE_FILES)

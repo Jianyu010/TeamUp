@@ -127,6 +127,7 @@ def test_gate_labels_cover_the_required_checks() -> None:
 
 @pytest.mark.parametrize("name, label", [
     ("Notices", "gate/linux-st-workers-notices-failed"),
+    ("Answers", "gate/linux-st-workers-answers-failed"),
     ("Local Errors", "gate/linux-st-workers-local-errors-failed"),
 ])
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled"])

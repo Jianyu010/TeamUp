@@ -167,6 +167,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/lint-failed` | `2 · Lint` (ruff) |
 | `gate/architecture-failed` | `2 · Architecture` (dependency direction) |
 | `gate/linux-ut-server-failed` | `3 · Linux UT · Server` |
+| `gate/linux-ut-server-core-failed` | `3 · Linux UT · Server Core` |
 | `gate/linux-ut-client-failed` | `3 · Linux UT · Client` |
 | `gate/linux-ut-operations-failed` | `3 · Linux UT · Operations` |
 | `gate/linux-ut-failed` | `3 · Linux UT` |
@@ -177,6 +178,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-messages-joining-failed` | `3 · Linux ST · Messages and Joining` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
 | `gate/linux-st-workers-mentions-failed` | `3 · Linux ST · Workers · Mentions` |
+| `gate/linux-st-workers-answers-failed` | `3 · Linux ST · Workers · Answers` |
 | `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
 | `gate/linux-st-workers-local-errors-failed` | `3 · Linux ST · Workers · Local Errors` |
 | `gate/linux-st-workers-lifecycle-failed` | `3 · Linux ST · Workers · Lifecycle` |
@@ -197,6 +199,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
 | `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
+| `gate/windows-st-origins-failed` | `3 · Windows ST · Origins` |
 | `gate/windows-st-chats-failed` | `3 · Windows ST · Chats` |
 | `gate/windows-st-joining-failed` | `3 · Windows ST · Joining` |
 | `gate/windows-st-next-step-failed` | `3 · Windows ST · Next Step` |
@@ -268,6 +271,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/lint-failed | E99695 | Lint check failed |
 | gate/architecture-failed | E99695 | Dependency direction check failed |
 | gate/linux-ut-server-failed | E99695 | Linux Server unit tests failed |
+| gate/linux-ut-server-core-failed | E99695 | Linux Server Core unit tests failed |
 | gate/linux-ut-client-failed | E99695 | Linux Client unit tests failed |
 | gate/linux-ut-operations-failed | E99695 | Linux operations unit tests failed |
 | gate/linux-ut-failed | E99695 | Linux Server member, script, WSL and Node unit tests failed |
@@ -278,6 +282,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-messages-joining-failed | E99695 | Linux messages and joining integration tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
 | gate/linux-st-workers-mentions-failed | E99695 | Linux worker early mention integration tests failed |
+| gate/linux-st-workers-answers-failed | E99695 | Linux worker finished answer integration tests failed |
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
 | gate/linux-st-workers-local-errors-failed | E99695 | Linux worker local error tests failed |
 | gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
@@ -298,6 +303,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |
 | gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
+| gate/windows-st-origins-failed | E99695 | Windows member origin system tests failed |
 | gate/windows-st-chats-failed | E99695 | Windows chat mark integration tests failed |
 | gate/windows-st-joining-failed | E99695 | Windows joining and worker integration tests failed |
 | gate/windows-st-next-step-failed | E99695 | Windows next step integration tests failed |

@@ -1547,9 +1547,10 @@ def test_a_worker_takes_no_new_turn_while_its_old_group_may_run(lab):  # noqa: F
         wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
         # The question that waited is answered now, in one new turn with a record of its own.
         wait_until(lambda: set(sent(lab, task)) - before, 30)
-        wait_until(lambda: launched(lab, task)["pid"] is None)
+        # The process record goes when the answer is saved, and the mark once it has arrived.
+        wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
         assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
-        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
+        assert marks(lab, task)[event] == "blocked"
         following = ask(lab, task, "three")
         wait_until(lambda: f"wake-{following}" in sent(lab, task), 30)
         assert launched_state(lab, task) == "active"
@@ -1613,6 +1614,7 @@ def test_a_withdrawn_policy_does_not_clear_the_record(lab, turn):  # noqa: F811
         # The question that waited is answered now, in one new turn with a record of its own.
         wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
         wait_until(lambda: set(sent(lab, task)) - before, 30)
-        wait_until(lambda: launched(lab, task)["pid"] is None)
+        # The process record goes when the answer is saved, and the mark once it has arrived.
+        wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
         assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
-        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
+        assert marks(lab, task)[event] == "blocked"
