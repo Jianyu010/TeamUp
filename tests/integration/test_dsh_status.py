@@ -551,6 +551,42 @@ def test_a_chat_that_connects_again_clears_an_old_refusal(how):
     run(scenario)
 
 
+@pytest.mark.parametrize("refusal", [refusing, not_knowing], ids=["refused", "not found"])
+def test_a_refusal_waits_under_a_lost_queue_capability_and_stands_after_it_returns(refusal):
+    """The same endpoint has a remembered refusal and loses tracked-queue-v1 (Q6).
+
+    While the capability is missing the status names the state file, not the refusal. When the
+    capability is back on that endpoint, with no reconnect and no wake in between, the refusal
+    is still remembered and the status is plain ``no_driver`` again.
+    """
+    async def scenario(root):
+        state = root / "dsh" / "teamup-wake.state.json"
+        chat = Chat(root, {"dsh_state": str(state)})
+        with running_app(state) as app, server(chat), chat.alice.daemon(), chat.bob.daemon():
+            async with chat.alice.agent() as sender, chat.agent() as agent:
+                await chat.join(agent, sender)
+                assert await becomes(agent, lambda status: status["state"] == "ready") == READY
+                with refusal(app):
+                    message = await assert_not_ready_after(chat, sender, agent, "Answered by hand.")
+                    await chat.answer(agent, message)  # Nothing waits any more.
+                    assert_unreachable(await readiness(agent))
+
+                    with without_queue_entry(app, {"capabilities": []}) as token:
+                        # Read at once, and again after a while: the refusal does not win.
+                        assert_unavailable(await readiness(agent), app, token)
+                        await asyncio.sleep(3)
+                        assert_unavailable(await readiness(agent), app, token)
+
+                    # The same endpoint again, and nothing happened in between.
+                    assert_unreachable(await readiness(agent))
+                    assert app.texts() == []
+                app.start()
+                assert await readiness(agent) == READY
+                assert app.texts() == []
+
+    run(scenario)
+
+
 #: Loaded by the Client at its start. While the marker exists, saving the profile fails in the way it names.
 FAILING_WRITES = """
 import errno, os
