@@ -102,6 +102,20 @@ B  teamup_send_message({
    })
 ```
 
+### If the send result is unclear
+
+If B sees `State: unknown.`, the message may already be in the room. In the same chat, check the original send before posting again. For the example above, B calls:
+
+```text
+teamup_message_status({"room_id":"<ROOM_ID>","client_message_id":"wake-42"})
+```
+
+Use the actual room ID and the exact key from the first call. This reads the local Client’s record without sending anything. A `confirmed` result means the Server accepted the message. If the outcome is still unknown, check room history. Retry only when `can_retry` is true, using the same key and request. A missing local record leaves delivery uncertain.
+
+If the chat has closed, the owner can run `teamup-client sessions --config PATH messages HARNESS_INSTANCE_ID SESSION_ID` to list unfinished messages. For older records without a chat, use `messages --member MEMBER_ID` instead. To inspect one entry, run `teamup-client sessions --config PATH message-status` and enter its `operation_ref` at the private prompt. Keep that reference out of chat and command arguments.
+
+If an earlier Board acknowledgement no longer applies, read the current Board and acknowledge its current version before retrying.
+
 ## 5. Validate and report the group result
 
 C reads the notice and the room context, runs the authorized validation, and reports the result. A reads the report to close the handoff.
