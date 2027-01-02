@@ -1447,7 +1447,10 @@ def test_rejecting_again_keeps_the_release_owed_for_a_credential_still_watched(
     run(scenario, tmp_path)
 
 
-@pytest.mark.parametrize("path", ["/members/me", f"/account/members/{MEMBER}/release", "the answer"])
+@pytest.mark.parametrize(
+    "path", ["/members/me", f"/account/members/{MEMBER}/release", "the answer"],
+    ids=["asking who it is", "the release", "the answer"],  # MEMBER is new in every run.
+)
 def test_rejecting_again_does_not_interrupt_a_release_that_is_under_way(tmp_path, path):
     """A repeat is no new decision (joining.md, "Removing a chat is one step", #983)."""
     async def scenario(store):
