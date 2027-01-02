@@ -199,15 +199,20 @@ Answers outside this table keep their texts. A new answer that can stop a chat o
 
 ### DSH
 
-A leftover shared entry in the DSH profile pins one chat with `TEAMUP_DSH_SESSION` ([DSH chat identity](dsh-chat-identity.md)). The plugin refuses calls that would reach it. Today its one refusal always asks for the file to be edited, also when that isn't needed: a chat whose own tools are ready can simply use them. The plugin knows which case it is, and says it:
+A leftover shared entry in the DSH profile pins one chat with `TEAMUP_DSH_SESSION` ([DSH chat identity](dsh-chat-identity.md)). The plugin refuses calls that would reach it. Before this step its one refusal always asked for the file to be edited, also when that wasn't needed: a chat whose own tools are ready can simply use them. The plugin knows which case it is, and says it with exactly one last line:
 
 | Case | The last line |
 | --- | --- |
-| The chat's own TeamUp tools are ready, and it called a tool of the leftover entry | `Next step: use the TeamUp tool {tool} instead.` with the full name of the chat's own tool |
-| The chat's own TeamUp process is still starting | `Next step: wait ten seconds, then call the same tool again.` |
-| The chat's own process failed to start | `Tell the person: "TeamUp couldn't start for this chat. Please quit DeepSeek Harness completely and open it again. If that doesn't help, the reason is in its log."` |
+| The chat's own TeamUp tools are ready, and it called a tool of the leftover entry that it has itself | `Next step: use the TeamUp tool {tool} instead.` with the full name of the chat's own tool |
+| The chat's own TeamUp tools are ready, and it called a tool of the leftover entry that it doesn't have itself | `Next step: use your own TeamUp tools. Their names start with {prefix}.` with the real prefix of the chat's own tools, such as `mcp__teamup__teamup_` |
+| A start of the chat's own TeamUp process is under way | `Next step: wait ten seconds, then call the same tool again.` |
+| The chat's own process failed to start, no start is running for this chat, or there is no chat behind the call | `Tell the person: "TeamUp couldn't start for this chat. Please quit DeepSeek Harness completely and open it again. If that doesn't help, the reason is in its log."` |
 | A child agent without TeamUp tools | `Next step: let the chat that started you make this TeamUp call.` |
-| The plugin has no complete connection | `Tell the person: "DeepSeek Harness isn't connected to TeamUp yet."`, followed by the setup sentence below |
+| The plugin has no complete connection | `Tell the person: "DeepSeek Harness isn't connected to TeamUp yet. The DeepSeek Harness guide of your TeamUp version shows the one command that connects it."` |
+
+An answer is the lead-in `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it.` and one of these lines, and nothing else. A refused call is never sent to a tool that doesn't exist, and TeamUp receives nothing. "Wait ten seconds" is given only while a start is really under way, so that a chat can't repeat the same call forever. The reason for a failed start, for a chat without a start and for a wrong limit in the plugin's row is in the plugin's log.
+
+The line for a missing connection doesn't name a command, now or after step 6: without a connection the plugin can't know the path of the Client or the profile. The DeepSeek Harness guide of the installed version shows the command for each system.
 
 Without the plugin, or with an old one that only wakes chats, a call reaches the shared entry. `teamup-mcp` then can't know whether the caller is the pinned chat or a new one. On `teamup_register`, `teamup_binding_status`, `teamup_release_binding` and on `member_retired` it adds the **setup sentence**:
 
@@ -226,10 +231,12 @@ The command does this, in this order:
 1. It finds DSH Desktop and its profile, `DSH_HOME` if set, otherwise the usual place. If it finds none, it says so and changes nothing.
 2. It chooses the installation. If this Client already has sessions of DSH chats in an ordinary installation, it takes that one, so that those chats keep their members. Otherwise it takes an ordinary installation named `dsh-local` and creates it if it's missing. A new installation takes effect when the Client starts again, and the command says so.
 3. It writes the connection file `teamup-connection.json` into `DSH_HOME`: `socket_path` and `binding_key`, the form that `TEAMUP_PROFILE` already has. Only the person can read the file. The command prints neither value.
-4. It installs the plugin that comes with this TeamUp version, through DSH's own `plugin add`.
+4. It installs the plugin that comes with this TeamUp version, through DSH's own `plugin add`. That plugin is the packed archive `teamup_harnesses/dsh-wake-plugin/teamup-dsh-wake.tgz` inside the installed Client. The Client's wheel builds the archive from the plugin's sources, so it is never a second copy that can become outdated.
 5. It says what the person still has to do: quit DSH completely and open it again.
 
-**The plugin reads that file** when its row names no connection at all. A connection in the row wins. A row with half a connection stays a mistake, as today. A row without a connection and without the file stays a setup for waking only.
+**The plugin reads that file** unless its row holds a complete connection. A complete connection in the row wins, and the file is not read. Otherwise the plugin uses the file, both values from it and never one from each, also when the row holds half a connection; the plugin then names the missing field once in its log and says that the file is used. Without a usable file, a row with half a connection is a mistake, and a row without any connection stays a setup for waking only.
+
+**A file that is there but cannot be read, or that is damaged or incomplete, is not a missing file.** The plugin starts no chat process, refuses a call that would reach a shared entry with its line for a missing connection, and says in its log what is wrong with the file, without a value from it. Wakes go on. Running the command repairs every one of these cases.
 
 **No file is edited by hand.** The command never changes `cordis.patch.yml`. A leftover shared entry may stay there, because with the plugin connected no chat needs it and the plugin refuses it. The command names the entry and says that it can be deleted.
 
@@ -353,7 +360,7 @@ Each step is one pull request with its tests. It also updates the older contract
 | 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
 | 9 | The question for each app, in Workspace and at the terminal, and taking the answer back. Until this step is there, every chat that joined by itself counts as one without a yes | B1–B4, and J19 with a yes for the app |
 
-**Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
+**Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist. The DSH plugin's answer for a missing connection never names a command: it points to the DeepSeek Harness guide of the installed version, which shows the one command from step 6.
 
 **What the two remaining apps need** before they meet the rule:
 
