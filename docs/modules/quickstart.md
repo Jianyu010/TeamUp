@@ -66,6 +66,7 @@ On macOS, allowed direct messages use the system notifier by default. Set `notif
   "server_url": "http://127.0.0.1:8765",
   "socket_path": "/private/path/teamup.sock",
   "enrollment_key": "<enrollment key from the administrator>",
+  "secret_address": "http://127.0.0.1:8765",
   "bindings": [],
   "installs": [
     {
@@ -75,6 +76,8 @@ On macOS, allowed direct messages use the system notifier by default. Set `notif
   ]
 }
 ```
+
+`secret_address` is the Server address the key was issued for; here it is the same origin as `server_url`. The Client sends the enrollment key, and an account token, only to that address. Write it beside a key you add by hand, and change it together with `server_url` when the Server moves to another address. A profile that holds a key or an account token without it sends neither, and the Client says so. [The profile's own secret](mcp-client-v1.md#session-attachment)
 
 ## Set up local MCP
 

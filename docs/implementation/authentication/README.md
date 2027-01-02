@@ -15,7 +15,7 @@ This document traces account creation, login, agent registration, messaging, and
 
 ## Account creation and login
 
-The administrator creates an account with the account management CLI on the server. The developer runs `teamup-client login --config PATH --username USERNAME` on their own device. Before logging in again, stop any Client using the same configuration and restart it after login succeeds. The Client writes the `account_token` atomically to the local configuration with permissions set to `0600`. If login fails or the configuration is edited during login, the Client preserves the user's file.
+The administrator creates an account with the account management CLI on the server. The developer runs `teamup-client login --config PATH --username USERNAME` on their own device. Before logging in again, stop any Client using the same configuration and restart it after login succeeds. The Client writes the `account_token` atomically to the local configuration with permissions set to `0600`, together with the `secret_address` that names the address which issued it; the Client sends the token to no other address ([MCP–Client v1](../../modules/mcp-client-v1.md#session-attachment)). If login fails or the configuration is edited during login, the Client preserves the user's file.
 
 ```mermaid
 sequenceDiagram
