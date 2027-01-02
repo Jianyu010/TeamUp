@@ -79,15 +79,18 @@ REJECTED_RELEASE_QUIET_SECONDS = 120
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
 ROLE = partial(is_string, limit=200)
+# Where the adapter's session ID came from (member-origin.md#the-value-between-adapter-and-client).
+ID_SOURCES = frozenset({"call", "launch"})
 
 
 def valid_session(value):
     return (
         value is None
         or isinstance(value, dict)
-        and set(value) == {"id", "kind"}
+        and set(value) in ({"id", "kind"}, {"id", "kind", "id_source"})
         and SESSION_KEY(value["id"])
-        and value["kind"] in HARNESS_KINDS
+        and isinstance(value["kind"], str) and value["kind"] in HARNESS_KINDS
+        and ("id_source" not in value or isinstance(value["id_source"], str) and value["id_source"] in ID_SOURCES)
     )
 
 
@@ -212,6 +215,7 @@ class BindingManager:
         signed_in_console: bool = False,
         dsh_connect=None,
         dsh_state_reader=None,
+        worker_history: Callable[[], set[tuple[str, str]] | None] | None = None,
     ):
         self.server_url = config.server_url
         self.server_label = server_address(config).label
@@ -297,6 +301,14 @@ class BindingManager:
         # version of the Client can use the store in between and record nothing (#854).
         self._never_sent: set[str] = set()
         self._release_owed.set()
+        self._read_history = worker_history
+        self._history_imported = False
+        self._history_warned = False
+        self._journal_basename = getattr(getattr(config, "socket_path", None), "name", "client")
+        if worker_history is not None:
+            self.worker_history_available()
+        if self._workers is not None:
+            notices.reserve_worker_installation(self._workers.install_id)
 
         saved_bindings = notices.session_member_bindings(self.state_profile)
         for binding in config.bindings:
@@ -1148,18 +1160,19 @@ class BindingManager:
                     member_auth=False,
                 )
             except ClientError as exc:
-                # The Server has just accepted the credential, so a conflict is about the account.
-                theirs = exc.code == "conflict"
-                if not theirs and exc.code != "unauthorized":
+                if exc.code == "unauthorized":
+                    return
+                if exc.code not in {"conflict", "normal_member_pinned"}:
                     raise
-        if theirs:
-            session.pin_refused = True
-            logging.getLogger(__name__).warning(
-                "Session %s %s works with a member of another account, so this account "
-                "cannot record whether its binding is pinned. To record it, start the "
-                "Client once signed in with the member's account.",
-                *session.identity,
-            )
+            else:
+                return
+        session.pin_refused = True
+        logging.getLogger(__name__).warning(
+            "Session %s %s could not record its pin. This can happen when the session "
+            "works with a member of another account or a normal member cannot be pinned. "
+            "Check the account and use a separate session for a normal member.",
+            *session.identity,
+        )
 
     async def verify_member(
         self,
@@ -1272,6 +1285,24 @@ class BindingManager:
             "session_key": binding.session_key,
             "member_token": binding.member_token,
         }
+        origin = self._enrollment_origin(session)
+        if origin:
+            try:
+                profile = await self._offer(
+                    binding.member_token, "/account/members", self.registration_token,
+                    {**body, "binding_pinned": False, **origin},
+                )
+            except ClientError as error:
+                if getattr(error, "http_status", None) != 405:
+                    raise
+                self.require_approved(session)
+                profile = await self._offer(
+                    binding.member_token, "/members", self.registration_token,
+                    {**body, "binding_pinned": False},
+                )
+            # The account-only fields must never reach the session.
+            public = {k: v for k, v in profile.items() if k not in {"origin", "cutoff_message_id"}}
+            return await self.confirm_member(session, public, owner_id)
         try:
             profile = await self._offer(
                 binding.member_token,
@@ -1961,6 +1992,7 @@ class BindingManager:
             default_enabled=self._notices.console_wake_enabled(),
             driver_attached=driver_attached,
             failing=self._failing(session),
+            held=lease is not None and self._notices.dispatch_held(lease.dispatch_key),
         )
 
     def wake_readiness(self, session: Session) -> dict:
@@ -2525,6 +2557,8 @@ class BindingManager:
         owner_override: bool = False,
     ) -> dict:
         async with self._binding_changes, session.verification:
+            if self._workers is not None and session.identity[0] == self._workers.install_id:
+                raise ClientError("conflict", "Workers receive their members from the supervisor.")
             account = self._account_bearer(session, owner)
             if owner_override and not owner:
                 raise ClientError(
@@ -2598,6 +2632,18 @@ class BindingManager:
             pending_id, token = session.pending_bind
             if pending_id != target_id:
                 raise self.unsettled_error(session)
+            if self.is_static(session.identity):
+                # Preserve recovery of earlier transfers. A new credential has
+                # not left this Client and can be discarded if preflight fails.
+                try:
+                    members = await self._origin_members()
+                    self.require_approved(session)
+                    if any(m.get("member_id") == target_id and m.get("origin") == "normal" for m in members):
+                        raise ClientError("normal_member_pinned", "Use a session of its own for this member.")
+                except (ClientError, OSError, asyncio.CancelledError):
+                    if not earlier:
+                        self._clear_intent(session, token)
+                    raise
             held = incumbent if force else None
             if (
                 session.member_id == target_id
@@ -2759,13 +2805,17 @@ class BindingManager:
         if self._on_invalidate_rooms is not None:
             self._on_invalidate_rooms(session, None)
 
-    def decide_session(self, identity: tuple[str, str], state: str) -> dict:
+    def decide_session(
+        self, identity: tuple[str, str], state: str, *, owner_decision: bool = False
+    ) -> dict:
         """Apply the owner's decision from local state alone, in the order received.
 
         It makes no Server request and waits for nothing, so any sequence of
         decisions ends in the state of the last one. A rejection records, with the
         decision, whether the Server is owed a release; the worker makes it
-        (mcp-client-v1.md#session-attachment).
+        (mcp-client-v1.md#session-attachment). ``owner_decision`` is the owner's own
+        decision for exactly this session, which is what a proof records
+        (member-origin.md#the-proof).
         """
         if identity[0] not in self._install_harnesses:
             raise ClientError("not_found", "Unknown session")
@@ -2780,7 +2830,18 @@ class BindingManager:
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
             return {"state": state, "server_release": self._reject(identity)}
-        if not self._notices.decide_session(*identity, state, server_url=self.state_profile):
+        history_available = self.worker_history_available(recheck=True)
+        if owner_decision and not history_available:
+            raise ClientError("unavailable", "Worker history cannot be read. No approval was recorded.")
+        if owner_decision and self._worker_reserved(identity[0]):
+            raise ClientError(
+                "conflict",
+                "This installation is or was set up for background workers, so the owner "
+                "cannot approve one of its sessions as their own.",
+            )
+        if not self._notices.decide_session(
+            *identity, state, server_url=self.state_profile, owner_decision=owner_decision
+        ):
             raise ClientError("not_found", "Unknown session")
         # No wait separates this from the store's transaction above.
         self._decisions[identity] = self._decisions.get(identity, 0) + 1
@@ -3226,3 +3287,204 @@ class BindingManager:
             and not session.unbound
             and session.displaced_info is None
         )
+    def _history_warning(self, filename: str) -> None:
+        if not self._history_warned:
+            logging.getLogger(__name__).warning(
+                "Cannot read worker history in %s. Member classification is unavailable.", filename
+            )
+            self._history_warned = True
+
+    def worker_history_available(self, *, recheck=False) -> bool:
+        try:
+            self._notices.check_worker_history()
+            if self._read_history is not None and (recheck or not self._history_imported):
+                pairs = self._read_history()
+                if pairs is None:
+                    self._history_imported = False
+                    self._history_warning(self._journal_basename + ".workers.sqlite3")
+                    return False
+                self._notices.remember_worker_history(pairs)
+                self._history_imported = True
+        except sqlite3.Error:
+            self._history_warning(self._journal_basename + ".notices.sqlite3 (worker_installations)")
+            return False
+        return True
+
+    def _worker_reserved(self, install: str) -> bool:
+        try:
+            return self._notices.worker_installation(install)
+        except sqlite3.Error:
+            raise unavailable() from None
+
+    def _enrollment_origin(self, session: Session) -> dict:
+        identity = session.identity
+        if self.account_token is None or self.is_static(identity) or not self.worker_history_available(recheck=True):
+            return {}
+        try:
+            if self._notices.worker_installation(identity[0]):
+                requester = self._workers.registration_requester(identity) if self._workers else None
+                return {"origin": "worker", "requester_member_id": requester} if requester else {}
+            if self._notices.session_proof(*identity):
+                return {"origin": "normal"}
+        except sqlite3.Error:
+            # Unavailable evidence never grants a classification.
+            pass
+        return {}
+
+    def knows_key(self, key: str) -> bool:
+        """Whether a key belongs to the owner, an installation, a grant or a static binding."""
+        if self.owner_key is not None and secrets.compare_digest(
+            key.encode(), self.owner_key.encode()
+        ):
+            return True
+        return key in self._installs or key in self._static or key in self._ticket_grants
+
+    # How a member came in (member-origin.md) --------------------------------
+
+    async def _bound_now(self, session: Session) -> dict | None:
+        """The member the Server holds for this session right now, or None."""
+        if self._sync_retirement is None:
+            raise unavailable()
+        try:
+            return await self.verify_member(session, self._sync_retirement)
+        except ClientError as exc:
+            if exc.code in {
+                "not_registered", "unauthorized", "binding_unbound", "binding_displaced",
+                "member_identity_changed", "session_pending",
+            }:
+                return None
+            raise
+
+    def _origin_refusal(self, identity: tuple[str, str], member: dict | None) -> str | None:
+        """Why this session may not be recorded at all, before the Server is asked."""
+        if self._worker_reserved(identity[0]):
+            return "conflict"
+        if self.is_static(identity) or (member is not None and member.get("binding_pinned") is True):
+            return "binding_pinned"
+        if member is None:
+            return "conflict"
+        return None
+
+    async def record_session_origin(
+        self,
+        identity: tuple[str, str],
+        origin: str,
+        expected_member_id: str,
+        *,
+        requester_member_id: str | None = None,
+    ) -> dict:
+        """The owner's one-time call for the member that the question showed.
+
+        Refused before the Server is asked, with nothing written: an unknown session, an
+        installation that is or was for workers, a static or pinned binding. The member is
+        compared with the binding right before the call, and the call names exactly the ID
+        that was supplied, never one looked up again.
+        """
+        if (origin == "worker") != (requester_member_id is not None):
+            raise ClientError(
+                "invalid_request",
+                "A background worker names its requester; a normal session does not.",
+            )
+        session = self.sessions.get(identity)
+        if session is None:
+            raise ClientError("not_found", "Unknown session")
+        if not self.worker_history_available(recheck=True):
+            raise ClientError("unavailable", "Worker history cannot be read. Nothing was recorded.")
+        if self._worker_reserved(identity[0]):
+            raise ClientError(
+                "conflict",
+                "This installation is or was set up for background workers, so none of its "
+                "sessions can be recorded as a normal session.",
+            )
+        if self.is_static(identity):
+            raise ClientError(
+                "binding_pinned",
+                "This is a static binding, which several chats can share. Use a session of its own.",
+            )
+        if self.account_token is None:
+            raise ClientError("unauthorized", "Sign in to record how a member came in")
+        async with self._binding_changes:
+            member = await self._bound_now(session)
+            self.require_approved(session)
+            if self._worker_reserved(identity[0]):
+                raise ClientError("conflict", "This installation is reserved for workers.")
+            if (
+                member is None
+                or not isinstance(member.get("member_id"), str)
+                or member["member_id"].lower() != expected_member_id.lower()
+            ):
+                raise ClientError(
+                    "conflict",
+                    "The session holds another member now, or none at all. Nothing was recorded.",
+                )
+            if member.get("binding_pinned") is True:
+                raise ClientError(
+                    "binding_pinned",
+                    "This member's binding is pinned, which several chats can share. "
+                    "Use a session of its own.",
+                )
+            body = {"origin": origin}
+            if requester_member_id is not None:
+                body["requester_member_id"] = requester_member_id
+            return await self._upstream.request(
+                "POST",
+                f"/account/members/{expected_member_id}/origin",
+                self.account_token,
+                body=body,
+                member_auth=False,
+            )
+
+    async def _origin_members(self) -> list[dict]:
+        listing = await self._upstream.request(
+            "GET", "/account/members", self.account_token,
+            query={"include_origin": "true"}, member_auth=False,
+        )
+        if not isinstance(listing.get("members"), list):
+            raise unavailable()
+        return [member for member in listing["members"] if isinstance(member, dict)]
+
+    async def session_origins(self) -> dict:
+        """Every session this Client knows, with the member it holds and what the Server recorded.
+
+        The kinds come from the account's own member list on the Server, read every time, so
+        nothing here can be outdated. ``readable`` is false when that list cannot be read.
+        """
+        if not self.worker_history_available(recheck=True):
+            raise ClientError("unavailable", "Worker history cannot be read. Nothing was recorded.")
+        members: list[dict] = []
+        readable = False
+        if self.account_token is not None:
+            try:
+                members = await self._origin_members()
+                readable = True
+            except ClientError:
+                pass
+        by_binding: dict[tuple[str, str], dict] = {}
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            harness, session_key = member.get("bound_harness"), member.get("bound_session_key")
+            if isinstance(harness, str) and isinstance(session_key, str):
+                by_binding[(harness, session_key)] = member
+        rows = []
+        for identity, session in sorted(self.sessions.items()):
+            listed = by_binding.get(identity)
+            member_id = session.member_id
+            if isinstance(listed, dict) and isinstance(listed.get("member_id"), str):
+                member_id = listed["member_id"]
+            row = {
+                "harness_instance_id": identity[0],
+                "session_key": identity[1],
+                "static": self.is_static(identity),
+                "member_id": member_id,
+                "name": listed.get("name") if isinstance(listed, dict) else None,
+                "origin": listed.get("origin") if isinstance(listed, dict) else None,
+                "binding_pinned": bool(listed.get("binding_pinned")) if isinstance(listed, dict) else False,
+                "readable": readable,
+            }
+            row["refusal"] = self._origin_refusal(
+                identity, listed
+            )
+            row["eligible"] = row["refusal"] is None and readable and row["origin"] == "unknown"
+            rows.append(row)
+        return {"readable": readable, "sessions": rows}

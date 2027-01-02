@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from teamup_harnesses.antigravity import ANTIGRAVITY_TIMEOUT
 from test_loop import (
     Developer,
     available_port,
@@ -29,6 +30,10 @@ from test_wake import (
 )
 
 DENIED = "TeamUp Antigravity denied test mention"
+
+# The ``sitecustomize`` of the Client that waits for agentapi in offline-unknown: 5 seconds
+# instead of the product's 15. The stand-in needs far less to start and to write its line.
+SHORTER_WAIT = "from teamup_harnesses import antigravity\n\nantigravity.ANTIGRAVITY_TIMEOUT = 5\n"
 
 
 async def run_antigravity_wake(root, port, conversation, command, message, *, sidecar_env=None):
@@ -156,6 +161,15 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
         env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:12345", "ANTIGRAVITY_CSRF_TOKEN": "fixture-token"}
         keys = json.dumps({"alice": sender.enrollment_key, "bob": recipient.enrollment_key})
         args = ["serve", "--config", recipient.config_path]
+        hooks = []
+        # Windows waits once for both mentions and keeps the product's own limit.
+        if outcome == "unknown" and sys.platform != "win32":
+            # The shorter wait would hide a product limit that leaves agentapi too little time,
+            # or that two mentions can't wait for within this test.
+            assert 5 <= ANTIGRAVITY_TIMEOUT <= 30
+            hooks = [root / "shorter-wait"]
+            hooks[0].mkdir()
+            (hooks[0] / "sitecustomize.py").write_text(SHORTER_WAIT, encoding="ascii")
         with process("teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
                      root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys}) as server:
             wait_for_start(lambda: tcp_is_ready(port), server)
@@ -197,7 +211,8 @@ def test_antigravity_mention_delivery_through_client(offline, outcome):
                     if offline:
                         recipient.socket_path.unlink(missing_ok=True)
                         await send_mentions()
-                        with process("teamup_client.main", "client/shared/src", args, recipient.log, env) as client:
+                        with process("teamup_client.main", "client/shared/src", args, recipient.log, env,
+                                     prepend=hooks) as client:
                             wait_for_start(lambda: client_is_ready(recipient.socket_path, client), client)
                             async with recipient.agent({"TEAMUP_ANTIGRAVITY_CONVERSATION": conversation}):
                                 event_ids = await wait_for_handoffs()

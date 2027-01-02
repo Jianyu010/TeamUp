@@ -9,6 +9,7 @@ from typing import Any
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
+from teamup_client import ipc as _client_ipc
 from teamup_client.ipc import (
     ClientError,
     argument_digest,
@@ -735,6 +736,22 @@ def _check_per_call_environment():
         raise SystemExit("Remove conversation pins before starting Antigravity per-call mode.")
 
 
+async def _asks_for_features(socket_path, binding_key):
+    """Whether this Client knows where a session ID came from.
+
+    A small request of its own, so it is bound to the Client's entry point directly rather
+    than to the tool-call path. An older Client refuses the unknown request, and that counts
+    as no. Anything but a clear yes is no
+    (member-origin.md#the-value-between-adapter-and-client).
+    """
+    try:
+        answer = await _client_ipc.call(socket_path, binding_key, "adapter_features", {})
+    except (ClientError, OSError, ValueError):
+        # A missing or older Client gives no evidence of support.
+        return False
+    return isinstance(answer, dict) and answer.get("id_source") is True
+
+
 async def _redeem(socket_path, binding_key, tool, arguments):
     ticket = arguments.pop("teamup_authorization", None)
     if not isinstance(ticket, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
@@ -752,19 +769,18 @@ async def _redeem(socket_path, binding_key, tool, arguments):
 def dsh_session(environ=os.environ, *, explicit=False) -> dict[str, str] | None:
     """Only the per-chat launcher supplies identity in explicit DSH mode."""
     pin = environ.get("TEAMUP_DSH_SESSION")
-    if explicit:
-        if not pin or not pin.strip():
-            raise ClientError(
-                "invalid_request",
-                "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.",
-            )
-        return {"id": pin, "kind": "dsh"}
-    native = environ.get("DSH_SESSION_ID")
+    native = None if explicit else environ.get("DSH_SESSION_ID")
+    chat = pin or native
+    if (explicit and not chat) or (chat and not chat.strip()):
+        raise ClientError(
+            "invalid_request",
+            "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.",
+        )
     if pin and native and pin != native:
         raise ClientError(
             "invalid_request", "TEAMUP_DSH_SESSION and DSH_SESSION_ID identify different DSH chats.",
         )
-    return {"id": pin or native, "kind": "dsh"} if pin or native else None
+    return {"id": chat, "kind": "dsh"} if chat else None
 
 
 def dsh_pin_notice(chat: str) -> str:
@@ -827,6 +843,15 @@ async def unread_hint(
 
 HIDDEN_ROOM_TOOLS = ("teamup_room_visible_to", "teamup_grant_room_visibility")
 
+# The calls that reserve their caller key in the room queue.
+KEY_FIELDS = {
+    "teamup_send_message": "client_message_id",
+    "teamup_create_task": "client_task_id",
+    "teamup_report_progress": "client_progress_id",
+    "teamup_join_room": "client_request_id",
+    "teamup_leave_room": "client_request_id",
+}
+
 
 def hidden_room_support_hint(name, arguments, code, message):
     """Say what an invalid_request may mean when the local Client predates hidden rooms.
@@ -852,7 +877,7 @@ def hidden_room_support_hint(name, arguments, code, message):
     )
 
 
-def outcome_support_hint(name, arguments, code):
+def outcome_support_hint(name, arguments, code, disposition=None):
     """Say what to do when a close is unsettled or a peer predates task outcomes.
 
     An older Server is reported by the Client as unsupported_capability. An older
@@ -862,6 +887,29 @@ def outcome_support_hint(name, arguments, code):
     """
     if not isinstance(arguments, dict):
         return ""
+    if disposition:
+        # The IPC envelope carries a mapping. Local callers can supply the
+        # same fields on a record. Never interpolate caller content in hints.
+        if isinstance(disposition, dict):
+            state, reason = disposition.get("state"), disposition.get("reason")
+            can_retry = disposition.get("can_retry")
+        else:
+            state, reason = disposition.state, disposition.reason
+            can_retry = disposition.can_retry
+        if state == "confirmed":
+            return " The operation committed. Do not resend."
+        if state == "unknown" and can_retry is True and reason == "board_changed":
+            return " First read the Board, then acknowledge the Board and repeat the exact same call."
+        if state == "unknown" and can_retry is False:
+            if name == "teamup_ack_board" and code == "command_outcome_unknown":
+                return ""  # The Client already explains how to acknowledge the Board again.
+            return " Delivery remains unknown. Recovery has ended. Do not resend."
+        # Only these calls reserve their caller key in the room queue.
+        key_field = KEY_FIELDS.get(name)
+        if (key_field and arguments.get(key_field) and state == "refused"
+                and can_retry is False and reason != "key_mismatch"):
+            subject = "message" if name == "teamup_send_message" else "request"
+            return f" This key is used up. A new {subject} needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
         # An unsettled close holds the room's queue, so a room post would be refused.
         if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):
@@ -924,6 +972,37 @@ def outcome_support_hint(name, arguments, code):
             "expected_version."
         )
     return ""
+
+
+DISPOSITION_UNKNOWN = "The state of this call is not known here. Check before you repeat it."
+
+
+def disposition_sentence(name, arguments, code, message, disposition):
+    """Say the disposition in fixed words for a chat that reads only the error text.
+
+    The state is always named and the reason stays in ``_meta``. A sentence about repeating
+    follows only where the rest of the text would otherwise leave it out or contradict the
+    Client's own words, so that the text never says two different things.
+    """
+    state, reason, retry = disposition["state"], disposition["reason"], disposition["can_retry"]
+    text = f"State: {state}."
+    if state == "refused" and retry is False and reason != "key_mismatch":
+        # The hint after this sentence says the key is used up when the call brought one.
+        key_field = KEY_FIELDS.get(name)
+        if not (isinstance(arguments, dict) and key_field and arguments.get(key_field)):
+            return text + " Do not repeat this call."
+    elif retry is True and state in ("refused", "temporary"):
+        if code in ("board_ack_required", "board_read_required", "command_pending"):
+            # The Client's text names the Board or the earlier command that has to go first.
+            closing = (
+                name == "teamup_finish_task" and isinstance(arguments, dict)
+                and arguments.get("outcome") in ("stale", "superseded")
+            )
+            if not closing:
+                return text + " You may repeat this same call after that."
+        if code == "unavailable" and "Retry the same request" not in message:
+            return text + " You may repeat this same call later."
+    return text
 
 
 def create_mcp(
@@ -1030,6 +1109,9 @@ def create_mcp(
         ),
     )
     methods = {entry.name: entry.name.removeprefix("teamup_") for entry in TOOLS}
+    # What this Client answered about the source of a session ID. None: not asked yet.
+    supports_source: bool | None = None
+    feature_lock = asyncio.Lock()
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -1043,6 +1125,9 @@ def create_mcp(
         session = None
         shared_dsh = False
         pin = None  # Diagnostic text only. It never selects a conversation.
+        nonlocal supports_source
+        # Only an explicit identity path supplies a source. Detection never does.
+        source = None
         try:
             if name not in methods:
                 raise ClientError("invalid_request", "Unknown TeamUp tool")
@@ -1060,10 +1145,15 @@ def create_mcp(
                 raise invalid_authorization()
             elif identity_source == "standalone":
                 session = None
+            elif identity_source == "claude-code":
+                session = claude
+                source = "launch"
             elif identity_source == "antigravity":
                 session = antigravity_session(explicit=True)
+                source = "launch"
             elif identity_source == "dsh":
                 session = dsh_session(explicit=True)
+                source = "launch"
             elif identity_source == "codex":
                 session = codex_session(server.request_context.meta)
                 if session is None:
@@ -1073,8 +1163,10 @@ def create_mcp(
                         "Launch teamup-mcp with --identity-source codex only from a "
                         "Codex session.",
                     )
+                source = "call"
             elif zcode:
                 session = zcode_session(server.request_context.meta)
+                source = "call"
             else:
                 session = claude or kimi or antigravity
                 if not session and not identity_source and (session := antigravity_session()):
@@ -1083,6 +1175,13 @@ def create_mcp(
                     session = dsh or dsh_session()
                     shared_dsh = bool(session and os.getenv("TEAMUP_DSH_SESSION") == session["id"])
                 session = session or codex_session(server.request_context.meta)
+            call_session = session
+            if session is not None and source is not None:
+                async with feature_lock:
+                    if supports_source is None:
+                        supports_source = await _asks_for_features(socket_path, binding_key)
+                if supports_source:
+                    call_session = {**session, "id_source": source}
             if name == "teamup_create_room" and arguments.get("visible_to", ()) is None:
                 # Null is the same as leaving it out. Dropped here, after the ticket's digest
                 # was checked, so a local Client from before hidden rooms accepts it too.
@@ -1103,7 +1202,7 @@ def create_mcp(
                 )
             else:
                 result = await call(
-                    socket_path, binding_key, methods[name], arguments, session=session
+                    socket_path, binding_key, methods[name], arguments, session=call_session
                 )
             content = [TextContent(type="text", text=json.dumps(result, indent=2))]
             if name == "teamup_ack_board" and session:
@@ -1136,6 +1235,10 @@ def create_mcp(
                 content.append(TextContent(type="text", text=hint))
             return content, result
         except ClientError as error:
+            if error.code in ("invalid_request", "unavailable"):
+                # The answer may be stale: an older Client, or one that was away. Ask again
+                # before the next call. This call is never repeated.
+                supports_source = None
             detail = error.message
             reason = refusal_reason(error.reason)
             if reason is not None:
@@ -1166,10 +1269,18 @@ def create_mcp(
                         "This chat's TeamUp identity was retired. A retired identity cannot be reused. "
                         "Start a new chat."
                     )
-            detail += outcome_support_hint(name, arguments, error.code)
+            if error.disposition:
+                detail += " " + disposition_sentence(
+                    name, arguments, error.code, error.message, error.disposition
+                )
+            elif error.disposition_reported:
+                # A newer Client sent a state or reason this version does not know.
+                detail += " " + DISPOSITION_UNKNOWN
+            detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
             return CallToolResult(
                 isError=True,
+                _meta={"disposition": error.disposition} if error.disposition else None,
                 content=[
                     TextContent(type="text", text=f"{error.code}: {detail}")
                 ],

@@ -13,6 +13,7 @@ from . import _hidden_rooms
 from ._antigravity_tickets import Tickets
 from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession, expected_actor, require_expected_actor
+from ._delivery import DEFAULT_PRESENCE_INTERVAL
 from ._ipc_operations import (
     IDENTITY,
     MINT_TICKET,
@@ -26,7 +27,7 @@ from ._protocol import is_integer
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
 
-PRESENCE_INTERVAL = 15
+PRESENCE_INTERVAL = DEFAULT_PRESENCE_INTERVAL
 # Spacing between early heartbeats sent because the reachability report changed.
 REACHABILITY_RENEWAL_SPACING = 1
 MEMBER_REJECTION_RETRY_SECONDS = 5
@@ -45,6 +46,7 @@ class Coordinator:
         self._tickets = Tickets()
         self.secure_private = bindings.secure_private
         self.delivery = delivery
+        self.delivery.capability_retry_interval = PRESENCE_INTERVAL
         self.inbox = inbox
         self.lifecycle = lifecycle
         self._sessions = bindings.sessions
@@ -313,6 +315,12 @@ class Coordinator:
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
+        if method == "adapter_features":
+            # Answered by the Client alone: no Server, no approved session and nothing
+            # about the session in it (member-origin.md#the-value-between-adapter-and-client).
+            if not self.bindings.knows_key(key):
+                raise ClientError("unauthorized", "Unknown local binding")
+            return {"id_source": True}
         if method == "console_open":
             if not is_owner:
                 raise ClientError("unauthorized", "Console attachment requires the Client owner")
@@ -497,6 +505,10 @@ class Coordinator:
             self.delivery.remember_members(session.scope, result["members"])
         self._remember_rooms(session, method, result)
         self.delivery.note_session_activity(session, method, params, result)
+        if method in ("send_message", "send_dm") and isinstance(result, dict):
+            # The answer to sending has no reader, so it says nothing about one
+            # (same-account-orders.md#the-servers-statement).
+            result = {name: value for name, value in result.items() if name != "same_account"}
         return result
 
     async def _dispatch_operation(self, session, revision, binding, method, operation, params, durable):
@@ -746,11 +758,15 @@ class Coordinator:
             raise ClientError("invalid_request", "Invalid owner method or parameters")
         if method == "sessions":
             report = {"sessions": self.lifecycle.session_report()}
+            if not self.bindings.worker_history_available(recheck=True):
+                report["worker_history_unavailable"] = True
             if warning := self.bindings.launcher_warning():
                 report["launcher_warning"] = warning
             return report
         if method == "server_address":
             return {"server": self.bindings.server_label}
+        if method == "session_origins":
+            return await self.bindings.session_origins()
         identity = (params["harness_instance_id"], params["session_key"])
         if retired := self.bindings.retired.get(identity):
             if method == "retire_session" and self.lifecycle.visible_retired(retired):
@@ -771,7 +787,19 @@ class Coordinator:
                 session, "create_room" if method == "create_hidden_room" else "room_visible_to", request
             )
         if method == "decide_session":
-            return self.bindings.decide_session(identity, params["state"])
+            return self.bindings.decide_session(
+                identity, params["state"], owner_decision=params.get("owner_decision", False)
+            )
+        if method == "record_session_origin":
+            try:
+                return await self.bindings.record_session_origin(
+                    identity,
+                    params["origin"],
+                    params["expected_member_id"],
+                    requester_member_id=params.get("requester_member_id"),
+                )
+            except ClientError as exc:
+                raise ClientError(exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}") from None
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":
@@ -1035,6 +1063,8 @@ class Coordinator:
         status = self.delivery.wake_delivery(
             session.identity, release_enabled=self._release_enabled(session)
         ) if session else None
+        if status and status["state"] == "reconciling":
+            return {"state": "reconciling", "action": status["action"]}
         if status and "reason" in status:
             return {"reason": status["reason"], "action": status["action"]}
         return {}
@@ -1062,13 +1092,17 @@ class Coordinator:
             return
         if (session.unbound or session.displaced_info is not None) and session.pending_bind is None:
             return
-        for worker in (self._watch, self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
+        # Install the first gate before any delivery worker can begin waiting.
+        ready = self.delivery.connecting(session)
+        self._start_worker(session, self._watch(session.binding, session, ready))
+        for worker in (self.delivery.announce_loop, self.delivery.deliver_loop, self._publish_presence):
             self._start_worker(session, worker(session.binding, session))
 
     def stop_session(self, session):
         for worker in session.workers:
             worker.cancel()
         session.workers.clear()
+        self.delivery.disconnected(session)
         if self.bindings.wake_target(session.identity) is None:
             self.delivery.forget_session(session.identity, session.scope, session.binding_epoch)
         self._erase_unwatched_rooms()
@@ -1091,7 +1125,7 @@ class Coordinator:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
-    async def _watch(self, binding, session):
+    async def _watch(self, binding, session, ready=None):
         delay = 0.25
         rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
         while True:
@@ -1100,13 +1134,25 @@ class Coordinator:
                 if self.bindings.suspended(session):
                     await self.lifecycle.sync_retirement(session)
                 else:
-                    await self._verify_member(session, ask=True)
+                    profile = await self._verify_member(session, ask=True)
                     if binding is not session.binding:
                         return
                     accepted = True
                     watcher: ChangeWatcher = self._watcher(binding.member_token)
                     async with watcher.watch_changes() as signals:
-                        await self._watch_stream(binding, session, signals)
+                        if binding is not session.binding:
+                            return
+                        self._reachability_supported = True
+                        if ready is None:
+                            ready = self.delivery.connecting(session)
+                        probe = asyncio.create_task(self._negotiate(session, ready, profile))
+                        try:
+                            await self._watch_stream(binding, session, signals)
+                        finally:
+                            self.delivery.disconnected(session, ready)
+                            ready = None
+                            probe.cancel()
+                            await asyncio.gather(probe, return_exceptions=True)
                     delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
@@ -1121,6 +1167,11 @@ class Coordinator:
                         await self.bindings.learn_end(session, self.lifecycle.sync_retirement)
             except (OSError, OverflowError, sqlite3.Error):
                 pass
+            finally:
+                # A first attempt can end before the stream opens.
+                if ready is not None:
+                    self.delivery.disconnected(session, ready)
+                    ready = None
             if session.identity in self.bindings.retired or (
                 (session.unbound or session.displaced_info is not None) and session.pending_bind is None
             ):
@@ -1144,6 +1195,10 @@ class Coordinator:
                     delay = min(delay * 2, 5)
             session.registered.clear()
 
+    async def _negotiate(self, session, ready, profile):
+        await self.delivery.negotiate(session, ready, profile.get("binding_epoch"))
+        session.reachability_changed.set()
+
     async def _watch_stream(self, binding, session, signals):
         request = partial(self._bound_request, session, session.revision)
         contact = self.delivery.contact_for(session.scope)
@@ -1163,7 +1218,13 @@ class Coordinator:
     def _record_wake_outcome(self, session, outcome):
         self.bindings.record_wake_outcome(session.identity, outcome)
 
-    async def _heartbeat(self, binding, report):
+    async def _heartbeat(self, binding, report, held_supported):
+        if report["state"] == "held":
+            if not held_supported:
+                report = {**report, "state": "no_driver"}
+            return await self._upstream.request(
+                "POST", "/presence/heartbeat", binding.member_token, body={"reachability": report},
+            )
         if self._reachability_supported:
             try:
                 return await self._upstream.request(
@@ -1189,8 +1250,11 @@ class Coordinator:
             sent_at = loop.time()
             renew_at = sent_at + PRESENCE_INTERVAL
             report = self.reachability(session)
+            if report["state"] == "held":
+                await self.delivery.ensure_held(session)
+            held_supported = self.delivery.supports_held(session)
             try:
-                await self._heartbeat(binding, report)
+                await self._heartbeat(binding, report, held_supported)
             except ClientError as exc:
                 if exc.code in ("not_registered", "unauthorized"):
                     # Closing this drain forces the watcher to recheck the member.
@@ -1205,13 +1269,23 @@ class Coordinator:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(changed.wait(), remaining)
                 changed.clear()
-                if self._reachability_supported and self.reachability(session) != report:
+                current = self.reachability(session)
+                held_changed = report["state"] == "held" and (
+                    held_supported != self.delivery.supports_held(session)
+                )
+                if held_changed or (
+                    current != report and (self._reachability_supported or "held" in (current["state"], report["state"]))
+                ):
                     spacing = sent_at + REACHABILITY_RENEWAL_SPACING - loop.time()
                     await asyncio.sleep(max(0, min(spacing, renew_at - loop.time())))
                     break
 
     async def _bound_request(self, session, revision, method, path, token, **kwargs):
         self.bindings.require_binding(session, revision)
+        if path == "/inbox" and method == "GET":
+            await self.delivery.sync_notifications(session)
+            self.bindings.require_binding(session, revision)
+            kwargs["query"] = {**kwargs.get("query", {}), **self.delivery.inbox_options(session)}
         result = await self._upstream.request(method, path, token, **kwargs)
         self.bindings.require_binding(session, revision)
         return result

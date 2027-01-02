@@ -100,6 +100,15 @@ async function mcp(calls) {
       const failure=new Error(name+' 查询失败');
       failure.toolUnavailable=/unknown (?:teamup )?tool|not listed|tool .*not found|unsupported operation/i.test(detail);
       failure.code=failure.toolUnavailable?undefined:failureCode.exec(detail)?.[1];
+      const outcome=row.result?._meta?.disposition;
+      if (failure.code && outcome) {
+        const {state,reason,holds_slot,can_retry}=outcome;
+        if (['temporary','never_sent','unknown','refused','confirmed'].includes(state)
+            && typeof reason==='string' && /^[a-z_]{1,48}$/.test(reason)
+            && typeof holds_slot==='boolean' && typeof can_retry==='boolean') {
+          failure.disposition={state,reason,holds_slot,can_retry};
+        }
+      }
       throw failure;
     }
     return row.result.structuredContent ?? JSON.parse(row.result.content[0].text);

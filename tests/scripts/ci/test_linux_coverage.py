@@ -14,10 +14,11 @@ import pytest
 from scripts.ci import gate, linux_coverage, unrun_tests
 
 ROOT = Path(__file__).resolve().parents[3]
-UNIT = ("linux-ut-server", "linux-ut-client", "linux-ut")
-# Minutes each unit job may take. The server job has more because its suite is the longest;
-# the other two keep the ordinary limit (docs/ci/README.md, "split it rather than raise the limit").
-UNIT_LIMITS = {"linux-ut-server": 20, "linux-ut-client": 15, "linux-ut": 15}
+UNIT = ("linux-ut-server", "linux-ut-client", "linux-ut-operations", "linux-ut")
+# Minutes each unit job may take. The server job has more because its suite is the longest, and
+# the operations job because its server update tests are; the other two keep the ordinary limit
+# (docs/ci/README.md, "split it rather than raise the limit").
+UNIT_LIMITS = {"linux-ut-server": 30, "linux-ut-client": 15, "linux-ut-operations": 20, "linux-ut": 15}
 # Where the unit tests are; the macOS and native Windows directories have their own rules.
 UNIT_TREES = ("tests/server/", "tests/client/shared/", "tests/client/windows-wsl/", "tests/scripts/")
 
@@ -32,6 +33,11 @@ def _jobs() -> dict[str, str]:
 def _pytest_run(job: str) -> unrun_tests.Run:
     (run,) = [run for run in unrun_tests.runs(_jobs()[job]) if run.kind == unrun_tests.PYTHON]
     return run
+
+
+def _label(job: str) -> str:
+    """The name a unit job's check runs under."""
+    return re.search(r"^    name: (.+)$", _jobs()[job], re.MULTILINE)[1].strip()
 
 
 def test_every_unit_test_file_is_in_exactly_one_unit_job():
@@ -54,6 +60,18 @@ def test_every_unit_test_file_is_in_exactly_one_unit_job():
         "tests/client/shared/new/test_member_new.py",
         "tests/client/windows-wsl/new/test_new.py",
         "tests/scripts/new/test_new.py",
+        # The operations tests have a job of their own since #1089; every other name under
+        # tests/scripts stays in 3 · Linux UT.
+        "tests/scripts/test_new.py",
+        "tests/scripts/new_test.py",
+        "tests/scripts/ci/test_new.py",
+        "tests/scripts/ci/new/test_new.py",
+        "tests/scripts/ops/test_new.py",
+        "tests/scripts/ops/new/test_new.py",
+        "tests/scripts/ops/server_update/test_new.py",
+        "tests/scripts/ops/server_update/new/test_new.py",
+        "tests/scripts/ops_test.py",
+        "tests/scripts/operations/test_new.py",
     ]
     for file in files:
         assert len([job for job, run in runs.items() if run.covers(file)]) == 1, file
@@ -101,18 +119,20 @@ def test_no_unit_or_coverage_job_ignores_a_failure():
 
 @pytest.mark.parametrize("result", ["failure", "timed_out", "cancelled"])
 @pytest.mark.parametrize("coverage_result", ["failure", "cancelled", "skipped"])
-def test_the_gate_blocks_a_unit_job_that_did_not_pass(result, coverage_result):
+@pytest.mark.parametrize("job", UNIT)
+def test_the_gate_blocks_a_unit_job_that_did_not_pass(job, result, coverage_result):
     required = gate.load_policy()["required_checks"]
-    assert {"3 · Linux UT", "3 · Linux Coverage"} <= set(required)
-    ended = {"3 · Linux UT": result, "3 · Linux Coverage": coverage_result}
+    label = _label(job)
+    assert {label, "3 · Linux Coverage"} <= set(required)
+    ended = {label: result, "3 · Linux Coverage": coverage_result}
     runs = [
         {"name": name, "status": "completed", "conclusion": ended.get(name, "success")}
         for name in required
     ]
     problems = gate.tier1_problems(runs, required)
-    assert len(problems) == 2 and "`3 · Linux UT` concluded" in problems[0]
+    assert len(problems) == 2 and f"`{label}` concluded" in problems[0]
     # A skipped coverage job alone is no pass either.
-    runs[required.index("3 · Linux UT")]["conclusion"] = "success"
+    runs[required.index(label)]["conclusion"] = "success"
     assert len(gate.tier1_problems(runs, required)) == 1
 
 

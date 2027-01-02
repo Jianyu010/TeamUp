@@ -20,6 +20,7 @@ from _stack import (
 from teamup_server.collaboration import Collaboration
 
 from tests._env import PROCESS_START_TIMEOUT
+from tests._same_account import answered_no
 
 PAGE_SIZE = 30
 SIGNED_OUT = {"state": "sign_in_required", "reason": "session_revoked"}
@@ -172,7 +173,7 @@ def server_page(api, member, room, **cursor):
 
 def assert_same_page(console_result, server_result, expected):
     assert console_result["state"] == "ready"
-    assert server_result["messages"] == expected
+    assert server_result["messages"] == answered_no(*expected)
     assert [(row["id"], row["text"]) for row in console_result["messages"]] == [
         (str(row["message_id"]), row["text"]) for row in expected
     ]
@@ -322,7 +323,7 @@ def test_default_history_begins_at_the_readers_join_boundary(transcript):
         alice, room, "A post-join mention for Bob", mention=bob.member_id
     )
 
-    assert api.history(alice, room) == [prejoin, postjoin]
+    assert api.history(alice, room) == answered_no(prejoin, postjoin)
     latest = console_page(console, session, room)
     assert_same_page(
         latest,
@@ -420,7 +421,10 @@ def test_console_board_view_and_publish_use_the_local_member(transcript):
         "/api/room-board", params=params, json=update, headers={"Origin": origin}
     )
     assert stale.status_code == 409
-    assert stale.json() == {"state": "conflict"}
+    assert stale.json() == {
+        "state": "conflict",
+        "disposition": {"state": "refused", "reason": "server_conflict", "holds_slot": False, "can_retry": False},
+    }
     api.call(
         "GET", f"/v1/rooms/{room}/messages", alice.token, error="board_ack_required"
     )

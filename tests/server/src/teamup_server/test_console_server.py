@@ -66,6 +66,7 @@ from test_server_accounts import (
 )
 
 from tests._env import PROCESS_START_TIMEOUT
+from tests._same_account import answered_no
 
 SERVER = Path(__file__).resolve().parents[4] / "server"
 CONSOLE_DIR = SERVER / "src/teamup_server/console"
@@ -1090,7 +1091,7 @@ def test_console_v5_upgrade_runs_real_room_expiry_and_keeps_dm_and_audit(tmp_pat
         # keep the exact pre-expiry response shape, and no console response
         # carries the DM body.
         assert get(client, "target", f"/dms/{dm['dm_id']}/messages").json() == {
-            "messages": [dm_message]
+            "messages": answered_no(dm_message)
         }
         for payload in (
             console_rooms(client, console).json(),

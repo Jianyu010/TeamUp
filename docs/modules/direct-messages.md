@@ -4,6 +4,8 @@
 
 The Server Gateway provides the contract and Collaboration owns the domain state. The Client, local MCP plugin, and CLI consume it. This contract adds DM capabilities to the published room interfaces only as specified below. [Direct messages #3](https://github.com/Jianyu010/TeamUp/issues/3) · [Conversation history #6](../specs/conversation-history.md) · [Product behavior](../specs/collaboration-surfaces.md) · [Client–Server v1](client-server-v1.md) · [MCP–Client v1](mcp-client-v1.md)
 
+The DM wake text for a message from another session of the owner's account is specified in [Same-account orders](same-account-orders.md).
+
 DM history is now retained indefinitely. See the [room archive contract](room-archive.md) for the replacement of scheduled expiration.
 
 ## Scope and boundaries

@@ -3,10 +3,15 @@
 import asyncio
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
-from contextlib import ExitStack
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -26,16 +31,17 @@ from test_managed_workers import harnesses, launch
 
 from tests._env import assert_isolated_drivers, minimal_env, short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
+from tests.scenarios._room_sync import COMMANDS, LoopbackRelay
 from tests.scenarios._stack import make_certificate
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
+posix_supervisor = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
 
 
 def owner(dev, kinds, *command, refused=False):
     paths = os.pathsep.join(str(Path(value["executable"]).parent) for value in kinds.values())
     result = subprocess.run(
         [sys.executable, "-m", "teamup_client.main", *command, "--config", dev.config_path],
-        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH, "PATH": paths}, home=dev.config_path.parent),
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH, **({"PATH": paths} if kinds else {})}, home=dev.config_path.parent),
         capture_output=True, text=True, timeout=30, check=False,
     )
     if refused:
@@ -257,6 +263,7 @@ async def cross_client(root, kinds, *, same_account, visibility, env=None, timeo
             return mapping
 
 
+@posix_supervisor
 @pytest.mark.parametrize("same_account,visibility", [
     (True, "public"), (True, "private"), (False, "public"), (False, "private"),
 ])
@@ -275,6 +282,7 @@ def test_cross_client_workers(same_account, visibility):
             assert "follow-up marker" in turns[-1] and "Unauthorized" not in turns[-1]
 
 
+@posix_supervisor
 @pytest.mark.parametrize("stop", ["local-revocation", "remote-departure"])
 def test_authority_loss_interrupts_only_the_owned_turn(stop):
     import fcntl
@@ -317,6 +325,7 @@ print('{"type":"final","text":"READY"}')
                                  visibility="public", interrupt=interrupt))
 
 
+@posix_supervisor
 def test_client_shutdown_does_not_wait_for_detached_stdout():
     async def interrupt(root, policy, room, lead, host, client):
         try:
@@ -421,6 +430,162 @@ async def two_targets(root):
             assert len(turns) == 3 and f"test task marker for {directory.name}" in turns[-1]
 
 
+@posix_supervisor
 def test_two_receivers_with_identical_names_only_launch_their_own_task():
     with short_socket_dir() as root:
         asyncio.run(two_targets(root))
+
+
+@contextmanager
+def private_room(root):
+    """A private room, and a target whose receiver doesn't belong to it yet.
+
+    Nothing here starts a worker, so this also runs on native Windows. There
+    ``init-receiver`` refuses to write the profile, so the binding is added by hand.
+    """
+    port = available_port()
+    db = private_data_dir(root) / "server.db"
+    with (
+        LoopbackRelay(SimpleNamespace(url=f"http://127.0.0.1:{port}")) as relay,
+        process("teamup_server.main", "server/src", ["--db", db, "--port", port], root / "server.log") as server,
+    ):
+        wait_for_start(lambda: tcp_is_ready(port), server)
+        source = Developer(root, "alice", port)
+        target = Developer(root, "bob", relay.listener.server_port)
+        seed_accounts(db, source, target)
+        config = json.loads(target.config_path.read_text())
+        config["bindings"].append({
+            "binding_key": secrets.token_urlsafe(32), "member_token": secrets.token_urlsafe(32),
+            "harness_instance_id": "teamup-worker-receiver", "session_key": "receiver-test",
+        })
+        assert_isolated_drivers(config)
+        target.config_path.write_text(json.dumps(config))
+
+        def lead(method, **params):
+            return asyncio.run(call(source.socket_path, source.binding_key, method, params))
+
+        with source.daemon(), target.daemon():
+            lead("register", name="Lead", description="Owns this room.")
+            room = lead("create_room", name="Build", visibility="private")["room_id"]
+            lead("ack_board", room_id=room, version=lead("get_board", room_id=room)["version"])
+
+            def joins():
+                """The operation of every join request that reached the Server."""
+                return [x.operation_id for x in relay.calls(COMMANDS, "POST") if x.kind == "join_room"]
+
+            def receive(*, refused=False):
+                """One explicit run, and the join requests it sent."""
+                before = len(joins())
+                answer = owner(target, {}, "workers", "receive", "--room", room, refused=refused)
+                return answer, joins()[before:]
+
+            def invite(member):
+                lead("invite_to_room", room_id=room, member_id=member, client_request_id="admit")
+
+            def members():
+                return [m["member_id"] for m in lead("list_room_members", room_id=room)["members"]]
+
+            yield SimpleNamespace(relay=relay, room=room, receive=receive, joins=joins, invite=invite,
+                                  members=members)
+
+
+def refused_receiver(answer):
+    """The member the owner has to admit. Only the refusal names it."""
+    found = re.search(r"Receiver (\S+) could not join \(forbidden\)", answer)
+    assert found, answer
+    return found[1]
+
+
+def test_a_receiver_refused_by_a_private_room_joins_once_it_is_invited():
+    """The error says to check room admission, so the same command must work afterwards (#1001)."""
+    with short_socket_dir() as root, private_room(root) as lab:
+        answer, first = lab.receive(refused=True)
+        member = refused_receiver(answer)
+        # Still not invited: every run asks the Server again, once.
+        answer, second = lab.receive(refused=True)
+        assert refused_receiver(answer) == member
+        assert len(first) == len(second) == 1 and first != second
+        assert member not in lab.members()
+
+        lab.invite(member)
+        ready, third = lab.receive()
+        assert ready["receiver_member_id"] == member and ready["room_id"] == lab.room
+        assert len(third) == 1 and third[0] not in first + second
+        assert lab.members().count(member) == 1
+        # A run that succeeded can be repeated, with the same result.
+        assert lab.receive()[0] == ready
+        assert lab.members().count(member) == 1
+
+
+@pytest.mark.parametrize("arrived", [False, True], ids=["request-lost", "answer-lost"])
+def test_a_receiver_join_with_an_unknown_outcome_is_repeated_and_not_replaced(arrived):
+    """After a refusal and an invitation, the second request is the one in doubt (#1001)."""
+    with short_socket_dir() as root, private_room(root) as lab:
+        answer, refused = lab.receive(refused=True)
+        member = refused_receiver(answer)
+        lab.invite(member)
+
+        with (
+            ThreadPoolExecutor(1) as pool,
+            lab.relay.pause_exchange(COMMANDS, "POST", before=not arrived, drop=True) as pause,
+        ):
+            run = pool.submit(lab.receive, refused=True)
+            assert pause.reached.wait(20), "the second join was never sent"
+            lab.relay.online.clear()  # nothing of this run gets through any more
+            pause.release.set()
+            answer, _ = run.result(30)
+        assert f"Receiver {member} could not join" in answer
+        assert "(forbidden)" not in answer, "an unknown outcome was reported as a refusal"
+        assert (member in lab.members()) is arrived
+
+        lab.relay.online.set()
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                ready, _ = lab.receive()
+                break
+            except AssertionError:  # the Client is still connecting again
+                assert time.monotonic() < deadline
+                time.sleep(0.5)
+        assert ready["receiver_member_id"] == member
+        assert lab.members().count(member) == 1
+        assert pause.kind == "join_room" and pause.operation_id not in refused
+        assert set(lab.joins()) - set(refused) == {pause.operation_id}, "the request in doubt was replaced"
+
+
+def test_a_lost_receiver_join_that_is_then_refused_does_not_block_the_next_one():
+    """Never invited, the first join is lost and its repeat refused. That ends it for good as
+    unknown, and after the invitation the owner still has to get in with the same command (#1001)."""
+    with short_socket_dir() as root, private_room(root) as lab:
+        with (
+            ThreadPoolExecutor(1) as pool,
+            lab.relay.pause_exchange(COMMANDS, "POST", before=True, drop=True) as pause,
+        ):
+            run = pool.submit(lab.receive, refused=True)
+            assert pause.reached.wait(20), "the first join was never sent"
+            lab.relay.online.clear()
+            pause.release.set()
+            answer, _ = run.result(30)
+        found = re.search(r"Receiver (\S+) could not join", answer)
+        assert found and lab.joins() == [], answer
+        member = found[1]
+
+        lab.relay.online.set()
+        deadline = time.monotonic() + 30
+        while not lab.joins():  # by this command, or by the Client itself once it is connected
+            assert time.monotonic() < deadline, "the lost join was never repeated"
+            lab.receive(refused=True)
+            time.sleep(0.5)
+        assert lab.joins()[0] == pause.operation_id, "the join in doubt was replaced"
+        # Whoever repeated it, this run has seen how it ended.
+        ended, _ = lab.receive(refused=True)
+        before = lab.joins()
+
+        lab.invite(member)
+        ready, sent = lab.receive()
+        assert ready["receiver_member_id"] == member
+        assert len(sent) == 1 and sent[0] not in before
+        assert lab.members().count(member) == 1
+        assert lab.receive()[0] == ready
+        assert lab.members().count(member) == 1
+        assert "room admission" in ended and "again" in ended, "the owner wasn't told what to do"

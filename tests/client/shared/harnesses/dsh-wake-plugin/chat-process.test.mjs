@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installProfile } from '../../../../fixtures/dsh_profile/install.mjs';
 
 const STAND_IN = fileURLToPath(new URL('../../../../fixtures/dsh_profile/stand_in_mcp.mjs', import.meta.url));
+const TASKKILL = fileURLToPath(new URL('../../../../fixtures/dsh_profile/stand_in_taskkill.cjs', import.meta.url));
 const KEY = 'binding-key-that-nobody-may-print';
 const REFUSAL = 'TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. '
   + 'Remove that entry from the profile\'s cordis.patch.yml and restart DSH Desktop; '
@@ -590,6 +591,185 @@ test('when DSH ends, every process and everything it started ends', LONG, async 
   for (const pid of pids) await gone(pid, 'a process');
 });
 
+/**
+ * Run with the plugin on Windows, as far as it can tell: on this platform's processes, with a
+ * scripted `taskkill` that behaves as `plan` says and records what it did beside the chats' events.
+ */
+async function onWindows({ directory }, plan, run) {
+  const bin = mkdtempSync(join(root, 'taskkill-'));
+  (process.platform === 'win32' ? copyFileSync : symlinkSync)(process.execPath, join(bin, 'taskkill.exe'));
+  writeFileSync(join(directory, 'taskkill.json'), JSON.stringify(plan));
+  const { PATH, NODE_OPTIONS } = process.env;
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.assign(process.env, {
+    PATH: `${bin}${delimiter}${PATH}`,
+    NODE_OPTIONS: `--require "${TASKKILL.replaceAll('\\', '/')}"`,
+    TEAMUP_TEST_TASKKILL: directory,
+  });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    await run();
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    process.env.PATH = PATH;
+    delete process.env.TEAMUP_TEST_TASKKILL;
+    if (NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = NODE_OPTIONS;
+  }
+}
+
+/** The longest time that this process, which is DSH here, could do nothing else. */
+function longestPause() {
+  let last = performance.now();
+  let longest = 0;
+  const look = () => {
+    longest = Math.max(longest, performance.now() - last);
+    last = performance.now();
+  };
+  const timer = setInterval(look, 10);
+  return () => {
+    clearInterval(timer);
+    look();
+    return longest;
+  };
+}
+
+/** Chats that are open with a process that has started another and that only a kill can end. */
+async function stubborn(t, script, ...chats) {
+  const host = await start(t, { plugin: perChatRow(script) });
+  await Promise.all(chats.map((chat) => host.chat(chat)));
+  await Promise.all(chats.map((chat) => host.ready(chat)));
+  return host;
+}
+
+const STUBBORN = [{ child: true, stubborn: true }];
+const startedIn = (script, chat) => [script.events('start', chat)[0].pid, script.events('child', chat)[0].child];
+
+test('Windows: closing chats at once clean up at the same time, while another chat answers', LONG, async (t) => {
+  const script = scripted('windows-close', { [A]: STUBBORN, [B]: STUBBORN });
+  await onWindows(script, { delayMs: 1500 }, async () => {
+    const host = await stubborn(t, script, A, B, C);
+    const agent = host.ctx.agents.get(A);
+    const { teamup_register: name } = host.ownTools(A);
+    const paused = longestPause();
+    const closing = Promise.all([host.close(A), host.close(B)]);
+    await until(() => script.events('taskkill').length, 'the first cleanup');
+    const late = host.ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: 'late', name, arguments: '{}' }], agent, signal: new AbortController().signal,
+    });
+    assert.equal(value(await host.call(C, 'teamup_register', { tag: 'meanwhile' })).chat, C);
+    assert.equal((await late.catch(() => ({ results: [{ result: { isError: true } }] }))).results[0].result.isError, true);
+    await closing;
+    const pids = [A, B].flatMap((chat) => startedIn(script, chat));
+    for (const pid of pids) await gone(pid, 'a process of a closed chat');
+    const pause = paused();
+
+    const [begun, ended] = [script.events('taskkill'), script.events('taskkilled')];
+    const launchers = [A, B].map((chat) => startedIn(script, chat)[0]).sort();
+    assert.deepEqual(begun.map(({ pid }) => pid).sort(), launchers, 'one taskkill for each launcher');
+    assert.deepEqual(ended.map(({ pid }) => pid).sort(), launchers);
+    for (const { options } of begun) assert.deepEqual(options, ['PID', 'T', 'F']);
+    for (const row of [...begun, ...ended]) assert.ok(row.alive, 'taskkill finds the tree through a living launcher');
+    const firstEnd = Math.min(...ended.map(({ at }) => at));
+    assert.ok(Math.max(...begun.map(({ at }) => at)) < firstEnd, 'both cleanups run at the same time');
+    assert.ok(script.events('answered', C)[0].at < firstEnd, 'the other chat did not wait for them');
+    assert.ok(pause < 1000, `DSH could do nothing for ${Math.round(pause)} ms`);
+    assert.deepEqual(script.events('call', A), [], 'a closed chat makes no more calls');
+  });
+});
+
+for (const [what, plan, limitMs] of [
+  ['does not end within two seconds', { delayMs: 60_000 }, 8_000],
+  ['fails', { exit: 1 }, 8_000],
+]) {
+  test(`Windows: when taskkill ${what}, the plugin stops the launcher itself and says once that the cleanup failed`, LONG, async (t) => {
+    const script = scripted('windows-failed', { [A]: STUBBORN });
+    await onWindows(script, plan, async () => {
+      const host = await stubborn(t, script, A);
+      const [pid] = startedIn(script, A);
+      const logged = host.logs.length;
+      void host.close(A);
+      const [{ own, at }] = await until(() => script.events('taskkill').length && script.events('taskkill'), 'taskkill');
+      if (plan.delayMs) {
+        await delay(Math.max(0, at + 1000 - Date.now()));
+        assert.ok(alive(pid), 'the launcher stays until taskkill had its time');
+      }
+      await until(() => !alive(pid), 'the launcher to end', limitMs);
+      await gone(own, 'taskkill');
+      await delay(300);
+      assert.equal(script.events('taskkill').length, 1);
+      const said = ownLines({ logs: host.logs.slice(logged) });
+      assert.equal(said.length, 1, host.logs.join('\n'));
+      for (const secret of [KEY, script.directory, STAND_IN, 'taskkill.exe /PID', String(pid)]) {
+        assert.ok(!said[0].includes(secret), said[0]);
+      }
+    });
+  });
+}
+
+for (const [what, plan, begin] of [
+  ['while its process starts', { [A]: [{ child: true, stubborn: true, listAfterMs: 4000 }] }, async (host, script) => {
+    await host.chat(A);
+    await until(() => script.events('child', A)[0], 'the process to start');
+  }],
+  ['right after its connection broke', { [A]: STUBBORN }, async (host, script) => {
+    await host.chat(A);
+    await host.ready(A);
+    const broken = host.call(A, 'teamup_register', { hangup: true });
+    await until(() => script.events('hangup')[0], 'the stand-in to break its connection');
+    await until(() => script.events('taskkill')[0], 'the cleanup after the broken connection');
+    assert.equal((await broken).isError, true);
+  }],
+]) {
+  test(`Windows: a chat that closes ${what} is cleaned up once, and DSH waits for that when it ends`, LONG, async (t) => {
+    const script = scripted('windows-once', plan);
+    await onWindows(script, { delayMs: 1000 }, async () => {
+      const host = await start(t, { plugin: perChatRow(script) });
+      await begin(host, script);
+      const pids = startedIn(script, A);
+      void host.close(A);
+      // From here on, nothing but its cleanup is left of the chat.
+      await until(() => script.events('taskkill').length, 'the cleanup');
+      await host.stop();
+      assert.equal(script.events('taskkilled').length, 1, 'DSH ended before the cleanup');
+      assert.equal(script.events('taskkill').length, 1);
+      assert.equal(script.events('taskkill')[0].pid, pids[0]);
+      for (const pid of pids) await gone(pid, 'a process of the closed chat');
+    });
+  });
+}
+
+test('Windows: when DSH ends, it waits for the cleanup of the open chats and of one already closing', LONG, async (t) => {
+  const script = scripted('windows-ends', { '*': STUBBORN });
+  await onWindows(script, { delayMs: 1500 }, async () => {
+    const host = await stubborn(t, script, A, B, C);
+    void host.close(A);
+    await until(() => script.events('taskkill').length === 1, 'the cleanup of the closed chat');
+    await host.stop();
+    const [begun, ended] = [script.events('taskkill'), script.events('taskkilled')];
+    assert.deepEqual([begun.length, ended.length], [3, 3], 'DSH ended before a cleanup');
+    assert.ok(Math.max(...begun.map(({ at }) => at)) < Math.min(...ended.map(({ at }) => at)), 'all at the same time');
+    for (const pid of [A, B, C].flatMap((chat) => startedIn(script, chat))) await gone(pid, 'a process');
+  });
+});
+
+test('Windows: closing a chat whose launcher ended earlier runs no taskkill, because its number may belong to another process', LONG, async (t) => {
+  const script = scripted('windows-exited');
+  await onWindows(script, {}, async () => {
+    const host = await start(t, { plugin: perChatRow(script) });
+    await host.chat(A);
+    await host.ready(A);
+    await crash(script, A);
+    // The end of its output can be seen before its exit, so the crash itself may have run one.
+    await delay(500);
+    const earlier = script.events('taskkill').length;
+    assert.ok(earlier <= 1);
+    await host.close(A);
+    await host.stop();
+    assert.equal(script.events('taskkill').length, earlier);
+  });
+});
+
 test('with the route on, no call reaches a shared entry, whatever its name', LONG, async (t) => {
   const script = scripted('refuse', { [A]: [{ listAfterMs: 2500 }] });
   const pinned = scripted('refuse-pinned');
@@ -779,6 +959,25 @@ test('a session controller that arrives later: the guard was active all along an
   assert.equal(host.guards.length, guards, 'the guard is not installed a second time');
   assert.deepEqual(script.events('start').map((row) => row.pid), [pid], 'the chat keeps its process');
   assert.equal(value(await host.call(A, 'teamup_register')).chat, A);
+});
+
+test('a real DSH that starts normally says nothing about its session controller, and one without it says so once after ten seconds', LONG, async (t) => {
+  const waiting = ({ logs }) => logs.filter((line) => /sessionController/i.test(line));
+  const normal = await start(t, { plugin: perChatRow(scripted('normal-start')) });
+  assert.equal((await wake(normal, '/wake', { sessionId: A, text: 'nobody' })).status, 404);
+  assert.deepEqual(waiting(normal), []);
+  await normal.stop();
+
+  const mounted = performance.now();
+  const host = await start(t, { controller: false, plugin: perChatRow(scripted('no-controller-warning')) });
+  await until(() => waiting(host).length, 'the warning');
+  const after = performance.now() - mounted;
+  assert.ok(after > 9_500, `warned after ${Math.round(after)} ms`);
+  host.provideController();
+  await host.chat(A);
+  assert.equal((await wake(host, '/wake', { sessionId: A, text: 'late' })).status, 200);
+  assert.equal(waiting(host).length, 1, host.logs.join('\n'));
+  assert.deepEqual(waiting(normal), [], 'a DSH that has ended says nothing later');
 });
 
 test('existing setup: with the route off the wake bridge works and no guard is installed', LONG, async (t) => {

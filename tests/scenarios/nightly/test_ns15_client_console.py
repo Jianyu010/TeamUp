@@ -18,6 +18,7 @@ from _stack import (
     wait_for,
 )
 
+from tests._same_account import answered_no
 from tests.scenarios._scenario_browser import (
     account_cli,
     browser_page,
@@ -219,7 +220,17 @@ def test_client_board_publish_permissions_and_conflict(client_workspace):
     text = {"rules": "Share reviewed drafts.", "protocol": "Post concise updates."}
     rejected = publish(console, remote, {"version": inspected["version"], **text})
     assert rejected.status_code == 403
-    assert rejected.json() == {"state": "forbidden"}
+    # The refusal carries the body-free disposition of "Reading failures": a terminal
+    # refusal of this request, no slot held, no retry.
+    assert rejected.json() == {
+        "state": "forbidden",
+        "disposition": {
+            "state": "refused",
+            "reason": "access_lost",
+            "holds_slot": False,
+            "can_retry": False,
+        },
+    }
 
     owned = api.create_room(local, "Local Board")
     params = {"session": session, "room": owned}
@@ -240,7 +251,15 @@ def test_client_board_publish_permissions_and_conflict(client_workspace):
     }
     conflict = publish(console, params, {**draft, "rules": "Conflicting edit"})
     assert conflict.status_code == 409
-    assert conflict.json() == {"state": "conflict"}
+    assert conflict.json() == {
+        "state": "conflict",
+        "disposition": {
+            "state": "refused",
+            "reason": "server_conflict",
+            "holds_slot": False,
+            "can_retry": False,
+        },
+    }
     assert console_read(console, ROOM_BOARD, **params) == response.json()
 
 
@@ -258,7 +277,7 @@ def test_client_board_revision_pauses_and_restores_live_conversation(client_work
     board_path = f"/v1/rooms/{room}/board"
     params = {"session": room_session(console, local), "room": room}
 
-    assert api.history(peer, room) == [first, second]
+    assert api.history(peer, room) == answered_no(first, second)
     assert [
         row["id"] for row in console_read(console, "/api/room", **params)["messages"]
     ] == [str(first["message_id"]), str(second["message_id"])]
@@ -322,7 +341,7 @@ def test_client_board_revision_pauses_and_restores_live_conversation(client_work
     assert line["system"]["kind"] == "board_published"
     assert line["text"].startswith("TeamUp: Board version 2 published by ")
     resumed = api.call("POST", messages_path, peer.token, json=attempt)
-    assert api.history(peer, room) == [first, second, line, resumed]
+    assert api.history(peer, room) == answered_no(first, second, line, resumed)
     assert console_read(console, "/api/room", **params)["state"] == "board_ack_required"
 
     api.read_and_ack_board(local, room)

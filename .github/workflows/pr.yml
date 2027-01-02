@@ -138,7 +138,7 @@ jobs:
       - name: Import boundaries
         run: uv run --no-sync pytest -q tests/test_boundaries.py
 
-  # The Linux unit tests in three jobs (docs/ci/README.md). Each measures a part of the
+  # The Linux unit tests in four jobs (docs/ci/README.md). Each measures a part of the
   # coverage, so it has no minimum of its own (--cov-fail-under=0): 3 · Linux Coverage
   # combines the parts and enforces the one in pyproject.toml.
 
@@ -146,7 +146,9 @@ jobs:
     name: 3 · Linux UT · Server
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # One run needed 1138 of 1200 seconds (#1089). Its test files all sit in one directory,
+    # so splitting it would take a list of measured files, as the Windows Core job has.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -226,6 +228,52 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  # The operations tests take most of the step that 3 · Linux UT ran alone until its job was
+  # cancelled at the 15-minute limit after all tests had passed (#1089). This job runs that
+  # directory, and 3 · Linux UT runs tests/scripts without it, so each file runs in exactly
+  # one job.
+  linux-ut-operations:
+    name: 3 · Linux UT · Operations
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Operations unit tests
+        env:
+          COVERAGE_FILE: results/linux-ut-operations.coverage
+        run: >-
+          uv run --no-sync python -m pytest -q tests/scripts/ops
+          --cov --cov-report= --cov-fail-under=0
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-ut-operations.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-ut-operations
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Keep coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-linux-ut-operations
+          path: results/linux-ut-operations.coverage
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
   linux-ut:
     name: 3 · Linux UT
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -245,12 +293,13 @@ jobs:
         run: python -m pip install uv==0.11.14
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
-      - name: Server member, CI, operations and WSL desktop unit tests
+      - name: Server member, CI and WSL desktop unit tests
         env:
           COVERAGE_FILE: results/linux-ut.coverage
         run: >-
           uv run --no-sync python -m pytest -q tests/server/src/teamup_server/test_member_*.py
           tests/scripts tests/client/windows-wsl
+          --ignore-glob='tests/scripts/ops/*'
           --cov --cov-report= --cov-fail-under=0
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-ut.jsonl
       - name: Node tests that need no desktop
@@ -295,7 +344,7 @@ jobs:
 
   linux-coverage:
     name: 3 · Linux Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut]
+    needs: [linux-ut-server, linux-ut-client, linux-ut-operations, linux-ut]
     # Runs whatever the unit jobs' results are and fails unless all passed; skipped only on
     # a draft or in a cancelled run (docs/ci/contract.md, "Linux unit coverage").
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
@@ -341,13 +390,62 @@ jobs:
       - name: Cross-process tests (server, clients, MCP sessions)
         run: >-
           uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp
-          --ignore-glob='tests/integration/test_worker_*.py'
+          --ignore-glob='tests/integration/test_worker_*'
+          --ignore-glob='tests/integration/test_dsh_chat_identity.py'
+          --ignore-glob='tests/integration/test_remote_workers.py'
+          --ignore-glob='tests/integration/test_antigravity_wake.py'
+          --ignore-glob='tests/integration/test_adapter_source.py'
+          --ignore-glob='tests/integration/test_dsh_identity_source.py'
+          --ignore-glob='tests/integration/test_wake_readiness.py'
+          --ignore-glob='tests/integration/test_wake.py'
+          --ignore-glob='tests/integration/test_codex_wake.py'
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
+          --durations=0
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-identity:
+    name: 3 · Linux ST · Identity
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Cross-process tests (chat identity, wake and remote workers)
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_dsh_chat_identity.py
+          tests/integration/test_remote_workers.py
+          tests/integration/test_antigravity_wake.py
+          tests/integration/test_adapter_source.py
+          tests/integration/test_dsh_identity_source.py
+          tests/integration/test_wake_readiness.py
+          tests/integration/test_wake.py
+          tests/integration/test_codex_wake.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-identity.jsonl
+          --durations=0
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-identity
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -371,14 +469,151 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Worker integration tests
-        run: >-
-          uv run --no-sync python -m pytest -q tests/integration/test_worker_*.py
+        run: |
+          # Bash expands the glob before pytest runs. Pytest would still run
+          # explicitly named files even if we passed --ignore for them.
+          GLOBIGNORE='tests/integration/test_worker_approval.py:tests/integration/test_worker_client_loss.py:tests/integration/test_worker_first_turn_permission.py:tests/integration/test_worker_interruption_notices.py:tests/integration/test_worker_launch_outage.py:tests/integration/test_worker_local_read_error.py:tests/integration/test_worker_sharing.py:tests/integration/test_worker_notice_recovery.py:tests/integration/test_worker_early_mentions.py:tests/integration/test_worker_open_notice.py'
+          uv run --no-sync python -m pytest -q tests/integration/test_worker_* \
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers.jsonl
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st-workers
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-workers-mentions:
+    name: 3 · Linux ST · Workers · Mentions
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Worker integration tests
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_worker_early_mentions.py
+          tests/integration/test_worker_open_notice.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers-mentions.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-workers-mentions
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-workers-lifecycle:
+    name: 3 · Linux ST · Workers · Lifecycle
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Worker integration tests
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_worker_approval.py
+          tests/integration/test_worker_client_loss.py
+          tests/integration/test_worker_first_turn_permission.py
+          tests/integration/test_worker_interruption_notices.py
+          tests/integration/test_worker_launch_outage.py
+          tests/integration/test_worker_sharing.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers-lifecycle.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-workers-lifecycle
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-workers-recovery:
+    name: 3 · Linux ST · Workers · Recovery
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Worker integration tests
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_worker_notice_recovery.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers-recovery.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-workers-recovery
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-workers-local-errors:
+    name: 3 · Linux ST · Workers · Local Errors
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Worker integration tests
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_worker_local_read_error.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers-local-errors.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-workers-local-errors
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -597,14 +832,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-server-members.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server-members.jsonl \
-            tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.log
+            tests/server/src/teamup_server/test_member_* 2>&1 | tee results/windows-server-members.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-server-members.excluded.jsonl tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.excluded.log
+            --out results/windows-server-members.excluded.jsonl tests/server/src/teamup_server/test_member_* 2>&1 | tee results/windows-server-members.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -657,16 +892,41 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
+          # pytest makes these --ignore-glob paths absolute from the repository root before matching.
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server.jsonl \
-            --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.log
+            --ignore-glob='tests/server/src/teamup_server/test_member_*' \
+            --ignore-glob='tests/server/src/teamup_server/test_health_check.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_incomplete_ledger.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_contract.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_console_server.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_access_decisions_restore.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_direct_messages.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_server_accounts.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_room_command_preconditions.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_room_sync_http.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_private_room_purge_batches.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_ledger_repair.py' \
+            tests/server 2>&1 | tee results/windows-server.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-server.excluded.jsonl --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.excluded.log
+            --out results/windows-server.excluded.jsonl --ignore-glob='tests/server/src/teamup_server/test_member_*' \
+            --ignore-glob='tests/server/src/teamup_server/test_health_check.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_incomplete_ledger.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_contract.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_console_server.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_access_decisions_restore.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_direct_messages.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_server_accounts.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_room_command_preconditions.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_room_sync_http.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_private_room_purge_batches.py' \
+            --ignore-glob='tests/server/src/teamup_server/test_ledger_repair.py' \
+            tests/server 2>&1 | tee results/windows-server.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -682,6 +942,88 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-windows-server
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-server-core:
+    name: 3 · Windows UT · Server Core
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep the tests' files on the faster drive
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        env:
+          # A request that times out reports the Server's stacks: function names and
+          # lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-server-core.stalls.log
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-server-core.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server-core.jsonl \
+            tests/server/src/teamup_server/test_health_check.py \
+            tests/server/src/teamup_server/test_incomplete_ledger.py \
+            tests/server/src/teamup_server/test_contract.py \
+            tests/server/src/teamup_server/test_console_server.py \
+            tests/server/src/teamup_server/test_access_decisions_restore.py \
+            tests/server/src/teamup_server/test_direct_messages.py \
+            tests/server/src/teamup_server/test_server_accounts.py \
+            tests/server/src/teamup_server/test_room_command_preconditions.py \
+            tests/server/src/teamup_server/test_room_sync_http.py \
+            tests/server/src/teamup_server/test_private_room_purge_batches.py \
+            tests/server/src/teamup_server/test_ledger_repair.py 2>&1 | tee results/windows-server-core.log
+      - name: Run the listed exclusions (their results never fail the job)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-server-core.excluded.jsonl tests/server/src/teamup_server/test_health_check.py \
+            tests/server/src/teamup_server/test_incomplete_ledger.py \
+            tests/server/src/teamup_server/test_contract.py \
+            tests/server/src/teamup_server/test_console_server.py \
+            tests/server/src/teamup_server/test_access_decisions_restore.py \
+            tests/server/src/teamup_server/test_direct_messages.py \
+            tests/server/src/teamup_server/test_server_accounts.py \
+            tests/server/src/teamup_server/test_room_command_preconditions.py \
+            tests/server/src/teamup_server/test_room_sync_http.py \
+            tests/server/src/teamup_server/test_private_room_purge_batches.py \
+            tests/server/src/teamup_server/test_ledger_repair.py 2>&1 | tee results/windows-server-core.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-core-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-server-core
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -803,6 +1145,8 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  # Match top-level prefixes, including directories. A .py suffix here would let
+  # pytest ignore nested files that Bash never selects for Identity (#1031).
   windows-st:
     name: 3 · Windows ST
     needs: [lint, architecture]
@@ -838,14 +1182,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st.jsonl \
-            tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
+            --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st.excluded.jsonl tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
+            --out results/windows-st.excluded.jsonl --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -861,6 +1205,69 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-windows-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st-identity:
+    name: 3 · Windows ST · Identity
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep the tests' files on the faster drive
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st-identity.stalls.log
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st-identity.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-identity.jsonl \
+            tests/integration/test_dsh_* tests/integration/test_member_origin_* 2>&1 | tee results/windows-st-identity.log
+      - name: Run the listed exclusions (their results never fail the job)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st-identity.excluded.jsonl tests/integration/test_dsh_* tests/integration/test_member_origin_* 2>&1 | tee results/windows-st-identity.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-identity-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st-identity
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1157,14 +1564,14 @@ jobs:
 
   system-test-results:
     name: 3 · System test results
-    needs: [linux-st-cross, linux-st-cross-move, linux-st-cross-personal, windows-st-cross]
+    needs: [linux-st-cross, linux-st-cross-move, linux-st-cross-personal, windows-st-cross, windows-st, windows-st-identity]
     # Skipped draft checks carry no verdict. On a full run, require this run's
-    # four results even if another run on the same commit passed earlier.
+    # six results even if another run on the same commit passed earlier.
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every cross-component job in this run
+      - name: Require every cross-component job and both Windows ST parts in this run
         env:
           NEEDS: ${{ toJSON(needs) }}
         shell: python
@@ -1175,12 +1582,16 @@ jobs:
           jobs = json.loads(os.environ["NEEDS"])
           results = {job: value["result"] for job, value in jobs.items()}
           print(results)
-          if len(results) != 4 or set(results.values()) != {"success"}:
-              raise SystemExit("All four cross-component jobs must pass")
+          expected = {
+              "linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal",
+              "windows-st-cross", "windows-st", "windows-st-identity",
+          }
+          if results.keys() != expected or set(results.values()) != {"success"}:
+              raise SystemExit("All six system test jobs must pass")
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-workers, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-console, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut-operations, linux-ut, linux-st, linux-st-identity, linux-st-workers, linux-st-workers-mentions, linux-st-workers-lifecycle, linux-st-workers-recovery, linux-st-workers-local-errors, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-identity, windows-st-console, windows-st-cross, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1197,18 +1608,43 @@ jobs:
         with:
           pattern: outcomes-*
           path: outcomes
+      - name: Require all Windows Server and Linux worker parts in this run
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        shell: python
+        run: |
+          import json
+          import os
+
+          jobs = json.loads(os.environ["NEEDS"])
+          # A part that vanished from the workflow is no longer in `needs`, so the loop
+          # below cannot see it: the parts of the splits are named here and have to be there.
+          for job in (
+              "windows-server-members", "windows-server", "windows-server-core", "linux-st-identity",
+              "linux-st-workers", "linux-st-workers-mentions", "linux-st-workers-recovery", "linux-st-workers-lifecycle", "linux-st-workers-local-errors",
+          ):
+              if job not in jobs:
+                  raise SystemExit(f"{job} is missing from this run")
+          for job, value in jobs.items():
+              if value.get("result") != "success":
+                  raise SystemExit(f"{job} did not pass")
       - name: Windows covers what Linux covers
+        if: ${{ !cancelled() }}
         run: |
           python3 -m scripts.ci.windows_pytest coverage \
-            --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
-            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
+            --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut-operations/linux-ut-operations.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
+            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-identity/linux-st-identity.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-workers-mentions/linux-st-workers-mentions.jsonl outcomes/outcomes-linux-st-workers-lifecycle/linux-st-workers-lifecycle.jsonl \
+            outcomes/outcomes-linux-st-workers-recovery/linux-st-workers-recovery.jsonl outcomes/outcomes-linux-st-workers-local-errors/linux-st-workers-local-errors.jsonl \
+            outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
             outcomes/outcomes-linux-st-cross-move/linux-st-cross-move.jsonl \
             outcomes/outcomes-linux-st-cross-personal/linux-st-cross-personal.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
             --windows outcomes/outcomes-windows-server-members/windows-server-members.jsonl outcomes/outcomes-windows-server-members/windows-server-members.excluded.jsonl \
             outcomes/outcomes-windows-server/windows-server.jsonl outcomes/outcomes-windows-server/windows-server.excluded.jsonl \
+            outcomes/outcomes-windows-server-core/windows-server-core.jsonl outcomes/outcomes-windows-server-core/windows-server-core.excluded.jsonl \
             outcomes/outcomes-windows-client/windows-client.jsonl outcomes/outcomes-windows-client/windows-client.excluded.jsonl \
             outcomes/outcomes-windows-unit/windows-unit.jsonl outcomes/outcomes-windows-unit/windows-unit.excluded.jsonl \
             outcomes/outcomes-windows-st/windows-st.jsonl outcomes/outcomes-windows-st/windows-st.excluded.jsonl \
+            outcomes/outcomes-windows-st-identity/windows-st-identity.jsonl outcomes/outcomes-windows-st-identity/windows-st-identity.excluded.jsonl \
             outcomes/outcomes-windows-st-console/windows-st-console.jsonl outcomes/outcomes-windows-st-console/windows-st-console.excluded.jsonl \
             outcomes/outcomes-windows-st-cross/windows-st-cross.jsonl outcomes/outcomes-windows-st-cross/windows-st-cross.excluded.jsonl \
             outcomes/outcomes-windows-contract/windows-contract.jsonl outcomes/outcomes-windows-contract/windows-contract.excluded.jsonl \

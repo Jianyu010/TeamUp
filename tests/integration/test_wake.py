@@ -722,7 +722,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
                     assert (await tool(second, "notifications"))["notifications"] == []
                     assert (await tool(first, "read_dm", dm_id=first_dm["dm_id"]))[
                         "messages"
-                    ] == [private]
+                    ] == [{**private, "same_account": False}]
                     await tool(
                         second, "read_dm", error="not_found", dm_id=first_dm["dm_id"]
                     )
@@ -740,7 +740,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
                     )
                     assert (await tool(resumed, "read_dm", dm_id=first_dm["dm_id"]))[
                         "messages"
-                    ] == [private]
+                    ] == [{**private, "same_account": False}]
 
     with tempfile.TemporaryDirectory(prefix="tu-sessions-", dir=None if sys.platform == "win32" else "/tmp") as directory:
         asyncio.run(run(Path(directory), available_port()))

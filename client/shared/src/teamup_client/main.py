@@ -58,7 +58,7 @@ from ._daemon import handle
 from ._delivery import DeliveryManager
 from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
-from ._ipc_operations import OWNER_OPERATIONS
+from ._ipc_operations import OWNER_OPERATIONS, valid_params
 from ._local import (
     LocalError,
     listen,
@@ -78,7 +78,7 @@ from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
-from ._workers import Supervisor
+from ._workers import Supervisor, worker_history
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -86,7 +86,7 @@ from .providers.native import NativeInbox, NativeSender, NativeWatcher
 def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
-    dsh_connect=None, dsh_state_reader=None, workers=None,
+    dsh_connect=None, dsh_state_reader=None, workers=None, read_worker_history=None,
 ):
     if workers is not None:
         drivers = {**drivers, "managed-worker": workers}
@@ -94,6 +94,7 @@ def build_coordinator(
         config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
         dsh_connect=dsh_connect,
         dsh_state_reader=dsh_state_reader,
+        worker_history=read_worker_history,
     )
     delivery = DeliveryManager(
         bindings, upstream, notices, notice_output, notifier, drivers,
@@ -213,6 +214,7 @@ async def _activate_client(
                 zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
             ),
             workers=workers,
+            read_worker_history=partial(worker_history, config.socket_path),
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
@@ -231,9 +233,8 @@ async def _activate_client(
         )
         coordinator.set_room_invalidator(room_sync.invalidate)
         coordinator.set_saved_room_eraser(partial(forget_saved_room, config.socket_path))
-        coordinator.set_room_commands(
-            RoomCommands(room_store, upstream.request, coordinator.binding_current)
-        )
+        room_commands = RoomCommands(room_store, upstream.request, coordinator.binding_current)
+        coordinator.set_room_commands(room_commands)
         await coordinator.verify_console_bindings()
         renewal = (
             WorkspaceRenewal(upstream, config.account_token, renewal_secret)
@@ -258,7 +259,16 @@ async def _activate_client(
         )
         await startup.enter_async_context(coordinator.watching_inboxes())
         if workers is not None:
-            await startup.enter_async_context(workers.running(coordinator.bindings.wake_allowed))
+            bindings = coordinator.bindings
+
+            def pending_message(identity, member, room):
+                bindings.require_session_binding(identity)
+                binding = bindings.binding_snapshot(bindings.sessions[identity])
+                if binding.member_id != member:
+                    return None
+                return room_commands.pending_message(binding, room)
+
+            await startup.enter_async_context(workers.running(bindings.wake_allowed, pending_message))
         runtime.push_async_exit(startup.pop_all())
         return reader
 
@@ -557,7 +567,22 @@ async def _owner(args):
         if args.all_senders:
             params["all_senders"] = True
     elif args.decision is None:
-        method, params = "sessions", {}
+        report = await call(socket_path, key, "sessions", {})
+        try:
+            origins = await call(socket_path, key, "session_origins", {})
+        except ClientError:
+            origins = {"sessions": []}
+        by_session = {
+            (item["harness_instance_id"], item["session_key"]): item
+            for item in origins["sessions"]
+        }
+        for row in report["sessions"]:
+            current = by_session.get((row["harness_instance_id"], row["session_key"]), {})
+            kind = current.get("origin")
+            row["origin"] = kind if kind in ("normal", "worker", "unknown") else "can't be read"
+            if current.get("binding_pinned"):
+                row["binding_pinned"] = True
+        return report
     else:
         if args.session_key is None:
             raise ConfigError("Name the harness instance and session")
@@ -591,7 +616,7 @@ async def _owner(args):
             try:
                 return await call(socket_path, key, method, params)
             except ClientError as error:
-                if error.code != "confirmation_required" or not sys.stdin.isatty():
+                if error.code != "confirmation_required" or not _can_prompt():
                     raise
                 print(error.message, file=sys.stderr, flush=True)
                 print("Delete the credential? Type yes to go on: ", end="", file=sys.stderr, flush=True)
@@ -603,7 +628,199 @@ async def _owner(args):
         else:
             method = "decide_session"
             params["state"] = {"approve": "approved", "reject": "rejected"}[args.decision]
-    return await call(socket_path, key, method, params)
+            if args.decision == "approve" and _can_prompt():
+                report = await call(socket_path, key, "sessions", {})
+                ordinary = report.get("worker_history_unavailable") is True
+                if ordinary:
+                    print("Worker history is unavailable. This approval will carry no proof.", file=sys.stderr)
+                who = f"{args.harness_instance_id} {args.session_key}"
+                question = f"Approve {who}?" if ordinary else f"Approve {who} as your own session?"
+                if not _asks(question):
+                    return {"approved": False}
+                if not ordinary:
+                    params["owner_decision"] = True
+    try:
+        if method == "decide_session" and params["state"] == "approved" and params.get("owner_decision") is True:
+            return await _approve_own_session(socket_path, key, params)
+        result = await call(socket_path, key, method, params)
+    except ClientError as error:
+        if method == "decide_session" and params["state"] == "approved" and error.code == "unavailable":
+            raise ClientError("unavailable", f"{error.message} Check sessions and run the command again.") from None
+        raise
+    if method == "decide_session" and params["state"] == "approved" and not _can_prompt():
+        print("Approved without a terminal. This records no proof of an owner decision.", file=sys.stderr)
+    return result
+
+
+async def _approve_own_session(socket_path, key, params):
+    try:
+        return await call(socket_path, key, "decide_session", params)
+    except ClientError as error:
+        # An older Client refuses the extra field before writing. Never
+        # offer a second send for a malformed request or an uncertain outcome.
+        if error.code != "invalid_request" or not valid_params(OWNER_OPERATIONS["decide_session"], params):
+            raise
+    print("The running TeamUp Client is older and cannot record proof of an owner decision.", file=sys.stderr)
+    who = f"{params['harness_instance_id']} {params['session_key']}"
+    if not _can_prompt() or not _asks(f"Approve {who} without proof?"):
+        return {"approved": False}
+    ordinary = {name: value for name, value in params.items() if name != "owner_decision"}
+    return await call(socket_path, key, "decide_session", ordinary)
+
+
+ORIGIN_REFUSALS = {
+    "unavailable": "Worker history cannot be read. Nothing was recorded.",
+    "not_found": "This Client does not know that session.",
+    "conflict": "This session may not be recorded: its installation is or was set up for "
+                "background workers, or it holds no member.",
+    "binding_pinned": "This is a static or pinned binding, which several chats can share. "
+                      "Use a session of its own.",
+}
+
+
+def _origin_question(kind, row, requester=None):
+    """The owner's question, naming the member and the kind (member-origin.md)."""
+    shown = f"{row['name']} (member {row['member_id']})" if row.get("name") else f"member {row['member_id']}"
+    if kind == "worker":
+        return f"Record {shown} as a background worker, given work by {requester}?"
+    return f"Record {shown} as a normal session of this device?"
+
+
+def _can_prompt():
+    """Windows reports character devices such as NUL as terminals too."""
+    try:
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+        if os.name != "nt":
+            return True
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        mode = wintypes.DWORD()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _asks(question):
+    print(question, file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    return answer.strip().lower() == "yes"
+
+
+async def _origin_row(socket_path, key, install, session_key):
+    listing = await call(socket_path, key, "session_origins", {})
+    for row in listing["sessions"]:
+        if (row["harness_instance_id"], row["session_key"]) == (install, session_key):
+            return row
+    return None
+
+
+async def _record_one(socket_path, key, row, kind, requester, *, asked):
+    """Record one session. 0 when it was recorded, 1 when it was refused."""
+    params = {
+        "harness_instance_id": row["harness_instance_id"],
+        "session_key": row["session_key"],
+        "origin": kind,
+        "expected_member_id": row["member_id"],
+    }
+    if requester is not None:
+        params["requester_member_id"] = requester
+    try:
+        answer = await call(socket_path, key, "record_session_origin", params)
+    except ClientError as error:
+        named = f"{row['harness_instance_id']} {row['session_key']}"
+        print(f"{named} (requested member {row['member_id']}): {error.code}: {error.message}",
+              file=sys.stderr, flush=True)
+        if error.code == "conflict" and asked:
+            # A conflict alone never leads to a second question: only another, eligible
+            # member of this session may be asked about, and only once in this run.
+            again = await _origin_row(socket_path, key, row["harness_instance_id"], row["session_key"])
+            if (
+                again is not None
+                and again["eligible"]
+                and again["member_id"] is not None
+                and again["member_id"] != row["member_id"]
+                and _asks(_origin_question(kind, again, requester))
+            ):
+                return await _record_one(socket_path, key, again, kind, requester, asked=False)
+        return 1
+    print(json.dumps(answer, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
+async def _record_origin(args):
+    """`teamup-client sessions origin`: the owner's one-time call, after a question."""
+    if args.config.is_dir():
+        raise ConfigError("--config must name a Client profile file, not a directory")
+    config = read_config(args.config)
+    socket_path, key = config.socket_path, owner_key(config)
+    if key is None:
+        raise ConfigError("Owner commands need account_token or enrollment_key")
+    kind = getattr(args, "origin_kind", None)
+    requester = getattr(args, "requester", None)
+    if (args.harness_instance_id is None) != (args.session_key is None) or (
+        (args.harness_instance_id is not None) != (kind is not None)
+    ):
+        raise ConfigError(
+            "Name the harness instance, the session and the kind, or none of them for every session"
+        )
+    if kind == "worker" and not requester:
+        raise ConfigError("A background worker names its requester with --requester")
+    if kind == "normal" and requester:
+        raise ConfigError("A normal session does not name a requester")
+    if kind is None and requester:
+        raise ConfigError("--requester belongs to one background worker")
+    if not _can_prompt():
+        print(
+            "No terminal to answer the question, so nothing was recorded. Run this command "
+            "at a terminal to record how a member came in.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    if kind is None:
+        listing = await call(socket_path, key, "session_origins", {})
+        wanted = [row for row in listing["sessions"] if row["eligible"]]
+        if not wanted:
+            print("No session of this device can be recorded as a normal session.", file=sys.stderr)
+            return 0
+        lines = "\n".join(f"  {row['name'] or 'member'} (member {row['member_id']})" for row in wanted)
+        if not _asks(
+            "Record each of these as a normal session of this device?\n" + lines + "\n"
+        ):
+            print("Nothing was recorded.", file=sys.stderr, flush=True)
+            return 0
+        failed = 0
+        for row in wanted:
+            failed += await _record_one(socket_path, key, row, "normal", None, asked=True)
+        return 1 if failed else 0
+    row = await _origin_row(socket_path, key, args.harness_instance_id, args.session_key)
+    if row is None:
+        print(
+            f"{args.harness_instance_id} {args.session_key}: not_found: "
+            "This Client does not know that session.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    if row["refusal"] is not None:
+        print(
+            f"{row['harness_instance_id']} {row['session_key']}: {row['refusal']}: "
+            f"{ORIGIN_REFUSALS[row['refusal']]}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    if not _asks(_origin_question(kind, row, requester)):
+        print("Nothing was recorded.", file=sys.stderr, flush=True)
+        return 0
+    return await _record_one(socket_path, key, row, kind, requester, asked=True)
 
 
 async def _manage_member(args):
@@ -880,6 +1097,14 @@ def main(argv=None):
             )
         if decision in {"release", "bind"}:
             action.add_argument("--force-cooldown", action="store_true", help="Override the member cooldown")
+    origin = decisions.add_parser(
+        "origin", parents=[session_options],
+        help="Record how a member came in, after a question to the owner",
+    )
+    origin.add_argument("harness_instance_id", nargs="?")
+    origin.add_argument("session_key", nargs="?")
+    origin.add_argument("origin_kind", nargs="?", choices=("normal", "worker"))
+    origin.add_argument("--requester", help="The member that gave a background worker its work")
     moved = commands.add_parser(
         "server-moved",
         help="Keep agent members when the same Server has a new address (stop the Client first)",
@@ -954,6 +1179,8 @@ def main(argv=None):
                     kind=kind, workspace=args.workspace,
                 )
             )
+        elif args.command == "sessions" and getattr(args, "decision", None) == "origin":
+            return asyncio.run(_record_origin(args))
         elif args.command in ("sessions", "wake", "dm-wake"):
             print(json.dumps(asyncio.run(_owner(args)), ensure_ascii=False, indent=2))
         elif args.command == "server-moved":
@@ -1014,7 +1241,9 @@ def main(argv=None):
         return 1
     except ClientError as exc:
         print(
-            json.dumps({"error": {"code": exc.code, "message": exc.message}}),
+            json.dumps({"error": {"code": exc.code, "message": exc.message,
+                                  **({"reason": exc.reason} if exc.reason else {}),
+                                  **({"disposition": exc.disposition} if exc.disposition else {})}}),
             file=sys.stderr,
         )
         return 1

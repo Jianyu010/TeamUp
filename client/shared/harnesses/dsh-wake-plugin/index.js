@@ -1,5 +1,6 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -228,13 +229,20 @@ export function apply(ctx, config = {}) {
       + (pinnedSharedEntry(ctx) ? ' A shared entry that pins a chat still answers every chat as that chat.' : ''));
   }
   let mounted = false;
+  let warning;
   const wake = scope => {
     mounted = true;
+    clearTimeout(warning);
     mountWake(scope, config, isLive);
   };
   if (ctx.inject) ctx.inject(['sessionController'], wake);
   else if (ctx.sessionController) wake(ctx);
-  if (!mounted) ctx.logger?.warn?.('TeamUp: wake bridge waiting for sessionController.');
+  if (!mounted) ctx.effect(() => {
+    warning = setTimeout(() => {
+      ctx.logger?.warn?.('TeamUp: wake bridge waiting for sessionController.');
+    }, 10_000);
+    return () => clearTimeout(warning);
+  });
 }
 
 function mountWake(ctx, config, isLive) {
@@ -309,9 +317,30 @@ function installGuardOnly(ctx, config) {
   ctx.effect(() => unguard);
 }
 
+async function stopTree(child, windows) {
+  if (!child?.pid) return;
+  try {
+    if (!windows) {
+      process.kill(-child.pid, 'SIGKILL');
+    } else if (child.exitCode === null && child.signalCode === null) {
+      // Keep the launcher alive until taskkill has had a chance to find its children.
+      await new Promise((resolve, reject) => {
+        execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
+          { windowsHide: true, timeout: 2000 }, error => error ? reject(error) : resolve());
+      });
+    }
+  } catch (error) {
+    if (windows || error.code !== 'ESRCH') throw error;
+  } finally {
+    if (child.exitCode === null && child.signalCode === null && child.kill('SIGKILL')) {
+      await once(child, 'exit');
+    }
+  }
+}
+
 // The SDK handles MCP framing and requests. Own the spawn so that closing a
 // chat also stops descendants of its launcher, even during initialization.
-function transportFor(sdk, config, id) {
+function transportFor(sdk, config, id, cleanup) {
   const input = new sdk.ReadBuffer();
   const env = {};
   for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR', 'LANG']) {
@@ -324,10 +353,10 @@ function transportFor(sdk, config, id) {
   env.TEAMUP_DSH_SESSION = id;
   const windows = process.platform === 'win32';
   let child;
-  let closed = false;
+  let closing;
   return {
     async start() {
-      if (closed || child) throw new Error('Transport unavailable');
+      if (closing || child) throw new Error('Transport unavailable');
       child = spawn(config.command ?? 'teamup-mcp', [...(config.args ?? []), '--identity-source', 'dsh'], {
         env, cwd: config.cwd, detached: !windows, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
       });
@@ -341,33 +370,24 @@ function transportFor(sdk, config, id) {
         try {
           input.append(chunk);
           let message;
-          while (!closed && (message = input.readMessage()) !== null) this.onmessage?.(message);
+          while (!closing && (message = input.readMessage()) !== null) this.onmessage?.(message);
         } catch {
           stop();
         }
       });
     },
     async send(message) {
-      if (closed || !child) throw new Error('Transport closed');
+      if (closing || !child) throw new Error('Transport closed');
       await new Promise((resolve, reject) => {
         child.stdin.write(sdk.serializeMessage(message), error => error ? reject(error) : resolve());
       });
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      if (child?.pid) {
-        try {
-          if (!windows) process.kill(-child.pid, 'SIGKILL');
-          else if (child.exitCode === null) {
-            spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 2000 });
-          }
-        } catch { /* The process group may have already exited. */ }
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        child.stdin.destroy();
-        child.stdout.destroy();
+    close() {
+      if (!closing) {
+        closing = cleanup(child, windows);
+        this.onclose?.();
       }
-      this.onclose?.();
+      return closing;
     },
   };
 }
@@ -382,7 +402,7 @@ function bounded(work, signal) {
   return Promise.race([work, cancelled]).finally(() => signal.removeEventListener('abort', abort));
 }
 
-function chatProcess(ctx, config, limits, id) {
+function chatProcess(ctx, config, limits, id, cleanup) {
   let client;
   let transport;
   let starting;
@@ -399,10 +419,10 @@ function chatProcess(ctx, config, limits, id) {
       const sdk = await bounded(import('@modelcontextprotocol/client'), signal);
       signal.throwIfAborted();
       phase = 'connecting to teamup-mcp';
-      const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.3' }, {
+      const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.4' }, {
         capabilities: {}, versionNegotiation: { mode: 'auto' },
       });
-      const wire = transportFor(sdk, config, id);
+      const wire = transportFor(sdk, config, id, cleanup);
       transport = wire;
       connection.onclose = () => {
         if (transport === wire) client = transport = undefined;
@@ -528,6 +548,20 @@ function installPerChat(ctx, config) {
     }
   }
 
+  // A disposed chat leaves entries immediately, but shutdown still owns its cleanup.
+  const pending = new Set();
+  function cleanup(child, windows) {
+    const done = stopTree(child, windows).catch(() => {
+      ctx.logger?.warn?.('TeamUp: could not stop the entire chat process tree.');
+    }).finally(() => {
+      child?.stdin.destroy();
+      child?.stdout.destroy();
+      pending.delete(done);
+    });
+    pending.add(done);
+    return done;
+  }
+
   function disposed({ agent }) {
     const entry = entries.get(agent.id);
     if (!entry || entry.agent !== agent) return;
@@ -541,7 +575,7 @@ function installPerChat(ctx, config) {
     const header = agent.session?.header;
     const child = header?.parentSession || header?.isSeeded || ['subagent', 'fork'].includes(header?.origin);
     if (config.childAgentTools !== true && child) return;
-    const chat = chatProcess(ctx, config, limits, agent.id);
+    const chat = chatProcess(ctx, config, limits, agent.id, cleanup);
     const entry = { agent, chat, definitions: new Map() };
     entries.set(agent.id, entry);
     try {
@@ -566,6 +600,7 @@ function installPerChat(ctx, config) {
       stopCreated();
       stopDisposed();
       for (const entry of entries.values()) disposed(entry);
+      return Promise.all(pending);
     };
   });
 }

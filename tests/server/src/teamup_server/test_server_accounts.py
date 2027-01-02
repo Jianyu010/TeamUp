@@ -35,6 +35,7 @@ from test_contract import (
 )
 
 from tests._env import PROCESS_START_TIMEOUT
+from tests._same_account import answered_no
 
 PASSWORD = "  TeamUp 口令 for test  "
 NEW_PASSWORD = "second TeamUp password"
@@ -345,7 +346,7 @@ def test_account_lifecycle_and_credential_isolation(tmp_path):
         history = get(client, "target", f"{original_room}/messages").json()["messages"]
         # Disabling the leader's account hands the room to the remaining member,
         # which TeamUp announces with a system line after the original message.
-        assert history[0] == sent.json()
+        assert history[:1] == answered_no(sent.json())
         assert [message["system"]["reason"] for message in history[1:]] == ["account_disabled"]
         assert bind(client, bob, "target").json() == second.json()
         enter_password(db_path, "create", "alice", NEW_PASSWORD, check=False)

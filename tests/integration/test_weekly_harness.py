@@ -11,7 +11,7 @@ import pytest
 from tests.integration.test_loop import tool
 from tests.scenarios.weekly import run as run_module
 from tests.scenarios.weekly.agents import OpencodeAgent, Spec
-from tests.scenarios.weekly.binding_swap import verify_task_handoff
+from tests.scenarios.weekly.binding_swap import verify_check_first, verify_task_handoff
 from tests.scenarios.weekly.run import Failure, Run
 from tests.scenarios.weekly.scenarios import directed_notices, notice_refers_to_task
 from tests.scenarios.weekly.stack import Developer, Stack, _decode_frame, wait_until
@@ -403,3 +403,39 @@ def test_binding_handoff_judges_task_history(change):
         finish["actor_member_id"] = "replacement"
     with pytest.raises(Failure):
         verify_task_handoff(scope, "verifier", before, history, [receipt])
+
+
+def check_first_frame(*events, reason="unknown whether a turn took", end=""):
+    lines = ["[TeamUp reconciliation notice — check first, no new instructions]", "A takeover happened."]
+    lines += [f"Event {event}, message msg-{event}. It is {reason} this mention." for event in events]
+    return {"kind": "other", "text": "\n".join(lines) + end}
+
+
+OTHER_FRAME = {"kind": "other", "text": "Your status changed. Event 5, message msg-5."}
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [[check_first_frame(5, 6)], [check_first_frame(5), OTHER_FRAME, check_first_frame(6)]],
+    ids=["together", "apart"],
+)
+def test_one_check_first_notice_for_each_mention_passes(frames):
+    verify_check_first(frames, {5: "sample-a", 6: "sample-b"})
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [check_first_frame(5)],
+        [check_first_frame(5, 6), check_first_frame(6)],
+        [check_first_frame(5, 6, 7)],
+        [check_first_frame(5, 6), {"kind": "mention", "text": "Event: 5, message msg-5"}],
+        [check_first_frame(5, 6, end="\nVerify sample sample-a")],
+        [check_first_frame(5, 6), {"kind": "other", "text": "Verify sample sample-b"}],
+        [check_first_frame(5, 6, reason="certain that a turn took")],
+    ],
+    ids=["missing", "twice", "foreign", "mention", "text-inside", "text-apart", "no-reason"],
+)
+def test_a_missing_repeated_or_original_mention_after_the_move_fails(frames):
+    with pytest.raises(Failure):
+        verify_check_first(frames, {5: "sample-a", 6: "sample-b"})

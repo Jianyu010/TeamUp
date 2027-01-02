@@ -2,6 +2,8 @@
 
 **Status: Partially implemented.** The session registry, session attachment and approval, wake permissions, Claude Code, Codex, Kimi, Antigravity Desktop, DeepSeek Harness Desktop, and ZCode Desktop adapters are implemented under [MCP–Client v1](mcp-client-v1.md#session-attachment) and have automated acceptance coverage. Codex correlates queued messages and turns by event identifier. Per-minute rate limiting remains pending. This work is the second step of [issue #11](https://github.com/Jianyu010/TeamUp/issues/11). See [MCP–Client v1](mcp-client-v1.md#desktop-notifications-and-delivery-state) for the implemented desktop alerts and delivery states.
 
+The wake texts for a message from another session of the owner's account are specified in [Same-account orders](same-account-orders.md).
+
 ## Goal
 
 When A mentions B and B's owner permits wake, B's specific session receives the request within seconds and handles it like a cross-session message. The Client stores one local notice per event. After a transfer, it can wake the successor again for an unhandled event. If wake permission is missing, the session is offline, or the delivery outcome is unknown, the agent can check `teamup_notifications`. The Client configuration controls desktop alerts, which default to off on macOS.
@@ -238,11 +240,16 @@ at its current revision. A slot from an earlier binding settles locally without 
 Finish releases the reservation and records neither delivery nor handling, so it makes no claim about
 the omitted events. A queued, running or interrupted observation of an earlier manifest, an
 unknown fingerprint, or two saved manifests with the same fingerprint keeps the slot occupied.
-A failed turn needs the same second observation. It releases the slot only if the binding has
-changed, which returns every event to pending, or if every event in the earlier manifest it took is
-handled. In the second case it settles like a completed turn: that manifest is recorded as
-submitted, and the later confirmed and candidate events return to pending. The turn never contained
-those later events, so waiting for them to be handled would keep the thread blocked.
+A failed turn needs the same second observation. Once confirmed, it frees the slot.
+After a binding change the first Server lookup by the new holder determines how each
+open mention is delivered. A taken mention or one with no proof gets a check-first
+notice. Only a mention proven untaken is delivered normally. See **After a takeover**
+in [MCP–Client v1](mcp-client-v1.md#an-ended-turn-never-blocks-later-mentions-1026).
+
+For the current binding, the Client records the manifest the turn took as submitted.
+Later confirmed and candidate events outside it return to pending. They never reached
+that turn. The Client queues a reconciliation notice for each open mention the turn
+took, without waiting for an owner release.
 
 Binding displacement observes the thread once, so an earlier manifest leaves the slot occupied
 there. The next binding of that thread settles it under these rules.
@@ -273,6 +280,15 @@ the gate occupied. The Client only retracts a queue item with an exact TeamUp re
 
 Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation, subject to the control rule and proposed batch exception below. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
 
+When the driver reports a failed turn for a room control from an earlier
+binding scope or epoch, the Client frees the slot and returns the control to
+waiting, even if the old chat read it. In that same transaction it clears the
+attempt mark for the original member only. Retraction leaves the mark alone.
+The read receipt stays intact. Reading
+does not count as a delivery attempt across bindings. For the current binding
+a read control settles as submitted after a failed turn and an unread one
+keeps the slot. Mentions and direct messages follow their own ended-turn rules.
+
 For a tracked room control only, the Codex driver can report
 `interrupted_control` when the exact client ID and single plain-text digest match
 an interrupted turn, a distinct newer completed turn is present in newest-first
@@ -297,12 +313,15 @@ turn, an empty queue, a timer nor a restart proves the turn ended. Automatic
 release would require a reliable signal and a separate contract.
 
 **Review the batch.** The Client setting **Allow owner release of interrupted
-Codex mentions** defaults to off. When enabled, only the authenticated human
-owner can use **Release chat without resending** in local Workspace.
-Limit this action to a blocked tracked Codex room mention batch under
-the current binding. A single tracked room mention counts as a batch of one for
-this procedure. Never expose release to an Agent, MCP or a Driver. Never resume,
-interrupt or submit work to probe the thread.
+mentions**, earlier **Allow owner release of interrupted Codex mentions**,
+defaults to off and covers a blocked tracked slot of Codex or DSH. When enabled,
+only the authenticated human owner can use **Release chat without resending** in
+local Workspace. Limit this action to a blocked tracked room mention batch of
+Codex or DSH under the current binding. A single tracked room mention counts as a
+batch of one for this procedure. Never expose release to an Agent, MCP or a
+Driver. Never resume, interrupt or submit work to probe the thread. An ended turn
+does not need this action: the Client releases the slot itself under the shared
+rule, and the action remains for an end that cannot be found.
 
 **Before moving a member**, warn the owner if the chat has a blocked slot.
 Explain that moving may leave the old chat blocked and offer release first when
@@ -320,9 +339,9 @@ Verify these three cases in isolation.
   the open confirmation and leave the old slot fenced. Only unhandled
   mentions remain eligible for normal successor recovery.
 
-**Check the queue.** If any item remains, Workspace shows that Codex still has
+**Check the queue.** If any item remains, Workspace shows that the harness still has
 queued work and disables release. Ask the owner to inspect the original chat in
-Codex. Wait for intended work to finish or manually remove only a queued item
+Codex or DSH Desktop. Wait for intended work to finish or manually remove only a queued item
 the owner recognizes and wants to cancel. If unsure, leave it alone and contact
 support. The Client never retracts an item through this action. An unreadable or
 incomplete queue also blocks release. After the queue clears, refresh the

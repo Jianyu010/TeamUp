@@ -60,6 +60,13 @@ class StoredCommand:
     attempts: int
     blocked: bool
     receipt: dict | None
+    state: str = "never_sent"
+    reason: str | None = None
+    refusal_code: str | None = None
+
+    @property
+    def board_recovery(self) -> bool:
+        return self.blocked and self.reason == "board_changed" and self.request is not None
 
 
 @contextmanager
@@ -71,7 +78,7 @@ def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA secure_delete = ON")
         db.executescript("""
-            BEGIN;
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS room_scopes (
                 scope TEXT PRIMARY KEY,
                 revision TEXT NOT NULL,
@@ -110,8 +117,34 @@ def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
                 WHERE retry_key IS NOT NULL AND rejection IS NULL;
             CREATE INDEX IF NOT EXISTS room_command_intent
                 ON room_commands (actor, room_id, kind, intent);
-            COMMIT;
         """)
+        # The schema check and additive migration share the writer lock. Older
+        # writers name their columns, so their inserts may still have null state.
+        with db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(room_commands)")}
+            for column in ("state", "reason", "refusal_code"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE room_commands ADD COLUMN {column} TEXT")
+            db.execute("""
+                UPDATE room_commands SET state = CASE
+                    WHEN receipt IS NOT NULL THEN 'confirmed'
+                    WHEN rejection IS NOT NULL THEN 'refused'
+                    WHEN attempts > 0 THEN 'unknown'
+                    WHEN blocked THEN 'refused' ELSE 'never_sent' END,
+                    reason = COALESCE(reason, rejection)
+                WHERE state IS NULL
+            """)
+            # An older writer sets only the block bit. A previous temporary
+            # read failure is not evidence of why recovery ended.
+            db.execute("""
+                UPDATE room_commands SET reason = 'legacy_unclassified',
+                    state = CASE WHEN receipt IS NOT NULL THEN 'confirmed'
+                                 WHEN attempts > 0 THEN 'unknown' ELSE 'refused' END,
+                    request = NULL, attempts = attempts + (attempts > 0 AND receipt IS NULL)
+                WHERE blocked = 1 AND rejection IS NULL AND
+                    (reason IS NULL OR reason = 'unavailable'
+                     OR (reason = 'board_changed' AND request IS NULL AND receipt IS NULL))
+            """)
         yield RoomStore(db)
 
 
@@ -134,9 +167,20 @@ class RoomStore:
                 (scope.room_id, intent),
             )
         )
+        where = f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}"
+        if kind == "acknowledge_board" and retry_key is None:
+            # Only a closed unknown acknowledgement can give way to a fresh one.
+            where += " AND NOT (blocked = 1 AND attempts > 0 AND receipt IS NULL)"
+        return self._get_command(where, (scope.actor, kind, *selector[1]))
+
+    def reviewable_draft(
+        self, scope: CommandScope, kind: str, retry_key: str | None, intent: str
+    ) -> StoredCommand | None:
         return self._get_command(
-            f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}",
-            (scope.actor, kind, *selector[1]),
+            """actor = ? AND kind = ? AND retry_key IS ? AND blocked = 0
+               AND rejection IS NOT NULL AND request IS NOT NULL AND receipt IS NULL
+               AND (retry_key IS NOT NULL OR (room_id = ? AND intent = ?))""",
+            (scope.actor, kind, retry_key, scope.room_id, intent),
         )
 
     def pending_command(self, scope: CommandScope) -> StoredCommand | None:
@@ -157,24 +201,30 @@ class RoomStore:
         )
         return [(room_id, operation_id) for room_id, operation_id in rows]
 
+    def command_by_id(self, operation_id: str) -> StoredCommand | None:
+        return self._get_command("operation_id = ?", (operation_id,))
+
     def _get_command(self, where: str, params: tuple) -> StoredCommand | None:
         row = self._db.execute(
             f"""
             SELECT operation_id, room_id, generation, membership_id, intent,
-                request, attempts, blocked, receipt, request_fingerprint
+                request, attempts, blocked, receipt, request_fingerprint, state, COALESCE(reason, rejection), COALESCE(refusal_code, rejection)
             FROM room_commands WHERE {where}
             """,
             params,
         ).fetchone()
         if row is None:
             return None
-        operation_id, room_id, generation, membership_id, intent, request, attempts, blocked, receipt, fingerprint = row
+        operation_id, room_id, generation, membership_id, intent, request, attempts, blocked, receipt, fingerprint, state, reason, refusal = row
         if request is not None and sha256(request.encode()).hexdigest() != fingerprint:
             raise ValueError("Stored room command does not match its fingerprint")
         return StoredCommand(
             operation_id, room_id, generation, membership_id, intent,
             json.loads(request) if request is not None else None, attempts, bool(blocked),
             json.loads(receipt) if receipt is not None else None,
+            "confirmed" if receipt else "refused" if refusal or state == "refused" or (blocked and not attempts)
+            else "unknown" if attempts else "temporary" if state == "temporary" else "never_sent",
+            reason or ("legacy_unclassified" if blocked else None), refusal,
         )
 
     def stage_command(
@@ -188,6 +238,7 @@ class RoomStore:
         *,
         blocked: bool = False,
         dispatching: bool = False,
+        predecessor: str | None = None,
     ) -> StoredCommand | None:
         """Record a new command, with its first dispatch marker if ``dispatching``.
 
@@ -196,28 +247,39 @@ class RoomStore:
         request = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
         operation_id = body["operation_id"]
         with self._db:
+            # Recheck the exact draft under the same writer lock as the insert.
+            # Another process may have consumed or invalidated it during admission.
+            self._db.execute("BEGIN IMMEDIATE")
+            draft = self.reviewable_draft(scope, body["kind"], retry_key, intent)
+            if (draft.operation_id if draft else None) != predecessor:
+                return None
+            if draft and (draft.room_id != scope.room_id or draft.generation != generation
+                          or draft.membership_id != membership_id):
+                return None
             inserted = self._db.execute(
                 """
                 INSERT OR IGNORE INTO room_commands (
                     operation_id, actor, room_id, generation, membership_id, kind,
-                    retry_key, intent, request_fingerprint, request, blocked, attempts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    retry_key, intent, request_fingerprint, request, blocked, attempts, state, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     operation_id, scope.actor, scope.room_id, generation, membership_id,
                     body["kind"], retry_key, intent, sha256(request.encode()).hexdigest(),
                     None if blocked else request,
                     blocked, int(dispatching),
+                    "refused" if blocked else "unknown" if dispatching else "never_sent",
+                    "membership_changed" if blocked else None,
                 ),
             )
-            if inserted.rowcount == 1:
+            if inserted.rowcount == 1 and predecessor is not None:
                 self._db.execute(
                     """
                     UPDATE room_commands SET request = NULL
-                    WHERE actor = ? AND room_id = ? AND kind = ? AND intent = ?
+                    WHERE actor = ? AND room_id = ? AND kind = ? AND operation_id = ?
                         AND rejection IS NOT NULL AND request IS NOT NULL
                     """,
-                    (scope.actor, scope.room_id, body["kind"], intent),
+                    (scope.actor, scope.room_id, body["kind"], predecessor),
                 )
         if inserted.rowcount != 1:
             return None
@@ -231,7 +293,7 @@ class RoomStore:
         with self._db:
             updated = self._db.execute(
                 """
-                UPDATE room_commands SET attempts = 0, automatic_attempted = 0
+                UPDATE room_commands SET attempts = 0, automatic_attempted = 0, state = 'never_sent', reason = NULL
                 WHERE operation_id = ? AND attempts = 1 AND receipt IS NULL
                     AND rejection IS NULL AND blocked = 0
                 """,
@@ -239,17 +301,19 @@ class RoomStore:
             )
         return updated.rowcount == 1
 
-    def mark_command_dispatch(self, command: StoredCommand, *, automatic: bool = False) -> bool:
+    def mark_command_dispatch(self, command: StoredCommand, *, automatic: bool = False, recover: bool = False) -> bool:
         with self._db:
             updated = self._db.execute(
                 """
-                UPDATE room_commands SET attempts = attempts + 1,
+                UPDATE room_commands SET attempts = attempts + 1, state = 'unknown',
+                    reason = CASE WHEN blocked THEN reason END,
                     automatic_attempted = MAX(automatic_attempted, ?)
-                WHERE operation_id = ? AND attempts = ? AND blocked = 0
+                WHERE operation_id = ? AND attempts = ?
+                    AND (blocked = 0 OR (? AND reason = 'board_changed' AND request IS NOT NULL))
                     AND rejection IS NULL AND receipt IS NULL
                     AND (NOT ? OR automatic_attempted = 0)
                 """,
-                (automatic, command.operation_id, command.attempts, automatic),
+                (automatic, command.operation_id, command.attempts, recover and not automatic, automatic),
             )
         return updated.rowcount == 1
 
@@ -257,7 +321,9 @@ class RoomStore:
         with self._db:
             self._db.execute(
                 """
-                UPDATE room_commands SET receipt = ?, request = NULL
+                UPDATE room_commands SET receipt = ?, request = NULL, state = 'confirmed',
+                    blocked = CASE WHEN reason = 'board_changed' THEN 0 ELSE blocked END,
+                    reason = CASE WHEN reason != 'board_changed' THEN reason END
                 WHERE operation_id = ? AND attempts > 0
                     AND receipt IS NULL AND rejection IS NULL
                 """,
@@ -288,7 +354,7 @@ class RoomStore:
         return True
 
     def reject_command(
-        self, operation_id: str, code: str, *, attempt: int = 1, keep_draft: bool = False
+        self, operation_id: str, code: str, *, attempt: int = 1, keep_draft: bool = False, board_proof: bool = False, reason: str | None = None
     ) -> bool:
         """Record the Server's refusal of dispatch number ``attempt``, unless it is out of date.
 
@@ -298,49 +364,79 @@ class RoomStore:
         with self._db:
             updated = self._db.execute(
                 """
-                UPDATE room_commands SET rejection = ?,
-                    request = CASE WHEN ? THEN request ELSE NULL END
-                WHERE operation_id = ? AND attempts = ? AND receipt IS NULL
+                UPDATE room_commands SET state = 'refused', reason = ?, refusal_code = ?,
+                    blocked = (retry_key IS NOT NULL AND NOT ?),
+                    rejection = CASE WHEN retry_key IS NULL OR ? THEN ? END,
+                    request = CASE WHEN ? THEN request END
+                WHERE operation_id = ? AND attempts = ? AND receipt IS NULL AND rejection IS NULL
+                    AND (blocked = 0 OR (? AND reason = 'board_changed' AND request IS NOT NULL))
                 """,
-                (code, keep_draft, operation_id, attempt),
+                (reason or code, code, keep_draft, keep_draft, code, keep_draft,
+                 operation_id, attempt, board_proof),
             )
         return updated.rowcount == 1
 
-    def block_command(self, operation_id: str, *, redact: bool = False) -> None:
+    def defer_command(self, command: StoredCommand) -> None:
         with self._db:
-            self._db.execute(
-                """
-                UPDATE room_commands SET blocked = 1, request = CASE WHEN ? THEN NULL ELSE request END
-                WHERE operation_id = ?
-                """,
-                (redact, operation_id),
-            )
+            self._db.execute("""
+                UPDATE room_commands SET state = 'temporary', reason = 'unavailable'
+                WHERE operation_id = ? AND attempts = 0 AND blocked = 0
+                    AND receipt IS NULL AND rejection IS NULL
+            """, (command.operation_id,))
+
+    def board_changed(self, operation_id: str, *, attempt: int | None = None) -> None:
+        """Decide from the persisted claim, even if another Client won since the read."""
+        with self._db:
+            self._db.execute("""
+                UPDATE room_commands SET
+                    state = CASE WHEN attempts = 0 THEN 'refused' ELSE 'unknown' END,
+                    rejection = CASE WHEN attempts = 0 THEN 'board_ack_required' END,
+                    refusal_code = CASE WHEN attempts = 0 THEN 'board_ack_required' END,
+                    reason = CASE WHEN attempts = 0 THEN 'board_ack_required' ELSE 'board_changed' END,
+                    blocked = attempts > 0, attempts = attempts + (attempts > 0)
+                WHERE operation_id = ? AND receipt IS NULL AND rejection IS NULL
+                    AND blocked = 0 AND request IS NOT NULL AND (? IS NULL OR attempts = ?)
+            """, (operation_id, attempt, attempt))
+
+    def _block(self, where: str, params: tuple, reason: str, redact: bool) -> None:
+        # Advance an outstanding claim in the same write as the block. Even a
+        # pre-upgrade writer can no longer drop the key with a late rejection.
+        with self._db:
+            self._db.execute(f"""
+                UPDATE room_commands SET blocked = 1,
+                    attempts = attempts + (attempts > 0 AND receipt IS NULL AND rejection IS NULL),
+                    state = CASE WHEN receipt IS NOT NULL THEN 'confirmed'
+                                 WHEN rejection IS NOT NULL OR attempts = 0 THEN 'refused'
+                                 ELSE 'unknown' END,
+                    reason = ?, refusal_code = NULL,
+                    rejection = CASE WHEN request IS NOT NULL AND retry_key IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM room_commands AS owner
+                            WHERE owner.actor = room_commands.actor AND owner.kind = room_commands.kind
+                              AND owner.retry_key = room_commands.retry_key AND owner.rejection IS NULL)
+                        THEN NULL ELSE rejection END,
+                    request = CASE WHEN ? THEN NULL ELSE request END
+                WHERE ({where}) AND (blocked = 0 OR reason = 'board_changed')
+                    AND (rejection IS NULL OR request IS NOT NULL)
+            """, (reason, redact, *params))
+
+    def block_command(self, operation_id: str, *, redact: bool = False,
+                      reason: str = "access_lost", attempt: int | None = None) -> None:
+        self._block("operation_id = ? AND (? IS NULL OR (attempts = ? AND receipt IS NULL AND rejection IS NULL))",
+                    (operation_id, attempt, attempt), reason, redact)
 
     def invalidate_commands(
-        self,
-        server_profile: str,
-        account_id: str,
-        member_id: str,
-        *,
-        room_id: str | None = None,
-        membership_id: str | None = None,
-        keep_self_leave: bool = False,
+        self, server_profile: str, account_id: str, member_id: str, *,
+        room_id: str | None = None, membership_id: str | None = None,
+        keep_self_leave: bool = False, reason: str = "access_lost",
+        generation: str | None = None,
     ) -> None:
         scope = CommandScope(server_profile, account_id, member_id, room_id or "")
-        with self._db:
-            self._db.execute(
-                """
-                UPDATE room_commands SET request = NULL, blocked = 1
-                WHERE actor = ? AND (? IS NULL OR room_id = ?)
+        self._block("""actor = ? AND (? IS NULL OR room_id = ?)
                     AND (? IS NULL OR membership_id = ?)
-                    AND (NOT ? OR kind != 'leave_room')
-                    AND (request IS NOT NULL OR blocked = 0)
-                """,
-                (
-                    scope.actor, room_id, room_id, membership_id, membership_id,
-                    keep_self_leave,
-                ),
-            )
+                    AND (? IS NULL OR generation = ?)
+                    AND (NOT ? OR kind != 'leave_room')""",
+                    (scope.actor, room_id, room_id, membership_id, membership_id,
+                     generation, generation, keep_self_leave), reason, True)
 
     def begin(self, scope: RoomScope) -> str:
         key = _scope_key(scope)

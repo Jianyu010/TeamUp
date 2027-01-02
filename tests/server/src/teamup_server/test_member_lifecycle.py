@@ -29,6 +29,8 @@ from test_server_accounts import (
     token_from_login,
 )
 
+from tests._same_account import answered_no
+
 
 @pytest.fixture
 def lifecycle(tmp_path):
@@ -132,7 +134,7 @@ def test_retirement_discards_pending_delivery_and_preserves_history(lifecycle):
         json={"client_message_id": "reply", "text": "The previous member wrote this."},
     ).json()
     assert get(client, "sender", f"{room_path}/messages").json() == {
-        "messages": [old_mention, old_reply]
+        "messages": answered_no(old_mention, old_reply)
     }
     dm_id = post(client, "sender", "/dms", json={"member_id": member_id}).json()[
         "dm_id"
@@ -228,7 +230,7 @@ def test_retirement_discards_pending_delivery_and_preserves_history(lifecycle):
     assert send(client, room_path, "mention", target=member_id).json() == old_mention
     expected_reply = {**old_reply, "sender_retired": True}
     assert get(client, "sender", f"{room_path}/messages").json() == {
-        "messages": [old_mention, expected_reply]
+        "messages": answered_no(old_mention, expected_reply)
     }
     transcript = client.get(
         f"/v1/console/rooms/{room_id}/transcript", headers=auth(console)
@@ -253,7 +255,7 @@ def test_retirement_discards_pending_delivery_and_preserves_history(lifecycle):
         "not_found",
     )
     assert post(client, "sender", dm_path, json=dm_body).json() == dm_message
-    assert get(client, "sender", dm_path).json() == {"messages": [dm_message]}
+    assert get(client, "sender", dm_path).json() == {"messages": answered_no(dm_message)}
 
 
 def test_retired_identity_cannot_be_reenrolled_even_after_restart(lifecycle):
@@ -317,7 +319,7 @@ def test_leaving_a_room_ends_only_that_membership(lifecycle, policy):
         "members": [{**peer, "acked_board_version": 1, "leadership_role": "leader"}]
     }
     assert get(client, "sender", f"{departing}/messages").json() == {
-        "messages": [previous]
+        "messages": answered_no(previous)
     }
 
     join(client, "target", departing)
@@ -327,7 +329,7 @@ def test_leaving_a_room_ends_only_that_membership(lifecycle, policy):
         "board_read_required",
     )
     confirm(client, "target", departing)
-    expected = [previous] if policy == "retained" else []
+    expected = answered_no(previous) if policy == "retained" else []
     assert get(client, "target", f"{departing}/messages").json() == {
         "messages": expected
     }
@@ -354,7 +356,7 @@ def test_migration_preserves_bindings_and_room_messages(tmp_path, version):
     with api(db_path) as client:
         assert get(client, "sender", "/members/me").json() == sender
         assert get(client, "sender", f"{path}/messages").json() == {
-            "messages": [message]
+            "messages": answered_no(message)
         }
         with closing(sqlite3.connect(db_path)) as connection:
             assert connection.execute("PRAGMA user_version").fetchone()[0] == 20
@@ -442,7 +444,7 @@ def test_owner_departure_notice_is_durable_and_recipient_scoped(lifecycle):
         assert len(events) == 1
         notice = events[0]
         event_id = notice["event_id"]
-        assert notice == {"event_id": event_id, "kind": "room_left", "room_id": room_id}
+        assert notice == {"event_id": event_id, "kind": "room_left", "room_id": room_id, "same_account": False}
         ack = f"/inbox/{event_id}/ack"
         error(post(restarted, "sender", ack), 404, "not_found")
         assert post(restarted, "target", ack).status_code == 200
@@ -538,13 +540,13 @@ def test_retained_room_delivery_cannot_reuse_the_previous_membership(lifecycle):
         confirm(client, label, path)
     sent = send(client, path, "pending", target=target["member_id"]).json()
     delivery = get(client, "target", f"{path}/messages?delivery=true").json()
-    assert delivery["messages"] == [sent]
+    assert delivery["messages"] == answered_no(sent)
     assert delivery["delivery_board"]["version"] == 1
     assert delivery["delivery_board"]["room_id"] == path.rsplit("/", 1)[-1]
     post(client, "target", f"{path}/leave")
     join(client, "target", path)
     confirm(client, "target", path)
-    assert get(client, "target", f"{path}/messages").json()["messages"] == [sent]
+    assert get(client, "target", f"{path}/messages").json()["messages"] == answered_no(sent)
     assert (
         get(client, "target", f"{path}/messages?delivery=true").json()["messages"] == []
     )

@@ -40,6 +40,7 @@ def test_concurrent_arrival_board_ack_and_control_boundaries(team):
         "recipient_membership_id": get(
             team, "sender", "/rooms?include_membership=true"
         ).json()["rooms"][0]["membership_id"],
+        "same_account": False,
     }
     assert get(team, "sender", "/inbox").json()["events"] == []
     error(post(team, "target", f"/inbox/{event_id}/ack"), 404, "not_found")

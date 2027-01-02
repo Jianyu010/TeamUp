@@ -83,7 +83,7 @@ class FakeGitHub(gate.GitHub):
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.checks
 
-    def review_runs(self, sha: str) -> list[dict[str, Any]]:
+    def review_runs(self, *_wanted: Any) -> list[dict[str, Any]]:
         return self.reviews
 
 
@@ -123,6 +123,17 @@ def test_gate_labels_cover_the_required_checks() -> None:
     assert set(labels.GATE_LABELS) == set(gate.load_policy()["required_checks"])
     for label in [*labels.GATE_LABELS.values(), labels.REVIEW_LABEL]:
         assert label in MANIFEST
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
+def test_the_local_errors_part_of_the_linux_worker_tests_has_a_label_of_its_own(conclusion: str) -> None:
+    check = {
+        "id": 1, "name": "3 · Linux ST · Workers · Local Errors", "status": "completed", "conclusion": conclusion,
+        "started_at": "2026-01-01T00:00:00Z", "workflow": "pr.yml", "workflow_run_id": 1,
+    }
+    assert check["name"] in gate.load_policy()["required_checks"]
+    assert labels.gate_failures([check], []) == {"gate/linux-st-workers-local-errors-failed"}
+    assert labels.gate_failures([check | {"conclusion": "success"}], []) == set()
 
 
 # Jobs of pr.yml that are not required on purpose, by name, each with its reason. None today.
@@ -341,6 +352,63 @@ def test_label_pr_counts_any_issue_reference_but_not_a_pr() -> None:
     gh.prs = {12}
     labels.label_pr(gh, {**pull, "labels": []})
     assert labels.NO_ISSUE in gh.names
+
+
+def _review_run(number: int, conclusion: str, started: str, sha: str = "a" * 40) -> dict[str, Any]:
+    return {
+        "display_title": f"OpenCode review of #{number} at {sha}",
+        "status": "completed",
+        "conclusion": conclusion,
+        "run_started_at": started,
+    }
+
+
+EARLIER, LATER = "2026-10-20T03:00:00Z", "2026-10-20T04:10:00Z"
+
+
+@pytest.mark.parametrize("labeled", [False, True], ids=["unlabeled", "labeled"])
+@pytest.mark.parametrize(
+    ("runs", "failed"),
+    [
+        pytest.param([_review_run(7, "failure", LATER)], False, id="only-the-other-failed"),
+        pytest.param([_review_run(97, "failure", LATER)], False, id="only-97-failed"),
+        pytest.param(
+            [_review_run(7, "failure", LATER), _review_run(9, "success", EARLIER)],
+            False,
+            id="the-other-failed-after-its-own-success",
+        ),
+        pytest.param([_review_run(9, "failure", LATER)], True, id="its-own-failed"),
+        pytest.param(
+            [_review_run(7, "success", LATER), _review_run(9, "failure", EARLIER)],
+            True,
+            id="the-other-passed-after-its-own-failure",
+        ),
+        pytest.param([_review_run(9, "failure", LATER, "b" * 40)], False, id="older-commit"),
+    ],
+)
+def test_only_its_own_failed_review_labels_a_pr(
+    runs: list[dict[str, Any]], failed: bool, labeled: bool
+) -> None:
+    """#1027: #7 and #97 have the same head as #9. Runs are read as from GitHub."""
+
+    class Runs(FakeGitHub):
+        review_runs = gate.GitHub.review_runs
+
+        def pages(
+            self, path: str, key: str | None = None, limit: int = 30
+        ) -> list[dict[str, Any]]:
+            return runs if key == "workflow_runs" else super().pages(path, key, limit)
+
+    before = [labels.REVIEW_LABEL] if labeled else []
+    gh = Runs(before, linked={12: []})
+    pull = {
+        "number": 9,
+        "head": {"sha": "a" * 40},
+        "labels": [{"name": n} for n in before],
+        "title": "x (#12)",
+    }
+    labels.label_pr(gh, pull)
+    assert gh.names == ([labels.REVIEW_LABEL] if failed else [])
 
 
 def test_gate_failures_follow_required_checks_and_the_latest_review() -> None:

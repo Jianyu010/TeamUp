@@ -22,7 +22,7 @@ bundle_dir="$dsh_home/teamup-wake-bundles"
 mkdir -p "$bundle_dir"
 npm pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination "$bundle_dir"
 dsh="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.3.tgz"
+"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.4.tgz"
 ```
 
 ### Windows PowerShell
@@ -33,7 +33,7 @@ $bundleDir = Join-Path $dshHome 'teamup-wake-bundles'
 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 npm.cmd pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination $bundleDir
 $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd'
-& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.3.tgz')
+& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.4.tgz')
 ```
 
 ## 填写插件的连接
@@ -52,7 +52,7 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
       TEAMUP_BINDING_KEY: <the binding key of this TeamUp installation>
 ```
 
-- `command` 可以省略。省略时插件从 `PATH` 启动 `teamup-mcp`。填写时，请填写你的 TeamUp Client 安装里的 `teamup-mcp`；在 Windows 上请填写那里的路径。插件会自己加上 `--identity-source dsh`，不需要你传。
+- `command` 可以省略，插件默认从 `PATH` 启动 `teamup-mcp`。如需指定路径，请使用 TeamUp Client 安装目录中的 `teamup-mcp`。在 Windows 上，请将 `command` 直接指向 `teamup-mcp.exe`，因为通过 `cmd.exe` 等程序启动时，这些程序可能先退出，留下仍在运行的子进程。插件会自动添加 `--identity-source dsh`。
 - 如果 `teamup-mcp` 无法启动，该聊天就没有 TeamUp 工具，插件日志会说明原因，会到达共享条目的调用仍然会被拒绝。
 - 插件启动的是 `teamup-mcp --identity-source dsh`。如果你的 TeamUp Client 的 `teamup-mcp` 不认识这个选项，它会拒绝启动，请更新 Client。此时该聊天没有 TeamUp 工具，插件日志会说明连接 `teamup-mcp` 失败。
 - `TEAMUP_SOCKET` 是 Client 配置里的 `socket_path`，`TEAMUP_BINDING_KEY` 是同一文件里 `installs` 下该安装的 `binding_key`。两个文件都是私密的。不要把密钥粘贴到聊天、issue 或日志里。

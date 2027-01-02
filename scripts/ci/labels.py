@@ -19,7 +19,13 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from scripts.ci.gate import GitHub, latest_runs, load_policy, referenced_numbers
+from scripts.ci.gate import (
+    GitHub,
+    latest_runs,
+    load_policy,
+    referenced_numbers,
+    review_runs_for,
+)
 
 MANIFEST = Path(__file__).resolve().parents[2] / "docs" / "ci" / "labeling.md"
 MANIFEST_HEADING = "## Label inventory"
@@ -45,19 +51,27 @@ GATE_LABELS = {
     "2 · Architecture": "gate/architecture-failed",
     "3 · Linux UT · Server": "gate/linux-ut-server-failed",
     "3 · Linux UT · Client": "gate/linux-ut-client-failed",
+    "3 · Linux UT · Operations": "gate/linux-ut-operations-failed",
     "3 · Linux UT": "gate/linux-ut-failed",
     "3 · Linux Coverage": "gate/linux-coverage-failed",
     "3 · Linux ST": "gate/linux-st-failed",
+    "3 · Linux ST · Identity": "gate/linux-st-identity-failed",
     "3 · Linux ST · Workers": "gate/linux-st-workers-failed",
+    "3 · Linux ST · Workers · Mentions": "gate/linux-st-workers-mentions-failed",
+    "3 · Linux ST · Workers · Recovery": "gate/linux-st-workers-recovery-failed",
+    "3 · Linux ST · Workers · Local Errors": "gate/linux-st-workers-local-errors-failed",
+    "3 · Linux ST · Workers · Lifecycle": "gate/linux-st-workers-lifecycle-failed",
     "3 · Linux ST · Console": "gate/linux-st-console-failed",
     "3 · Linux ST · 跨组件": "gate/linux-st-cross-failed",
     "3 · Contract": "gate/contract-failed",
     "3 · Install": "gate/install-failed",
     "3 · Windows UT · Server Members": "gate/windows-ut-server-members-failed",
     "3 · Windows UT · Server": "gate/windows-ut-server-failed",
+    "3 · Windows UT · Server Core": "gate/windows-ut-server-core-failed",
     "3 · Windows UT · Client": "gate/windows-ut-client-failed",
     "3 · Windows UT": "gate/windows-ut-failed",
     "3 · Windows ST": "gate/windows-st-failed",
+    "3 · Windows ST · Identity": "gate/windows-st-identity-failed",
     "3 · Windows ST · Console": "gate/windows-st-console-failed",
     "3 · Windows ST · 跨组件": "gate/windows-st-cross-failed",
     "3 · Windows Contract": "gate/windows-contract-failed",
@@ -322,7 +336,7 @@ def label_pr(gh: GitHub, pull: dict[str, Any]) -> str:
         if isinstance(issue, dict) and "pull_request" not in issue:
             issues.append(n)
             types += [x for x in _names(issue) if x.startswith("type/")]
-    failing = gate_failures(gh.check_runs(sha), gh.review_runs(sha))
+    failing = gate_failures(gh.check_runs(sha), review_runs_for(gh, number, sha))
     # A reference that could not be read may be the link: leave `pr/no-issue` as it is this run.
     linked = bool(issues) or (unread and NO_ISSUE not in names)
     add, remove = plan_pr(names, failing, types, linked)

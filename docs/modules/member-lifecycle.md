@@ -2,6 +2,8 @@
 
 The [room synchronization extension](room-sync.md#command-and-session-contract) defines expected actor and Server generation checks for durable commands.
 
+How the Server records the way a member came in is specified in [How a member came in](member-origin.md).
+
 Collaboration owns member availability, room membership, retained history and the departure event. Gateway exposes those operations to Client. The Client coordinator owns the local binding, its retired entry and delivery to the bound harness. MCP derives the actor from the current binding. The loopback console uses the existing launch credential and exact origin for writes.
 
 ## Room departure

@@ -9,6 +9,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -285,11 +286,11 @@ class DshQueueDriver:
             permitted=permitted, refusals=self._refusals,
         )
 
-    async def _queue_request(
+    async def _queue_exchange(
         self, address: str, marker: str, action: str, *,
         item_id: str | None = None, text: str | None = None,
         permitted: Callable[[], bool] | None = None,
-    ) -> WakeObservation:
+    ) -> WakeObservation | dict[str, Any]:
         if DSH_SESSION.fullmatch(address) is None or (
             item_id is not None and (not isinstance(item_id, str) or not _ITEM_ID.fullmatch(item_id))
         ):
@@ -342,6 +343,18 @@ class DshQueueDriver:
             return WakeObservation("unknown")
         self._refusals.forget(address)
 
+        return receipt
+
+    async def _queue_request(
+        self, address: str, marker: str, action: str, *,
+        item_id: str | None = None, text: str | None = None,
+        permitted: Callable[[], bool] | None = None,
+    ) -> WakeObservation:
+        receipt = await self._queue_exchange(
+            address, marker, action, item_id=item_id, text=text, permitted=permitted,
+        )
+        if isinstance(receipt, WakeObservation):
+            return receipt
         status = receipt["status"]
         if status not in _QUEUE_RECEIPTS[action]:
             return WakeObservation("unknown")
@@ -400,6 +413,30 @@ class DshQueueDriver:
         ):
             return "updated"
         return "unknown"
+
+    async def _inspect(self, address: str, marker: str) -> tuple[str, str]:
+        receipt = await self._queue_exchange(address, marker, "inspect")
+        if isinstance(receipt, dict) and receipt["status"] == "inspected":
+            queue, turn = receipt.get("queue"), receipt.get("turn")
+            if queue in ("empty", "pending", "unknown") and turn in ("idle", "active", "unknown"):
+                return queue, turn
+        return "unknown", "unknown"
+
+    async def inspect_queue(self, address: str) -> Literal["empty", "pending", "unknown"]:
+        queue, _ = await self._inspect(address, "queue-inspection")
+        if queue == "empty":
+            return "empty"
+        return "pending" if queue == "pending" else "unknown"
+
+    async def inspect_turn(
+        self, address: str, marker: str, submission_id: str | None,
+    ) -> Literal["active", "not_found", "unknown"]:
+        # Owner release only. Recheck the queue in the same sample as the turn.
+        # An idle session establishes no active turn, never a particular input's end.
+        queue, turn = await self._inspect(address, marker)
+        if turn == "active":
+            return "active"
+        return "not_found" if queue == "empty" and turn == "idle" else "unknown"
 
     async def inspect_batch(
         self, address: str, marker: str, submission_id: str | None, *, retract: bool = False,

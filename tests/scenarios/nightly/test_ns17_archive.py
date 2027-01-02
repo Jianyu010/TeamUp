@@ -11,6 +11,7 @@ from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
 from tests._running_time import server_ran_until
+from tests._same_account import answered_no
 
 
 @pytest.fixture
@@ -161,7 +162,7 @@ def test_archived_reads_and_pagination(archive_api):
         **board,
         "can_edit": False,
     }
-    assert api.history(creator, room) == [chat]
+    assert api.history(creator, room) == answered_no(chat)
     [match] = api.call(
         "GET", f"{path}/search", creator.token, params={"q": "Find this"}
     )["matches"]
@@ -296,6 +297,6 @@ def test_archive_inactivity_at_exact_deadline(ws):
             archives = await swept({empty, active})
             assert datetime.fromisoformat(archives[active]["archived_at"]) == now
             assert await call("POST", f"/v1/rooms/{active}/archive") == archives[active]
-            assert (await call("GET", chat_url))["messages"] == [original]
+            assert (await call("GET", chat_url))["messages"] == answered_no(original)
 
     asyncio.run(asyncio.wait_for(run(), allow(25)))

@@ -49,7 +49,12 @@ from ._room_control_notices import (
 )
 from ._upstream import unavailable
 from ._wake_batch import MAX_MENTIONS, BatchBuilder, WakeBatch, WakeMention
-from ._wake_prompt import displaced_prompt, dm_prompt, wake_prompt
+from ._wake_prompt import (
+    displaced_prompt,
+    dm_prompt,
+    reconciliation_prompt,
+    wake_prompt,
+)
 from .ipc import ClientError
 from .wake_driver import (
     BatchWakeDriver,
@@ -68,6 +73,8 @@ if TYPE_CHECKING:
 
 ONE_SHOT_COALESCE_SECONDS = 1.25
 LOOKUP_TIMEOUT = 2
+CAPABILITY_TIMEOUT = 2
+DEFAULT_PRESENCE_INTERVAL = 15
 ROOM_NAME_RETRY_DELAY = 5
 IN_FLIGHT_POLL_SECONDS = 0.5
 WAKE_UNCONFIRMED_SECONDS = 60
@@ -137,6 +144,38 @@ def _observed_revision(slot: DispatchSlot, observation: WakeObservation) -> str 
     return "candidate" if initial_write or slot.candidate_writing else None
 
 
+def _valid_capabilities(caps: object) -> bool:
+    if not isinstance(caps, dict):
+        return False
+    flags = ("reachability_held", "wake_settlement")
+    if any(key in caps and not isinstance(caps[key], bool) for key in flags):
+        return False
+    # A complete legacy envelope can omit both optional flags. A response
+    # containing only the explicit wake flags also answers the question.
+    if "version" in caps or "server_generation" in caps:
+        return is_integer(caps.get("version"), 1, 1) and is_string(caps.get("server_generation"), 1024)
+    return any(key in caps for key in flags)
+
+
+@dataclass
+class _WakeSupport:
+    """One answer for both extensions, scoped to a binding on one connection."""
+
+    target: WakeTarget
+    known: bool = False
+    held: bool = False
+    settlement: bool = False
+    verified: bool = False
+    reading: bool = False
+    retry_at: float = 0.0
+
+    def matches(self, current: WakeTarget | None) -> bool:
+        old = self.target
+        return (current is not None and old.scope == current.scope
+                and old.revision == current.revision and old.binding_epoch == current.binding_epoch
+                and old.member_id == current.member_id and old.member_token == current.member_token)
+
+
 class DeliveryManager:
     """Authoritative Client owner of notice queues, in-flight wake tracking, and dispatch."""
 
@@ -168,6 +207,10 @@ class DeliveryManager:
         self._held_scopes: dict[str, int] = {}
         self._hold_until: dict[str, float] = {}
         self._synced_epochs: dict[str, int] = {}
+        self.capability_retry_interval: float = DEFAULT_PRESENCE_INTERVAL
+        self._support: dict[tuple[str, str], _WakeSupport] = {}
+        self._sending_notices: set[tuple[str, int]] = set()
+        self._connecting: dict[tuple[str, str], asyncio.Event] = {}
         self._requeue_keys: dict[str, tuple] = {}
         self._sync_generation: dict[str, object] = {}
         self._page_handling: dict[str, _ConcurrentHandling] = {}
@@ -182,9 +225,9 @@ class DeliveryManager:
         self._queue_evidence: dict[DispatchKey, tuple[DispatchSlot, str]] = {}
         self._handling_failures: dict[DispatchKey, DispatchSlot] = {}
         self._batch_checks: dict[DispatchKey, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
-        # The match, first and latest observation of a turn that took an earlier revision.
-        self._earlier_matches: dict[
-            DispatchKey, tuple[tuple[str, int, str, str | None], float, float]
+        # The match, first and latest observation of a failed turn or earlier revision.
+        self._terminal_matches: dict[
+            DispatchKey, tuple[tuple[str, int, str, str | None, str | None], float, float]
         ] = {}
         self._sync_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._background_tasks: set[asyncio.Task] = set()
@@ -216,6 +259,9 @@ class DeliveryManager:
         for key, (_, review) in tuple(self._release_reviews.items()):
             if review.target.scope == scope:
                 self._release_reviews.pop(key)
+        support = self._support.get(identity)
+        if support and (support.target.scope, support.target.binding_epoch) == (scope, epoch):
+            self._support.pop(identity)
         self._scope_owners.pop(scope, None)
         self._held_scopes.pop(scope, None)
         self._hold_until.pop(scope, None)
@@ -240,6 +286,8 @@ class DeliveryManager:
                 self.forget_session(transition.identity, scope, epoch)
             elif transition.kind in ("hold", "verified"):
                 self._remember_owner(scope, transition.identity, epoch)
+        if transition.kind in ("hold", "released", "displaced") and transition.previous_lease:
+            self._terminal_matches.pop(transition.previous_lease.dispatch_key, None)
         if transition.kind == "hold":
             if transition.previous_lease is not None:
                 self._release_reviews.pop(transition.previous_lease.dispatch_key, None)
@@ -378,7 +426,7 @@ class DeliveryManager:
         )
         dispatch_key = lease.dispatch_key
         self._batch_checks.pop(dispatch_key, None)
-        self._earlier_matches.pop(dispatch_key, None)
+        self._terminal_matches.pop(dispatch_key, None)
         if observation.status == "retracted":
             self._notices.clear_dispatch_slot(dispatch_key, slot, "waiting")
         elif observation.status == "completed":
@@ -625,7 +673,129 @@ class DeliveryManager:
         session.harness_changed.set()
         return True
 
+    def has_queue_driver(self) -> bool:
+        # A harness can identify itself after the inbox stream has opened.
+        return any(getattr(driver, "delivery_mode", None) == "queue" for driver in self._drivers.values())
+
+    def connecting(self, session: DeliverySession) -> asyncio.Event:
+        self._support.pop(session.identity, None)
+        previous = self._connecting.get(session.identity)
+        ready = self._connecting[session.identity] = asyncio.Event()
+        if previous is not None:
+            previous.set()  # Wake old waiters so they can follow the replacement.
+        return ready
+
+    def disconnected(self, session: DeliverySession, connection: asyncio.Event | None = None) -> None:
+        # A cancelled watcher may finish after its replacement has started.
+        if connection is not None and self._connecting.get(session.identity) is not connection:
+            return
+        self._support.pop(session.identity, None)
+        if waiting := self._connecting.pop(session.identity, None):
+            waiting.set()
+
+    def _support_for(self, target: WakeTarget) -> _WakeSupport:
+        support = self._support.get(target.identity)
+        if support is None or not support.matches(target):
+            support = self._support[target.identity] = _WakeSupport(target)
+        return support
+
+    def _current_support(self, support: _WakeSupport) -> bool:
+        identity = support.target.identity
+        return self._support.get(identity) is support and support.matches(self._bindings.wake_target(identity))
+
+    async def _read_support(self, support: _WakeSupport) -> None:
+        if support.known or support.reading or self._monotonic() < support.retry_at:
+            return
+        target = support.target
+        support.reading = True
+        try:
+            self._bindings.require_session_binding(target.identity, target.revision)
+            try:
+                async with asyncio.timeout(CAPABILITY_TIMEOUT):
+                    caps = await self._upstream.request("GET", "/sync/capabilities", target.member_token)
+            except ClientError as exc:
+                if exc.code != "not_found":
+                    return
+                caps = {}
+            else:
+                if not _valid_capabilities(caps):
+                    return
+            self._bindings.require_session_binding(target.identity, target.revision)
+            if not self._current_support(support):
+                return
+            support.held = caps.get("reachability_held") is True
+            support.settlement = caps.get("wake_settlement") is True
+            support.known = True
+        except (ClientError, OSError):
+            return
+        finally:
+            support.reading = False
+            if not support.known:
+                support.retry_at = self._monotonic() + self.capability_retry_interval
+
+    async def negotiate(self, session: DeliverySession, ready: asyncio.Event, epoch: int | None) -> None:
+        """Only the first attempt gates the initial inbox handout."""
+        try:
+            if not self.has_queue_driver():
+                return
+            target = self._bindings.wake_target(session.identity)
+            if target is None or self._connecting.get(session.identity) is not ready:
+                return
+            support = self._support_for(target)
+            support.verified = is_integer(epoch, 1) and epoch == target.binding_epoch
+            while self._current_support(support):
+                await self._read_support(support)
+                ready.set()
+                if support.known or not self._current_support(support):
+                    return
+                await asyncio.sleep(max(0, support.retry_at - self._monotonic()))
+        finally:
+            ready.set()
+
+    def supports_held(self, session: DeliverySession) -> bool:
+        support = self._support.get(session.identity)
+        return bool(support and support.held and support.matches(self._bindings.wake_target(session.identity)))
+
+    async def ensure_held(self, session: DeliverySession) -> None:
+        # A standalone presence publisher may have no stream to negotiate for it.
+        if session.identity not in self._connecting and self.has_queue_driver():
+            target = self._bindings.wake_target(session.identity)
+            if target is not None:
+                await self._read_support(self._support_for(target))
+
+    async def _ensure_settlement(self, session: DeliverySession, target: WakeTarget, profile=None) -> None:
+        if session.identity in self._connecting or not self.has_queue_driver():
+            return
+        support = self._support_for(target)
+        if support.reading or self._monotonic() < support.retry_at:
+            return
+        if support.known and (support.verified or not support.settlement):
+            return
+        if profile is None:
+            profile = await self._bindings.verify_session_member(session.identity)
+        if (profile.get("wake_settlement") is not True or profile.get("binding_epoch") != target.binding_epoch
+                or not self._current_support(support)):
+            return
+        support.verified = True
+        await self._read_support(support)
+
+    def _supports_settlement(self, target: WakeTarget) -> bool:
+        support = self._support.get(target.identity)
+        return bool(support and support.matches(target) and support.verified and support.settlement)
+
+    def inbox_options(self, session: DeliverySession) -> dict[str, str]:
+        target = self._target(session)
+        if target.member_id and self._supports_settlement(target):
+            kind = target.lease.kind if target.lease else target.session_kind
+            driver = self._drivers.get(kind) if kind else None
+            if getattr(driver, "delivery_mode", None) == "queue":
+                return {"wake_settlement": "true"}
+        return {}
+
     async def sync_notifications(self, session: DeliverySession) -> None:
+        # The first handout must not race the negotiation of reservation support.
+        while (connecting := self._connecting.get(session.identity)) is not None and not connecting.is_set():
+            await connecting.wait()
         # An initial binding uses the ordinary inbox. At every later epoch the
         # Server is the only source for which old, acknowledged pings still need work.
         target = self._target(session)
@@ -635,6 +805,10 @@ class DeliveryManager:
         async with self._sync_locks.setdefault(scope, asyncio.Lock()):
             if self._synced_epochs.get(scope) == epoch:
                 return
+            await self._ensure_settlement(session, target)
+            first = self._notices.first_recovery(scope, epoch)
+            # Only this scan's decisions can be committed with its final page.
+            provisional: dict[int, str | None] = {}
             token, revision = target.member_token, target.revision
             generation = self._sync_generation.setdefault(scope, object())
             after, limit = 0, 100
@@ -652,6 +826,7 @@ class DeliveryManager:
                             "limit": limit,
                             "kinds": "mention",
                             "unprocessed": "true",
+                            **self.inbox_options(session),
                         },
                     )
                 finally:
@@ -688,12 +863,18 @@ class DeliveryManager:
                     }
                     text = message.get("text")
                     preview = clean(text, PREVIEW_LIMIT) if BOARD_TEXT(text) else ""
+                    mark = event.get("wake_taken")
+                    decision = "taken" if mark is True else None if mark is False else "unknown"
+                    if first:
+                        provisional[after] = decision
                     arrived, dispatch_changed = self._notices.recover_mention(
                         scope,
                         notice,
                         preview,
                         epoch,
                         event.get("wake_ambiguous") is True,
+                        recovery=decision,
+                        provisional=first,
                         wake_allowed=self._bindings.wake_allowed(
                             session.identity, notice
                         ),
@@ -704,8 +885,13 @@ class DeliveryManager:
                     if dispatch_changed:
                         session.harness_changed.set()
                 if len(events) < limit:
-                    if self._sync_generation.get(scope) is generation:
-                        self._synced_epochs[scope] = epoch
+                    if self._sync_generation.get(scope) is not generation:
+                        raise unavailable()
+                    if first:
+                        self._notices.finish_recovery(scope, epoch, provisional)
+                        if provisional:
+                            session.harness_changed.set()
+                    self._synced_epochs[scope] = epoch
                     return
 
     def remember_room(self, scope: str, room: dict) -> None:
@@ -897,19 +1083,20 @@ class DeliveryManager:
         assert target.lease is not None
         key = target.lease.dispatch_key
         handled = []
-        try:
-            for event in review.slot.possible_mentions():
-                self._check_release(review)
+        for event in review.slot.possible_mentions():
+            # Local expiry or withdrawal says nothing about Server completion.
+            self._check_release(review)
+            try:
                 result = await self._upstream.request(
                     "GET", f"/inbox/{event}/completion", target.member_token
                 )
                 if (not isinstance(result, dict) or type(result.get("event_id")) is not int
                         or result["event_id"] != event or type(result.get("handled")) is not bool):
                     raise unavailable()
-                handled.append(result["handled"])
-        except (ClientError, OSError):
-            self._handling_failures[key] = review.slot
-            raise
+            except (ClientError, OSError):
+                self._handling_failures[key] = review.slot
+                raise
+            handled.append(result["handled"])
         self._check_release(review)
         self._handling_failures.pop(key, None)
         return tuple(handled)
@@ -918,7 +1105,7 @@ class DeliveryManager:
         target = self._target(session)
         lease = target.lease
         blocked = {"state": "blocked", "eligible": False}
-        if lease is None or lease.kind != "codex" or not target.member_id:
+        if lease is None or lease.kind not in ("codex", "dsh") or not target.member_id:
             return blocked
         key = lease.dispatch_key
         async with self._dispatch_locks.setdefault(key, asyncio.Lock()):
@@ -933,7 +1120,7 @@ class DeliveryManager:
             review = _ReleaseReview(owner, target, slot, self._monotonic() + 120, self._release_generation)
             queue = await self._release_queue(review)
             if queue is None:
-                return blocked
+                return {**blocked, "reason": "turn_uncertain"} if lease.kind == "dsh" else blocked
             if queue != "empty":
                 return {**blocked, "queue": queue}
             events = slot.possible_mentions()
@@ -958,7 +1145,7 @@ class DeliveryManager:
         target = self._target(session)
         lease = target.lease
         blocked = {"state": "blocked", "released": False}
-        if lease is None or lease.kind != "codex":
+        if lease is None or lease.kind not in ("codex", "dsh"):
             return blocked
         key = lease.dispatch_key
         async with self._dispatch_locks.setdefault(key, asyncio.Lock()):
@@ -972,8 +1159,9 @@ class DeliveryManager:
                 return blocked
             if await self._release_receipts(review) != review.handled:
                 return blocked
-            if await self._release_queue(review) != "empty":
-                return blocked
+            queue = await self._release_queue(review)
+            if queue != "empty":
+                return blocked if queue is None else {**blocked, "queue": queue}
             record = self._notices.begin_owner_release(owner, slot, self._clock())
             for event, done in zip(slot.possible_mentions(), review.handled, strict=True):
                 self._check_release(review)
@@ -988,8 +1176,9 @@ class DeliveryManager:
             if not all(await self._release_receipts(review)):
                 self._handling_failures[key] = slot
                 return blocked
-            if await self._inspect_queue(lease, slot) != "empty":
-                return blocked
+            queue = await self._release_queue(review)
+            if queue != "empty":
+                return blocked if queue is None else {**blocked, "queue": queue}
             self._check_release(review)
             if not self._notices.commit_owner_release(key, slot, record):
                 return blocked
@@ -1002,7 +1191,7 @@ class DeliveryManager:
     async def _maintain_disconnected_slot(self, target: WakeTarget) -> bool:
         """Resume committed cleanup or refresh diagnostics, without dispatch or retraction."""
         lease = target.lease
-        if target.wake_connected or lease is None or lease.kind != "codex":
+        if target.wake_connected or lease is None or lease.kind not in ("codex", "dsh"):
             return False
         key = lease.dispatch_key
         async with self._dispatch_locks.setdefault(key, asyncio.Lock()):
@@ -1054,16 +1243,19 @@ class DeliveryManager:
             reason = "handling_pending"
         else:
             reason = "turn_uncertain"
-        return {"reason": reason, "action": _WAKE_ACTIONS[reason] + ("" if release_enabled else _RELEASE_OFF)}
+        action = _WAKE_ACTIONS[reason]
+        if target.lease.kind == "dsh":
+            action = action.replace("Codex", "DSH")
+        return {"reason": reason, "action": action + ("" if release_enabled else _RELEASE_OFF)}
 
     def wake_delivery(
         self, identity: tuple[str, str], readiness: dict | None = None, *, release_enabled: bool = False,
     ) -> dict | None:
-        """Read the current Codex slot without reconciling or changing its fence."""
+        """Read the current tracked slot without reconciling or changing its fence."""
         target = self._bindings.wake_target(identity)
         if (
             target is None or target.member_id is None or target.lease is None
-            or target.lease.kind != "codex"
+            or target.lease.kind not in ("codex", "dsh")
         ):
             return None
         slot = self._notices.dispatch_slot(target.lease.dispatch_key)
@@ -1071,6 +1263,13 @@ class DeliveryManager:
             # A slot left by an earlier binding still blocks this physical thread.
             slot is None or slot.phase in ("submitted", "failed", "waiting")
         ):
+            if ((target.scope, target.binding_epoch) in self._sending_notices
+                    or self._notices.has_reconciliations(target.scope, target.binding_epoch)):
+                return {
+                    "state": "reconciling", "unconfirmed": False, "poll": None,
+                    "action": "Reconciliation notices are pending. Check the room, receipts and work in "
+                              "progress before repeating any action. Later mentions can still arrive.",
+                }
             return {"state": "idle", "unconfirmed": False, "poll": None}
 
         diagnosis = self._wake_diagnosis(target, slot, release_enabled)
@@ -1085,7 +1284,7 @@ class DeliveryManager:
         # reader applies that filter only during the separate readiness fallback.
         if (
             overdue and since is not None and now < since + DELIVERY_POLL_WINDOW
-            and readiness is not None and readiness["state"] == "ready"
+            and readiness is not None and readiness["state"] in ("ready", "held")
             and readiness["rooms"] is None and readiness["poll"] is None
             and target.wake_connected
         ):
@@ -1119,6 +1318,7 @@ class DeliveryManager:
     async def _wake_attempt(
         self, target: WakeTarget, slot: DispatchSlot, action: str
     ) -> None:
+        taken = self._notices.taken_events(slot) if action == "settle" and self._supports_settlement(target) else None
         receipt = await self._upstream.request(
             "POST",
             f"/inbox/{slot.event_id}/wake-attempt",
@@ -1126,6 +1326,7 @@ class DeliveryManager:
             body={
                 "binding_epoch": target.binding_epoch,
                 "attempt": slot.attempt,
+                **({"taken_event_ids": taken} if taken is not None else {}),
                 "action": action,
             },
         )
@@ -1142,6 +1343,12 @@ class DeliveryManager:
         if action == "reserve":
             assert slot.candidate is not None
             body["event_ids"] = list(slot.candidate[0])
+        elif self._supports_settlement(target):
+            taken = self._notices.taken_events(slot)
+            if taken is not None:
+                body["taken_event_ids"] = taken
+            elif slot.phase == "waiting":
+                body["taken_event_ids"] = []
         receipt = await self._upstream.request(
             "POST", "/inbox/wake-batch", target.member_token, body=body
         )
@@ -1157,60 +1364,69 @@ class DeliveryManager:
             return
         if (slot.scope, slot.epoch) == (target.scope, target.binding_epoch):
             try:
-                await self._wake_batch_attempt(target, slot, "finish")
+                await self._wake_batch_attempt(target, slot._replace(phase=state), "finish")
             except ClientError as exc:
+                if exc.code == "binding_changed" and state == "submitted":
+                    # This epoch can no longer settle. Never replay the known input.
+                    self._notices.clear_dispatch_slot(dispatch_key, slot, state)
+                    raise
                 if exc.code != "not_found":
                     raise
                 # An older Server restored from before the feature has no batch to finish.
         self._batch_checks.pop(dispatch_key, None)
-        self._earlier_matches.pop(dispatch_key, None)
+        self._terminal_matches.pop(dispatch_key, None)
         self._notices.clear_dispatch_slot(dispatch_key, slot, state)
 
-    def _earlier_match_confirmed(
+    def _terminal_match_confirmed(
         self, dispatch_key: DispatchKey, slot: DispatchSlot, observation: WakeObservation
     ) -> bool:
         """True once a later observation repeats the same terminal match."""
-        key = (slot.marker, slot.batch_revision, observation.status, observation.digest)
-        previous = self._earlier_matches.get(dispatch_key)
+        key = (slot.marker, slot.batch_revision, observation.status, observation.digest, observation.submission_id)
+        previous = self._terminal_matches.get(dispatch_key)
         now = self._monotonic()
         if (
             previous is None or previous[0] != key
             or now - previous[2] > EARLIER_REVISION_MAX_GAP_SECONDS
         ):
-            self._earlier_matches[dispatch_key] = (key, now, now)
+            self._terminal_matches[dispatch_key] = (key, now, now)
             return False
-        self._earlier_matches[dispatch_key] = (key, previous[1], now)
+        self._terminal_matches[dispatch_key] = (key, previous[1], now)
         return now - previous[1] >= EARLIER_REVISION_CONFIRM_SECONDS
 
-    async def _reconcile_earlier_revision(
-        self, target: WakeTarget, slot: DispatchSlot, observation: WakeObservation
+    async def _end_turn(
+        self, target: WakeTarget, slot: DispatchSlot, observation: WakeObservation, revision=None,
     ) -> bool:
-        """Settle a batch whose turn took a manifest that an update had replaced."""
+        """Settle only the exact input taken by the turn. The same proof rules apply to every driver."""
         assert target.lease is not None
-        dispatch_key = target.lease.dispatch_key
-        if slot.phase == "queued":
-            # Stop extending a batch whose acknowledged update is in doubt.
-            self._notices.update_dispatch_slot(dispatch_key, slot, "in_flight")
-        if observation.status not in ("completed", "failed_turn"):
-            self._earlier_matches.pop(dispatch_key, None)
-            return self._keep_dispatch_slot(dispatch_key, slot)
-        if not self._earlier_match_confirmed(dispatch_key, slot, observation):
-            return self._keep_dispatch_slot(dispatch_key, slot)
-        if observation.status == "failed_turn" and (slot.scope, slot.epoch) != (
-            target.scope, target.binding_epoch
+        key = target.lease.dispatch_key
+        if (observation.status == "failed_turn" or revision == "earlier") and not (
+            self._terminal_match_confirmed(key, slot, observation)
         ):
-            await self._finish_batch(target, slot, "waiting")
-            return False
-        digests = (observation.digest, observation.digest_without_final_lf)
-        [taken] = [manifest for manifest in slot.earlier if manifest[1] in digests]
-        if observation.status == "failed_turn" and not all(
-            self._notices.mention_handled(slot.scope, event) for event in taken[0]
-        ):
-            return self._keep_dispatch_slot(dispatch_key, slot)
-        settled = self._notices.settle_earlier_batch(dispatch_key, slot, taken)
+            if slot.phase != "in_flight":
+                self._notices.update_dispatch_slot(key, slot, "in_flight")
+            return self._keep_dispatch_slot(key, slot)
+        self._terminal_matches.pop(key, None)
+        manifest = None
+        if revision == "earlier":
+            digests = (observation.digest, observation.digest_without_final_lf)
+            [manifest] = [item for item in slot.earlier if item[1] in digests]
+        elif revision == "candidate":
+            manifest = slot.candidate
+        elif revision == "confirmed":
+            manifest = slot.confirmed
+        if (slot.kind in ("mention", "mention-batch") and slot.scope == target.scope
+                and slot.epoch == target.binding_epoch and self._supports_settlement(target)):
+            # A failed read defers only this event. Pending rows are checked again
+            # before dispatch, including on older connections without settlement.
+            for event in manifest[0] if manifest is not None else (slot.event_id,):
+                await self._open_for_reconciliation(target, {"event_id": event})
+        settled = self._notices.record_turn_end(key, slot, observation.status, manifest)
         if settled is None:
             return True
-        await self._finish_batch(target, settled, "submitted")
+        if manifest is None:
+            await self._finish_slot(target, settled, "submitted")
+        else:
+            await self._finish_batch(target, settled, "submitted")
         return False
 
     async def _reconcile_batch(
@@ -1224,6 +1440,7 @@ class DeliveryManager:
             return False
         inspector = getattr(self._drivers.get(lease.kind), "inspect_batch", None)
         if inspector is None:
+            self._terminal_matches.pop(lease.dispatch_key, None)
             return self._keep_dispatch_slot(lease.dispatch_key, slot)
         observation = await inspector(
             lease.address, slot.marker, slot.submission_id, retract=retract
@@ -1233,10 +1450,10 @@ class DeliveryManager:
             await self._finish_batch(target, slot, "waiting")
             return False
         revision = _observed_revision(slot, observation)
-        if revision == "earlier":
-            return await self._reconcile_earlier_revision(target, slot, observation)
-        self._earlier_matches.pop(lease.dispatch_key, None)
-        if revision is None:
+        if revision is not None and status in ("completed", "failed_turn"):
+            return await self._end_turn(target, slot, observation, revision)
+        self._terminal_matches.pop(lease.dispatch_key, None)
+        if revision in (None, "earlier"):
             # An observer may miss a turn that was just steered. Never release a
             # different submission in the gap between queue and turn reads.
             if slot.phase == "queued":
@@ -1244,7 +1461,7 @@ class DeliveryManager:
             return self._keep_dispatch_slot(lease.dispatch_key, slot)
         if revision == "candidate":
             slot = self._notices.confirm_batch(
-                lease.dispatch_key, slot, "submitted" if status == "completed" else status,
+                lease.dispatch_key, slot, status,
                 submission_id,
             )
             if slot is None:
@@ -1253,19 +1470,6 @@ class DeliveryManager:
             # The server reserve may have run, but the harness update could not
             # have started. Keep the fencing revision for the next candidate.
             self._notices.discard_batch_candidate(lease.dispatch_key, slot)
-        if status == "completed":
-            await self._finish_batch(target, slot, "submitted")
-            return False
-        if status == "failed_turn" and (slot.scope, slot.epoch) != (
-            target.scope, target.binding_epoch
-        ):
-            await self._finish_batch(target, slot, "waiting")
-            return False
-        if status == "failed_turn" and slot.confirmed is not None and all(
-            self._notices.mention_handled(slot.scope, event) for event in slot.confirmed[0]
-        ):
-            await self._finish_batch(target, slot, "submitted")
-            return False
         phase = "queued" if status == "queued" else "in_flight"
         if slot.phase != phase or (submission_id is not None and slot.submission_id is None):
             self._notices.update_dispatch_slot(lease.dispatch_key, slot, phase, submission_id)
@@ -1288,6 +1492,10 @@ class DeliveryManager:
             try:
                 await self._wake_attempt(target, slot, action)
             except ClientError as exc:
+                if exc.code == "binding_changed" and state == "submitted":
+                    # This epoch can no longer settle. Never replay the known input.
+                    self._notices.clear_dispatch_slot(dispatch_key, slot, state)
+                    raise
                 if exc.code != "not_found":
                     raise
         self._notices.clear_dispatch_slot(dispatch_key, slot, state)
@@ -1343,6 +1551,9 @@ class DeliveryManager:
             await self._finish_slot(target, slot, "submitted")
             return False
         status = await self._inspect_single_slot(driver, target.lease.address, slot, retract=retract)
+        if status in ("completed", "failed_turn") and slot.kind in ("mention", "dm"):
+            return await self._end_turn(target, slot, WakeObservation(status, slot.control_digest))
+        self._terminal_matches.pop(target.lease.dispatch_key, None)
         different_binding = (slot.scope, slot.epoch) != (
             target.scope,
             target.binding_epoch,
@@ -1365,7 +1576,13 @@ class DeliveryManager:
                 )
                 return False
             return self._keep_dispatch_slot(target.lease.dispatch_key, slot)
-        if status == "retracted" or (different_binding and status == "failed_turn"):
+        # A read on the old binding does not settle a failed control for the new one.
+        if slot.kind == "control" and different_binding and status == "failed_turn":
+            # Local settlement only. Persisting "waiting" first would lose the
+            # reason for retrying if the Client stopped before clearing the slot.
+            self._notices.clear_dispatch_slot(target.lease.dispatch_key, slot, "retry_control")
+            return False
+        if status == "retracted":
             await self._finish_slot(target, slot, "waiting")
             return False
         untracked_observation = untracked and (
@@ -1389,7 +1606,7 @@ class DeliveryManager:
             )
             if mention_handled:
                 self._record_completion(slot.scope, slot.event_id)
-        if status == "completed" or (slot.kind == "dm" and status == "failed_turn") or (
+        if status == "completed" or (
             (slot.notice_read or mention_handled)
             and (status == "failed_turn" or untracked_observation)
         ):
@@ -1408,14 +1625,24 @@ class DeliveryManager:
             slot = self._notices.dispatch_slot(dispatch_key)
             if slot is None:
                 return False
+            if slot.server_tracked and (slot.scope, slot.epoch) == (target.scope, target.binding_epoch):
+                await self._ensure_settlement(session, target)
             retract = False
             if slot.kind == "dm":
                 sender = self._notices.dm_sender(slot.scope, slot.event_id)
                 retract = (slot.scope, slot.epoch) != (target.scope, target.binding_epoch) or (
                     not self._bindings.dm_allowed(target.identity, {"kind": "dm", "sender_member_id": sender})
                 )
-            busy = await self._reconcile_slot(target, slot, retract=retract)
-            if target.lease.kind == "codex" and slot.kind in ("mention", "mention-batch"):
+            try:
+                busy = await self._reconcile_slot(target, slot, retract=retract)
+            except BaseException:
+                self._terminal_matches.pop(dispatch_key, None)
+                raise
+            if (slot.unresolved_since is not None) != self._notices.dispatch_held(dispatch_key):
+                changed = getattr(session, "reachability_changed", None)
+                if changed is not None:
+                    changed.set()
+            if target.lease.kind in ("codex", "dsh") and slot.kind in ("mention", "mention-batch"):
                 current = self._notices.dispatch_slot(dispatch_key)
                 if (busy and current is not None and current.unresolved_since is not None
                         and (current.scope, current.epoch) == (target.scope, target.binding_epoch)):
@@ -1448,10 +1675,21 @@ class DeliveryManager:
             if not can_write():
                 return "waiting"
             if getattr(driver, "delivery_mode", "steer") != "queue":
-                self._mark_attempt(target, kind, event_id)
+                if lease.kind != "managed-worker":
+                    self._mark_attempt(target, kind, event_id)
                 if kind == "control":
                     self._notices.mark_room_notice_attempted(target.scope, event_id)
                 if lease.kind == "managed-worker":
+                    # A mention read before its worker is back waits for the attempt to
+                    # take the worker back: not restored yet is not a refusal. Only this
+                    # session's dispatch lock is held while it waits, so no other session
+                    # waits for it. The journal record comes first and the delivery state
+                    # after it, so this kind of session gets no attempt mark.
+                    if kind == "mention" and (waiting := getattr(driver, "await_restore", None)) is not None:
+                        self._notices.set_harness_state(
+                            target.scope, event_id, "waiting", epoch=target.binding_epoch, kind=kind
+                        )
+                        await waiting(lease.address, event_id)
                     submit_event = getattr(driver, "submit_event", None)
                     accepted = submit_event is not None and submit_event(lease.address, kind, event_id)
                 elif dm_reference is None:
@@ -1736,6 +1974,99 @@ class DeliveryManager:
                 target.scope, event_id, "submitting", epoch=target.binding_epoch, kind=kind
             )
 
+    async def _open_for_reconciliation(self, target: WakeTarget, notice: dict) -> bool:
+        if "dm_id" in notice:
+            return True
+        event = notice["event_id"]
+        try:
+            receipt = await self._read_for_delivery(target, f"/inbox/{event}/completion")
+        except (ClientError, OSError):
+            return False  # Unknown is not open. Keep this event pending independently.
+        if (not isinstance(receipt, dict) or type(receipt.get("event_id")) is not int
+                or receipt["event_id"] != event):
+            return False
+        if receipt.get("handled") is True:
+            self._record_completion(target.scope, event)
+        return receipt.get("handled") is False
+
+    def _notice_allowed(self, target: WakeTarget, notice: dict) -> bool:
+        # A reconciliation is a room notice, not a new instruction from the original sender.
+        if "dm_id" in notice and not self._bindings.dm_allowed(target.identity, notice):
+            return False
+        probe = notice if "dm_id" in notice else {**notice, "sender_member_id": None}
+        return self._bindings.wake_allowed(target.identity, probe)
+
+    async def _deliver_reconciliations(self, session: DeliverySession, target: WakeTarget) -> None:
+        lease = target.lease
+        if lease is None or not self._can_submit(target):
+            return
+        pending = self._notices.reconciliations(target.scope, target.binding_epoch)
+        if not pending:
+            return
+        driver = self._drivers.get(lease.kind)
+        if driver is None:
+            return
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for notice in pending:
+            if not await self._open_for_reconciliation(target, notice):
+                continue
+            if not self._notice_allowed(target, notice):
+                if self._can_submit(target):
+                    self._notices.reserve_reconciliation(target.scope, [notice])
+                continue
+            if self._can_submit(target):
+                destination_key = ("dm", notice["dm_id"]) if "dm_id" in notice else ("room", notice["room_id"])
+                groups.setdefault(destination_key, []).append(notice)
+        for (kind, destination), group in groups.items():
+            async with self._dispatch_locks.setdefault(lease.dispatch_key, asyncio.Lock()):
+                if not self._can_submit(target) or self._notices.dispatch_slot(lease.dispatch_key):
+                    return
+                try:
+                    profile = await self._bindings.verify_session_member(target.identity)
+                    if profile.get("binding_epoch") != target.binding_epoch:
+                        return
+                    version = None
+                    if kind == "room":
+                        # Reuse the authorized delivery read for the current Board.
+                        # Only the version enters the notice, never the original text.
+                        state, mention = await self._prepare_mention(target, session, group[0])
+                        if state != "prepared" or mention is None:
+                            continue
+                        version = mention.board_version
+                    ready = [n for n in group if await self._open_for_reconciliation(target, n)]
+                except (ClientError, OSError):
+                    continue
+
+                def permitted(ready=ready) -> bool:
+                    return self._can_submit(target) and all(
+                        self._notice_allowed(target, n)
+                        and not self._notices.mention_handled(target.scope, n["event_id"]) for n in ready
+                    )
+
+                if not ready or not permitted():
+                    continue
+                text = reconciliation_prompt(ready, target.binding_epoch, version)
+                if not self._notices.reserve_reconciliation(target.scope, ready):
+                    continue
+                sending = (target.scope, target.binding_epoch)
+                self._sending_notices.add(sending)
+                # The reservation survives even a crash or lost response. No dispatch slot
+                # for this notice: it cannot produce another notice or fence later work.
+                try:
+                    if getattr(driver, "delivery_mode", "steer") == "queue":
+                        result = await cast(TrackedWakeDriver, driver).submit_tracked(
+                            lease.address, "reconcile-" + secrets.token_hex(16), text, permitted=permitted,
+                        )
+                        delivered = result.get("status") in ("submitted", "in_flight", "queued")
+                    else:
+                        delivered = await driver(lease.address, lease.token, text, permitted=permitted) is True
+                except (ClientError, OSError, RuntimeError, ValueError):
+                    delivered = False
+                finally:
+                    self._sending_notices.discard(sending)
+                if delivered:
+                    self._notices.reconciliation_delivered(target.scope, ready)
+
     async def deliver_loop(self, binding: Any, session: DeliverySession) -> None:
         poll_delay = IN_FLIGHT_POLL_SECONDS
         while True:
@@ -1760,6 +2091,8 @@ class DeliveryManager:
                     await self.sync_notifications(session)
                     self._requeue_denied(session, scope, actor.binding_epoch)
                     busy = await self._settle_in_flight(session)
+                    if not busy and self._notices.has_reconciliations(scope, actor.binding_epoch):
+                        await self._deliver_reconciliations(session, actor)
                     pending = self._notices.undecided(scope, epoch=actor.binding_epoch)
                     if busy and pending:
                         await self._grow_queued_batch(session, actor, pending)
@@ -1830,7 +2163,7 @@ class DeliveryManager:
                             poll_delay = IN_FLIGHT_POLL_SECONDS
                         except TimeoutError:
                             poll_delay = min(8, poll_delay * 2)
-                    elif control_waiting and lease is not None:
+                    elif lease is not None and (control_waiting or self._notices.has_reconciliations(scope, actor.binding_epoch)):
                         with suppress(TimeoutError):
                             await asyncio.wait_for(session.harness_changed.wait(), 5)
                     elif blocked or not pending:
@@ -1860,6 +2193,7 @@ class DeliveryManager:
             and profile.get("binding_epoch") != target.binding_epoch
         ):
             raise unavailable()
+        await self._ensure_settlement(session, target, profile)
         if self._target(session) != target or target.member_token != token:
             session.harness_changed.set()
             return "waiting", None

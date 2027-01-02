@@ -43,7 +43,7 @@ HIDDEN_ROOM_REFUSAL_REASONS = frozenset(
 
 def refusal_reason(value) -> str | None:
     """Return a documented refusal reason, or None for anything else."""
-    if isinstance(value, str) and value in HANDOFF_REFUSAL_REASONS | HIDDEN_ROOM_REFUSAL_REASONS:
+    if isinstance(value, str) and value in HANDOFF_REFUSAL_REASONS | HIDDEN_ROOM_REFUSAL_REASONS | {"stale_board_version"}:
         return value
     return None
 
@@ -70,14 +70,43 @@ HISTORY_CALL_SECONDS = 60
 TIMED_OUT = "TeamUp Client did not answer in time; the request may still have taken effect"
 
 
+_COMMAND_REASONS = frozenset({
+    "unavailable", "not_sent", "outcome_unknown", "command_pending", "key_mismatch",
+    "board_changed", "board_ack_required", "board_read_required", "stale_board_version",
+    "server_restored", "left_room", "membership_changed", "access_lost", "capability_lost",
+    "legacy_unclassified", "server_conflict", "invalid_mention", "invalid_request",
+    "invitation_token_retired", "sync_reset_required", "binding_cooldown", "wake_in_flight",
+    "rate_limited", "unsupported_capability", "confirmed", "forbidden", "not_registered",
+    "not_found", "unauthorized",
+})
+
+
+def command_disposition(value) -> dict | None:
+    """Copy only public outcome fields. Unknown details cannot authorize a retry."""
+    if not isinstance(value, dict):
+        return None
+    state, reason = value.get("state"), value.get("reason")
+    if not isinstance(state, str) or state not in {"temporary", "never_sent", "refused", "unknown", "confirmed"}:
+        return None
+    if not isinstance(reason, str) or reason not in _COMMAND_REASONS:
+        return None
+    if not all(isinstance(value.get(key), bool) for key in ("holds_slot", "can_retry")):
+        return None
+    return {"state": state, "reason": reason, "holds_slot": value["holds_slot"], "can_retry": value["can_retry"]}
+
+
 class ClientError(Exception):
     """A failed TeamUp Client call."""
 
-    def __init__(self, code: str, message: str, *, reason: str | None = None):
+    def __init__(self, code: str, message: str, *, reason: str | None = None, disposition: dict | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.reason = reason
+        self.disposition = command_disposition(disposition)
+        # Whether the Client sent a disposition at all. One this version does not understand
+        # stays None above, so a caller can still tell it from an older Client that sent none.
+        self.disposition_reported = disposition is not None
 
 
 def _encode(socket_path, binding_key, method, params, session):
@@ -280,7 +309,8 @@ def _decode(response):
                 payload["error"].get("reason"),
             )
             if isinstance(code, str) and isinstance(message, str):
-                raise ClientError(code, message, reason=refusal_reason(reason))
+                raise ClientError(code, message, reason=refusal_reason(reason),
+                                  disposition=payload["error"].get("disposition"))
     raise ValueError
 
 

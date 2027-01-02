@@ -11,7 +11,7 @@ const errors = {
 };
 const commandErrors = {
   command_not_sent: "TeamUp could not connect before sending the operation. Retry with the same request.",
-  command_outcome_unknown: "TeamUp could not determine whether the operation committed. Check the room before submitting a new operation.",
+  command_outcome_unknown: "TeamUp could not determine whether the operation committed. Do not submit a replacement.",
   command_pending: "An earlier operation is still pending for this room.",
   command_blocked: "TeamUp blocked the operation before sending it.",
   command_result_unavailable: "The operation committed, but its result is unavailable.",
@@ -51,7 +51,18 @@ export function conflictRefusal(read, task, hidden) {
   return hidden ? closeRefused.filtered : closeErrors.conflict;
 }
 
-export function roomCommandError(state) {
+export function roomCommandError(state, disposition) {
+  if (disposition?.state === "confirmed") return "The operation committed. Do not resend.";
+  if (disposition?.state === "unknown") {
+    if (disposition.can_retry === true && disposition.reason === "board_changed") {
+      return "Read and acknowledge the current Board, then retry exactly the same operation.";
+    }
+    return "Delivery is unknown. Do not submit a replacement.";
+  }
+  if (disposition?.state === "refused" && disposition.can_retry === true &&
+      disposition.reason === "stale_board_version") {
+    return "The earlier operation did not commit. Repeat the same request after Board review.";
+  }
   return Object.hasOwn(commandErrors, state) ? commandErrors[state] : undefined;
 }
 
@@ -1079,8 +1090,15 @@ export function taskPanel(context) {
     try {
       const result = await context.request("/api/tasks/" + task.task_id + "/" + action, {room, session: actor.id}, {body});
       if (!current()) return;
+      const draft = draftKey && drafts.get(draftKey);
+      if (draft && draft.id === body.client_progress_id) {
+        if (result.state === "ready") drafts.delete(draftKey);
+        else if (result.disposition?.state === "refused" && result.disposition.can_retry === false) {
+          // Keep the note for the next explicit submission. Its old key is spent.
+          draft.id = crypto.randomUUID();
+        }
+      }
       if (result.state === "ready") {
-        if (draftKey) drafts.delete(draftKey);
         if (action === "join") selectedLane = "Ongoing";
         await refresh({force: true});
         if (!current()) return;
@@ -1104,7 +1122,7 @@ export function taskPanel(context) {
           }
           if (!current()) return;
         }
-        status.textContent = roomCommandError(result.state)
+        status.textContent = roomCommandError(result.state, result.disposition)
           ?? (role && result.state === "not_found" ? finishRefusal(role, read, now, context.actor(),
             leadership) : undefined)
           // `painted` holds every loaded open task; the Quiet for filter is applied when drawing.

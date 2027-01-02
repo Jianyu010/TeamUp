@@ -258,17 +258,17 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
-    assert windows.count(f"python -m pytest {options}") == 9
-    assert windows.count("-p no:cacheprovider") == 9
-    # The plugin reads the listed exclusions; the step that runs them must not load it.
-    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 9
-    assert windows.count("-p scripts.ci.windows_pytest") == 9
-    assert windows.count("windows_pytest run-excluded") == 9
+    # Eleven jobs since #1045 split the Server unit tests: ten before it.
+    for text in (
+        f"python -m pytest {options}", "-p no:cacheprovider",
+        # The plugin reads the listed exclusions; the step that runs them must not load it.
+        "-p scripts.ci.windows_pytest --outcomes-file=results/", "-p scripts.ci.windows_pytest",
+        "windows_pytest run-excluded",
+        # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
+        "    timeout-minutes: 30\n", "        timeout-minutes: 20\n", "        timeout-minutes: 5\n",
+    ):
+        assert windows.count(text) == 11, text
     assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
-    # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
-    assert windows.count("    timeout-minutes: 30\n") == 9
-    assert windows.count("        timeout-minutes: 20\n") == 9
-    assert windows.count("        timeout-minutes: 5\n") == 9
 
 
 def _windows_process_substitutions(workflow: str) -> list[str]:
@@ -620,9 +620,19 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
         platform = "windows" if "runs-on: windows" in job else "linux"
         written[platform] += [f"outcomes/{artifact}/{file}" for file in files]
     assert sorted(needs) == sorted(writers)
-    # Both splits are expected: the worker tests in their own job, and the cross-component
-    # tests in three parts. A workflow with either split missing fails here, not by a count.
-    for part in ("linux-st-workers", "linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal"):
+    # The splits are expected: the worker tests and the identity tests in jobs of their own, and
+    # the cross-component tests in three parts. A workflow with one of them missing fails here, not by a count.
+    worker_files = sorted(
+        path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/integration").glob("test_worker_*.py")
+    )
+    worker_jobs = [
+        name for name in writers if name.startswith("linux-st") and name != "linux-st" and any(
+            run.covers(file) for run in unrun_tests.runs(jobs[name]) if run.kind == unrun_tests.PYTHON
+            for file in worker_files
+        )
+    ]
+    assert len(worker_jobs) >= 2, worker_jobs
+    for part in ("linux-st-identity", "linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal"):
         assert part in writers, part
     assert "windows-st-cross" in writers
     assert sorted(linux.replace("\\", " ").split()) == sorted(written["linux"])
@@ -818,7 +828,7 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
     tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
-    assert len(tested) == 9
+    assert len(tested) == 11  # ten before #1045 split the Server unit tests
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
@@ -879,6 +889,63 @@ def test_run_excluded_skips_ids_this_platform_never_collects(tmp_path, monkeypat
     assert pytest_outcomes.read([out]) == {real: "pass"}
 
 
+WINDOWS_COMMAND_LIMIT = 32_767  # characters, for the program and all its arguments
+
+
+def test_a_list_longer_than_a_windows_command_reaches_pytest(tmp_path, monkeypatch):
+    """Windows ends the step before pytest starts when the command is too long (#1103)."""
+    commands = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, command, *args, **options):
+            commands.append(subprocess.list2cmdline(map(str, command)))
+            super().__init__(command, *args, **options)
+
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    body = """
+    import pytest
+    @pytest.mark.parametrize("value", [f"{'long' * 15}-{number}" for number in range(400)])
+    def test_a(value): pass
+    def test_not_listed(): pass
+    """
+    names = [f"test_a[{'long' * 15}-{number}]" for number in range(400)]
+    nodes = {f"{LISTED}::{name}" for name in names}
+    assert sum(map(len, nodes)) > WINDOWS_COMMAND_LIMIT
+    assert _excluded(tmp_path, monkeypatch, body, *names) == 0
+    assert pytest_outcomes.read([tmp_path / "x.jsonl"]) == dict.fromkeys(nodes, "pass")
+    assert len(commands) == 2  # the collection and the tests
+    assert max(map(len, commands)) < WINDOWS_COMMAND_LIMIT / 4, "the command grows with the list"
+
+
+def test_listed_ids_run_exactly_as_they_are_written(tmp_path, monkeypatch):
+    body = """
+    import pytest
+    @pytest.mark.parametrize("value", [
+        "two  words", " outer ", "[x]", "it's", 'say "hi"', "back\\\\slash", "a::b", "a,b", "#1", "@file",
+        "-k none", "$HOME %PATH%", "\u00e9", "", "two", "words",
+    ])
+    def test_a(value): pass
+    def test_gr\u00f6\u00dfe(): pass
+    def test_not_listed(): pass
+    """
+    values = ["two  words", " outer ", "[x]", "it's", 'say "hi"', r"back\\slash", "a::b", "a,b", "#1", "@file",
+              "-k none", "$HOME %PATH%", r"\xe9", ""]  # pytest escapes a parameter, not a name
+    names = [*(f"test_a[{value}]" for value in values), "test_gr\u00f6\u00dfe"]
+    assert _excluded(tmp_path, monkeypatch, body, *names) == 0
+    ran = pytest_outcomes.read([tmp_path / "x.jsonl"])
+    assert ran == {f"{LISTED}::{name}": "pass" for name in names}
+
+
+def test_a_list_from_an_earlier_run_has_no_effect(tmp_path, monkeypatch):
+    body = "def test_a(): pass\ndef test_b(): pass\ndef test_c(): pass\n"
+    assert _excluded(tmp_path, monkeypatch, body, "test_a", "test_b") == 0
+    policy = tmp_path / "policy.json"
+    policy.write_text(policy.read_text().replace("::test_a", "::test_c").replace("::test_b", "::test_gone"))
+    assert windows_pytest.main(["--policy", str(policy), "run-excluded", "--out",
+                                str(tmp_path / "x.jsonl"), "suite"]) == 0
+    assert pytest_outcomes.read([tmp_path / "x.jsonl"]) == {f"{LISTED}::test_c": "pass"}
+
+
 def test_covered_by_keeps_parameters_with_spaces_and_brackets():
     reason = "covered-by: t.py::a[x y], t.py::b[(1)] (why)"
     assert windows_pytest.covered_by(reason) == ["t.py::a[x y]", "t.py::b[(1)]"]
@@ -903,7 +970,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
         name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
         if name and "Windows" in name.group(1):
             windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
-    assert len(windows) == 11
+    assert len(windows) == 13  # twelve before #1045 split the Server unit tests
     for name, informational in windows.items():
         assert informational is (name not in required), name
 

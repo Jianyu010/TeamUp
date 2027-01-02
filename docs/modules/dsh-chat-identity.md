@@ -14,7 +14,9 @@ TeamUp's DSH plugin starts **one `teamup-mcp` process for each live chat**, in t
 
 - The plugin launches `teamup-mcp --identity-source dsh`. In that mode identity comes only from `TEAMUP_DSH_SESSION`; a missing value fails the call instead of falling back to another source. `DSH_SESSION_ID` is not read in that mode, so two sources cannot disagree there.
 - Autodetection keeps reading `TEAMUP_DSH_SESSION` or `DSH_SESSION_ID` for existing setups. When both are set and differ, the call is refused with an error that names the conflict; neither wins silently. Today the pin wins silently, so this is a change for an existing setup that sets both.
-- Chat IDs are compared exactly, including case.
+- In both modes a nonempty `TEAMUP_DSH_SESSION` consisting only of whitespace fails before any fallback or conflict check, even with a valid `DSH_SESSION_ID`. Return `invalid_request` with “DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.” No session or approval is created.
+- An empty pin counts as unset. In autodetection without a pin, a nonempty `DSH_SESSION_ID` consisting only of whitespace gives the same missing-ID error.
+- Chat IDs are compared exactly, including case. Never trim a nonblank ID to select a different chat.
 - A chat ID inside tool arguments has no effect. No tool has a chat-ID parameter, and a `teamup_authorization` argument outside the [Antigravity per-call profile](mcp-client-v1.md#antigravity-per-call-identity-opt-in-prototype) stays `invalid_request`.
 - TeamUp never answers from the most recently active chat, and never infers a chat from an earlier call.
 - No per-chat edit of the shared profile is needed. All chats of one profile use one installation key, and each chat's member is assigned per session ID under the normal approval policy.
@@ -42,7 +44,11 @@ The route requires a working `tools.guard`. If it is missing or throws during in
 | A call that was running when the process ended | It ends with an error that says the result is unknown and that the agent should check before repeating it. **The plugin never repeats a call by itself**, so a message cannot be sent twice. |
 | No answer | Every call has the call limit. After it, the same result-unknown error. A late answer is dropped and never given to another call. |
 | Cancelled call | The plugin passes the cancellation on to the process. What TeamUp has already done stands. |
-| The chat closes or DSH ends | The plugin stops the process and everything it started. A process also ends by itself when its connection to the plugin closes. A process never serves another chat. |
+| The chat closes or DSH ends | The plugin stops the process and its descendants subject to the Windows limit below. A process also ends by itself when its connection to the plugin closes. A process never serves another chat. |
+
+Closing a chat immediately removes its tools and prevents new calls. Cleanup runs asynchronously so other chats, timers and the DSH event loop can continue. Closing during startup, a transport error and disposal all share one cleanup operation for that process. A message that the plugin cannot read ends the connection like a closed one and starts the same cleanup. Separate chats clean up concurrently. DSH shutdown waits for every outstanding cleanup, including chats already closing. Report any cleanup failure once without exposing command arguments, tokens or paths.
+
+On Windows, while the launcher is alive, run `taskkill /T /F` against its PID asynchronously with a two-second timeout. Wait for that attempt to finish or time out before stopping the launcher alone if it is still running. If the launcher has already exited, `taskkill /T` cannot find its children through it. In [the Windows check for #1053](https://github.com/Jianyu010/TeamUp/issues/1053#issuecomment-8263088596), no child of the installed `teamup-mcp.exe` survived when its launcher exited first. A stand-in that ignored closed pipes did survive behind `cmd.exe`. Point `command` directly at `teamup-mcp.exe`.
 
 The limits, and what they are based on:
 
@@ -58,7 +64,7 @@ No call reaches a shared entry: not while a chat's process is starting, not afte
 
 The pending answer in the chat and the approval request the owner sees show the same session ID. A chat title is not part of this change.
 
-Closing and reopening a chat keeps its binding, as long as no other session has taken the member over. Mentions that arrive while it is closed stay pending and are delivered after it is opened again, under the usual rules. Nothing is created for it meanwhile, and nothing goes to another chat.
+Closing and reopening a chat keeps its binding, as long as no other session has taken the member over. With tracked queue delivery, mentions that arrive while it is closed stay pending and are delivered after it is opened again, under the usual rules. A plain wake refused with `404 not_found` ends that automatic attempt. The mention remains available in notifications. Nothing is created for it meanwhile, and nothing goes to another chat.
 
 Which member a chat holds, and a takeover with `teamup_connect_binding` and `force`, is decided by the Server for every app in the same way, and this page adds no rule of its own. Without `force`, a member that another session holds answers `binding_in_use`. After a takeover the earlier chat is displaced: its calls end with `binding_displaced`, it does not act as the member any more, and it does not get the member back by itself, also after a new process for the same chat ID.
 
@@ -68,6 +74,10 @@ Wake does not travel through the per-chat process. The binding's `session_key` f
 
 - **An open chat that cannot be woken may register.** Its `teamup_binding_status` says that wake is not available and why, through the existing `wake_capable`, `wake_readiness` and driver fields: no wake state or driver on the Client, wake permission withdrawn, or a bridge that is not reachable.
 - **A chat without a live agent gets no process, no tools and no new binding.** That covers a chat that was never opened, a closed chat and a process that outlived its chat. The plugin does not start or register it, and the wake bridge refuses the ID. A binding that already exists stays, as the previous section says.
+
+In [DSH 0.4.0-rc.2](https://github.com/Jianyu010/TeamUp/issues/1051#issuecomment-8263830156), the wake bridge starts only after the `agents` service is available. If that service restarts while DSH is running, a plain wake can fail during the restart. The mention stays readable in TeamUp.
+
+A missing `sessionController` means the wake bridge cannot mount yet. Allow ten seconds from plugin activation for service injection. If the controller is still absent then, log one redacted warning per activation. Cancel the warning on earlier mount or disposal. A late controller still mounts the bridge. Wake startup never delays per-chat tools or their guard.
 
 ## Answers and errors
 
@@ -109,13 +119,14 @@ There is no switch for the per-chat route. As soon as the row says how to connec
 
 ## Existing setups, and older versions
 
-- **Without TeamUp's DSH plugin.** One shared process and autodetection stay in place, and a pin keeps working with the notices above. Two things change for such a setup: the notices on the three tools, and the refusal when `TEAMUP_DSH_SESSION` and `DSH_SESSION_ID` disagree.
+- **Without TeamUp's DSH plugin.** One shared process and autodetection stay in place, and a pin keeps working with the notices above. The notices on the three tools, the refusal of a whitespace-only pin and the conflict check apply to shared entries too.
 - **A row set up only for waking.** A row without a connection keeps working as before, also when it names a `command`: wakes are delivered, no chat process starts, and nothing is refused.
 - **A row without a `command`.** The connection alone sets the plugin up, and the process starts `teamup-mcp` from `PATH`. If that cannot start, the chat has no TeamUp tools and the log says why; the guard still refuses a shared entry.
 - **A row with `perChat`.** The setting no longer counts, whatever its value, and the plugin says so in its log at start. Every chat gets its own process because the row carries the launch and the connection; no value of the old setting brings back a shared identity. Remove the key before you install an earlier plugin version, see [Going back](#going-back).
 - **Moving off the pin.** A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. A pinned chat whose member is live and not displaced keeps it: its identity is the same DSH chat ID before and after, now through its own process. A retired pinned identity stays retired and is never reused. Other chats get their own members.
-- **Older Client.** The `dsh` session kind and `harness: "dsh"` already exist, so no Client change is required and an older Client works unchanged.
-- **Older plugin.** A `teamup-mcp` that does not know `--identity-source dsh` refuses to start. The per-chat process then fails to start, the chat has no TeamUp tools, and no call is ever answered as another chat.
+- **Older Client.** The `dsh` session kind and `harness: "dsh"` already exist. Per-chat identity works with an older Client.
+- **Older teamup-mcp.** A binary without `--identity-source dsh` cannot start for the current per-chat plugin. The chat gets no TeamUp tools. Upgrade the MCP binary.
+- **Older wake-only plugin.** It provides wake delivery without per-chat MCP processes or the shared-entry guard. Chats using a shared pinned MCP entry still use the same member. Upgrade and configure the plugin for separate identities.
 - **Older DSH.** Without the plugin nothing changes.
 
 ## Child agents and forks
@@ -183,3 +194,12 @@ The Client keeps every chat's member under its session ID.
 The [finding](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8208135734), the [first proof](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8208887109) and the [second proof with the official client library](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8212198982) were made on DSH Desktop 0.3.0-rc.4 with `main` at `204f2c382c252d0f068cbf3c1561e13c994732c4`. Both proofs ran in a throwaway DSH profile with a temporary Client and Server: two chats each got one process and registered at the same time as different members, both kept their members after a DSH restart, closing a chat ended its process, and a call that would have reached a shared entry was refused.
 
 A takeover between two chats was tried on `experimental` at `e928dbd9c1648c09c922d8bd5b5531d678ab1fc9` with the route on, in a throwaway DSH profile with a temporary Client and Server: a new chat took a closed chat's member over with `force` and acted as it at once, the reopened chat was displaced, and the next mention woke only the new chat ([report](https://github.com/Jianyu010/TeamUp/issues/957#issuecomment-8244147730)). Nine cases passed in one run on macOS, without a model; it was not shown that they catch a deliberate mistake, and the cases are not in the repository.
+
+## Startup and shutdown examples (#1051)
+
+- The controller arrives during normal startup. The bridge mounts without a waiting warning. If it stays absent for ten seconds, one warning appears. A later mount produces no second warning.
+- A chat closes during startup. Another chat answers while cleanup runs. Quitting DSH waits for all pending cleanups.
+- On Windows, two chats close with live launchers. Their `taskkill` attempts run concurrently while a third chat keeps answering. If one attempt times out after two seconds, the plugin then stops that launcher if it is still running.
+- With an empty pin and a native ID of only spaces, autodetection refuses the call.
+- A shared pin contains three spaces and the native ID names a live chat. Both identity modes give the same missing-ID error and neither chat receives a call.
+- A current plugin with an old MCP binary exposes no per-chat tools. A wake-only plugin with a shared pinned entry still uses the pinned member.

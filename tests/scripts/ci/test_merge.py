@@ -124,7 +124,8 @@ class FakeGitHub(GitHub):
                     if state != "in_progress"
                     else {"name": name, "status": "in_progress", "started_at": "t"}
                     for name, state in checks.items()
-                ]
+                ],
+                "total_count": len(checks),
             }
         if path.startswith("/actions/runs?head_sha="):
             return {"workflow_runs": []}  # no workflow known: every check run counts

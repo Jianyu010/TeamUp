@@ -15,6 +15,7 @@ from unittest.mock import patch
 import httpx
 
 from tests._private import provision_private_root
+from tests._same_account import answered_no
 from tests.scenarios import _results, _stack
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
 from tests.scenarios.perf import _http
@@ -141,7 +142,7 @@ async def archive_writes(ws, quick, profile):
                 assert racing.json()["error"]["code"] == "room_archived"
             response = await client.get(f"{path}/messages")
             response.raise_for_status()
-            assert response.json()["messages"] == expected, (
+            assert response.json()["messages"] == answered_no(*expected), (
                 "archive/send race changed history"
             )
             assert await _archive_room(client, room) == receipt
@@ -659,7 +660,7 @@ async def backup_restore(ws, quick, profile):
         assert receipt in api.call("GET", "/v1/rooms/archive", peer.token)["rooms"]
         assert api.call("GET", f"{archived_path}/members", peer.token) == roster
         assert api.call("GET", f"{archived_path}/board/view", peer.token) == board
-        assert api.history(peer, archived_room) == [message]
+        assert api.history(peer, archived_room) == answered_no(message)
         assert api.call("GET", task_path, peer.token) == task
         assert api.call("GET", f"{task_path}/events", peer.token) == task_history
         assert (
@@ -677,7 +678,7 @@ async def backup_restore(ws, quick, profile):
         assert len(history) >= seed_count, (
             "recovery lost writes committed before capture"
         )
-        assert history == expected[: len(history)], (
+        assert history == answered_no(*expected[: len(history)]), (
             "restored history has missing or changed writes"
         )
         assert (
@@ -690,16 +691,16 @@ async def backup_restore(ws, quick, profile):
             == 401
         )
         restored_only = api.send(creator, live_room, "Recovery service is writable")
-        assert api.history(creator, live_room, after=history[-1]["message_id"]) == [
+        assert api.history(creator, live_room, after=history[-1]["message_id"]) == answered_no(
             restored_only
-        ]
+        )
 
     recovery_ms = ms(time.perf_counter() - started)
     recovered.stop()
     with closing(source.api()) as api:
-        assert api.history(creator, live_room, after=written[-1][2]["message_id"]) == [
+        assert api.history(creator, live_room, after=written[-1][2]["message_id"]) == answered_no(
             after_capture
-        ], "restored Server writes changed the source"
+        ), "restored Server writes changed the source"
 
     labels = {"profile": profile, "seed_messages": seed_count}
     transport = "local subprocess carrying the production capture stream"

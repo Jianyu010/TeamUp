@@ -127,6 +127,9 @@ OTHER_TABLES = {
     "room_worker_offers",
     # A restore ends every share that nobody has claimed, so no revoked one comes back.
     "room_shares", "room_share_fences", "room_share_owner_fences",
+    # How a member came in, and which messages carry a mark. Both only shape the answer
+    # ``same_account``, which gives nobody access to anything and takes none away.
+    "member_origins", "message_chat_marks",
 }
 
 # (function, table, change): why no entry is needed, or what a restore undoes.

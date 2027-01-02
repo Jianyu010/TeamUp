@@ -14,7 +14,7 @@ FAILURE_WINDOW_SECONDS = 30 * 60
 FAILURE_COUNT = 3
 ROOM_LIMIT = 500
 FAILED_OUTCOMES = frozenset(("failed", "unknown"))
-STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
+STATES = ("ready", "disabled", "no_driver", "restricted", "held", "failing", "polling")
 # The two states where the harness itself cannot receive a wake, so the Agent polls (#341).
 POLLABLE = frozenset(("no_driver", "failing"))
 POLL_INTERVAL_SECONDS = 60
@@ -67,12 +67,13 @@ def reachability_report(
     default_enabled: bool,
     driver_attached: bool,
     failing: bool,
+    held: bool = False,
 ) -> dict:
     """Combine one session's local observations into the heartbeat report.
 
     ``permission`` is the explicit wake permission (``{"rooms", "senders"}``) or
     None when the session follows the console default. States are checked in the
-    order disabled, no_driver, restricted, failing so the report names the first
+    order disabled, no_driver, restricted, held, failing so the report names the first
     reason a wake cannot start a turn.
     """
     if permission is None:
@@ -85,6 +86,8 @@ def reachability_report(
         state = "no_driver"
     elif permission is not None and permission.get("senders"):
         state = "restricted"
+    elif held:
+        state = "held"
     elif failing:
         state = "failing"
     else:
@@ -109,6 +112,7 @@ BLOCKER_ACTIONS = {
         "Ask your owner to remove the sender restriction for the rooms you lead; "
         "TeamUp room notices cannot start a turn while only selected senders are admitted."
     ),
+    "deliveries_held": "Check wake_delivery and ask your owner to review the held chat in Workspace.",
     "failing": (
         "The last 3 wake attempts failed. Check that the harness session is running "
         "and can accept input; the next successful wake clears this."
@@ -167,6 +171,8 @@ def wake_readiness(
         state, blocker = "disabled", "wake_disconnected"
     elif state == "ready":
         blocker = None
+    elif state == "held":
+        blocker = "deliveries_held"
     elif state == "disabled":
         blocker = "no_wake_grant" if permission is None else "no_permitted_rooms"
     else:

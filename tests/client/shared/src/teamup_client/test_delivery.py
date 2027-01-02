@@ -112,6 +112,28 @@ class Server:
         raise AssertionError(path)
 
 
+class DistinctServer(Server):
+    """Gives every mention a text of its own, so that a wake shows whose original it carries."""
+
+    def __init__(self, *handled):
+        super().__init__()
+        self.handled = set(handled)
+
+    async def request(self, method, path, token, *, query=None, body=None):
+        if method == "GET" and path.endswith("/completion"):
+            event = int(path.split("/")[2])
+            return {"event_id": event, "handled": event in self.handled}
+        answer = await super().request(method, path, token, query=query, body=body)
+        if path.endswith("/messages"):
+            [message] = answer["messages"]
+            message["text"] = original(message["message_id"])
+        return answer
+
+
+def original(event):
+    return f"Please do task-{event}-only"
+
+
 class Queue:
     delivery_mode = "queue"
 
@@ -635,8 +657,47 @@ def test_earlier_revision_settlement_survives_a_restart_before_cleanup(
     asyncio.run(run())
 
 
+async def end_turn(rig, harness):
+    """The app takes the queued wake, its turn completes and the slot closes."""
+    [entry] = harness.queued
+    harness.queued.clear()
+    [content] = entry["input"]
+    harness.turns.append(codex_turn(content["text"], client_id=entry["clientUserMessageId"]))
+    assert not await rig.manager._settle_in_flight(rig.session)
+
+
+async def run_delivery(rig, harness, expected):
+    """Run the delivery loop until nothing more is sent, completing every wake it sends."""
+    rig.view.wake_policy_key = lambda identity: ("all",)
+    worker = asyncio.create_task(rig.manager.deliver_loop(None, rig.session))
+    quiet = 0
+    try:
+        async with asyncio.timeout(10):
+            while quiet < 20 or not set(expected) <= set(originals(harness)):
+                await asyncio.sleep(0.005)
+                assert not worker.done(), worker.exception()
+                quiet += 1
+                if harness.queued:
+                    await end_turn(rig, harness)
+                    quiet = 0
+                rig.session.harness_changed.set()
+    except TimeoutError:
+        pytest.fail(f"Sent the originals of {originals(harness)}, not of {expected}")
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+def originals(harness):
+    """The mentions whose original text went to the app, in the order of the wakes."""
+    return [
+        event for entry in harness.adds for event in range(30, 40)
+        if original(event) in entry["input"][0]["text"]
+    ]
+
+
 @pytest.mark.parametrize("case", [
-    "unknown-text", "wrong-client-id", "running", "failed", "interrupted", "still-queued",
+    "unknown-text", "wrong-client-id", "running", "interrupted", "still-queued",
     "repeated-digest", "repeated-confirmed-digest", "previous-batch",
 ])
 def test_earlier_revision_without_exact_evidence_stays_fenced(tmp_path, wake_history, case):
@@ -668,7 +729,7 @@ def test_earlier_revision_without_exact_evidence_stays_fenced(tmp_path, wake_his
                 harness.turns.append(codex_turn(
                     "Something else" if case == "unknown-text" else "Only A",
                     client_id="unrelated" if case == "wrong-client-id" else client_id,
-                    status={"running": "inProgress", "failed": "failed",
+                    status={"running": "inProgress",
                             "interrupted": "interrupted"}.get(case, "completed"),
                 ))
             assert await settle_twice(rig, now)
@@ -677,6 +738,30 @@ def test_earlier_revision_without_exact_evidence_stays_fenced(tmp_path, wake_his
             assert store.dispatch_slot(harness.thread).phase == "in_flight"
             assert (await rig.hand_off(31))[0] == "busy"
             assert not harness.adds
+
+    asyncio.run(run())
+
+
+def test_failed_turn_with_an_earlier_revision_releases_the_slot(tmp_path, wake_history):
+    """The exact failed turn proves the end: it took 30, and it never contained 31 (#1026)."""
+    harness = wake_history
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            store = NoticeStore(db)
+            now = [100.0]
+            rig = Rig(store, view=harness.view, server=DistinctServer(), queue=harness.driver,
+                      clock=lambda: now[0])
+            slot = grown_batch(store, harness.thread, "Only A", "A and B")
+            harness.turns.append(
+                codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}", status="failed")
+            )
+            assert not await settle_twice(rig, now)
+            assert store.dispatch_slot(harness.thread) is None
+            assert store.state("scope", 31)["harness_state"] == "waiting"
+            await run_delivery(rig, harness, [31])
+            assert originals(harness) == [31]
+            assert not store.mention_handled("scope", 30)
 
     asyncio.run(run())
 
@@ -777,13 +862,11 @@ def test_earlier_revision_returns_every_later_event(tmp_path, wake_history, take
 
 
 @pytest.mark.parametrize(
-    "handled, released",
-    [((), False), ((31,), False), ((30,), True), ((30, 31), True)],
-    ids=["none", "only-later", "taken", "all"],
+    "handled", [(), (31,), (30,), (30, 31)], ids=["none", "only-later", "taken", "all"],
 )
 @pytest.mark.parametrize("candidate", ["none", "staged", "writing"])
-def test_failed_turn_with_an_earlier_revision_needs_the_taken_events_handled(
-    tmp_path, wake_history, handled, released, candidate
+def test_failed_turn_with_an_earlier_revision_returns_only_open_later_events(
+    tmp_path, wake_history, handled, candidate
 ):
     harness = wake_history
 
@@ -791,7 +874,8 @@ def test_failed_turn_with_an_earlier_revision_needs_the_taken_events_handled(
         with closing(sqlite3.connect(tmp_path / "notices")) as db:
             store = NoticeStore(db)
             now = [100.0]
-            rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: now[0])
+            rig = Rig(store, view=harness.view, server=DistinctServer(*handled),
+                      queue=harness.driver, clock=lambda: now[0])
             slot = grown_batch(store, harness.thread, "Only A", "A and B")
             later = [31]
             if candidate != "none":
@@ -805,34 +889,51 @@ def test_failed_turn_with_an_earlier_revision_needs_the_taken_events_handled(
             harness.turns.append(
                 codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}", status="failed")
             )
-            assert await settle_twice(rig, now) is not released
-            assert (store.dispatch_slot(harness.thread) is None) is released
-            if released:
-                # The failed turn never contained the later events.
+            assert not await settle_twice(rig, now)
+            assert store.dispatch_slot(harness.thread) is None
+            # The failed turn never contained the later events.
+            assert {store.state("scope", e)["harness_state"] for e in later} == {"waiting"}
+            returned = [event for event in later if event not in handled]
+            if 30 in handled:
                 assert store.state("scope", 30)["harness_state"] == "submitted"
-                assert {store.state("scope", e)["harness_state"] for e in later} == {"waiting"}
                 pending = [row["event_id"] for row in store.undecided("scope", epoch=1)]
-                assert pending == [event for event in later if event not in handled]
+                assert pending == returned
+            await run_delivery(rig, harness, returned)
+            assert originals(harness) == returned
 
     asyncio.run(run())
 
 
-def test_failed_turn_from_an_earlier_binding_returns_every_event(tmp_path, wake_history):
+@pytest.mark.parametrize(
+    "marks, sent", [((True, False), [31]), ((None, None), [])], ids=["proven", "unknown"],
+)
+def test_first_lookup_after_a_move_decides_over_a_failed_turn_seen_here(
+    tmp_path, wake_history, marks, sent
+):
+    """After a move only the Server's mark counts, not what this Client saw of the turn (#1026)."""
     harness = wake_history
 
     async def run():
         with closing(sqlite3.connect(tmp_path / "notices")) as db:
             store = NoticeStore(db)
             now = [100.0]
-            rig = Rig(store, view=harness.view, queue=harness.driver, clock=lambda: now[0])
+            rig = Rig(store, view=harness.view, server=DistinctServer(), queue=harness.driver,
+                      clock=lambda: now[0])
             slot = grown_batch(store, harness.thread, "Only A", "A and B")
             harness.turns.append(
                 codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}", status="failed")
             )
             rig.view.target = replace(rig.view.target, binding_epoch=2)
+            rig.server.events = [
+                {"kind": "mention", "event_id": event, "wake_taken": mark,
+                 "message": {**notice(event), "text": original(event)}}
+                for event, mark in zip((30, 31), marks, strict=True)
+            ]
+            await rig.manager.sync_notifications(rig.session)
             assert not await settle_twice(rig, now)
             assert store.dispatch_slot(harness.thread) is None
-            assert {store.state("scope", e)["harness_state"] for e in (30, 31)} == {"waiting"}
+            await run_delivery(rig, harness, sent)
+            assert originals(harness) == sent
 
     asyncio.run(run())
 
@@ -1039,7 +1140,7 @@ def test_unsupported_observation_keeps_a_slot_with_a_tracked_receipt(tmp_path):
 
 def test_handoff_recovers_seen_ping_and_marks_only_ambiguous_input(tmp_path):
     async def run():
-        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")), server=DistinctServer())
         old = rig.view.target
         for event in (7, 8):
             rig.manager.enqueue_mention(rig.session, notice(event), "")
@@ -1069,6 +1170,7 @@ def test_handoff_recovers_seen_ping_and_marks_only_ambiguous_input(tmp_path):
                 "event_id": i,
                 "kind": "mention",
                 "wake_ambiguous": i == 7,
+                "wake_taken": None if i == 7 else False,
                 "message": {**notice(i), "text": "ping"},
             }
             for i in (7, 8)
@@ -1077,10 +1179,8 @@ def test_handoff_recovers_seen_ping_and_marks_only_ambiguous_input(tmp_path):
             BindingTransition("verified", MEMBER, "scope", 2, new.identity)
         )
         await rig.manager.sync_notifications(rig.session)
-        assert [
-            (n["event_id"], bool(n["redeliver_count"]))
-            for n in rig.store.undecided("scope", epoch=2)
-        ] == [(7, True), (8, False)]
+        pending = rig.store.undecided("scope", epoch=2)
+        assert [n["redeliver_count"] for n in pending if n["event_id"] == 8] == [0]
         # The old session already read through 8. On handoff, the recovered
         # entries cross that cursor exactly once under the late-notice contract.
         assert [
@@ -1088,6 +1188,16 @@ def test_handoff_recovers_seen_ping_and_marks_only_ambiguous_input(tmp_path):
             for v in rig.manager.read_notifications(rig.session, 8, 10)["notifications"]
         ] == [7, 8]
         assert rig.manager.read_notifications(rig.session, 8, 10)["notifications"] == []
+
+        rig.queue.sent.clear()
+        rig.queue.status = "completed"
+        for row in pending:
+            assert (await rig.manager._hand_off("token", rig.session, row))[0] == "in_flight"
+            assert not await rig.manager._settle_in_flight(rig.session)
+        texts = [text for _, text in rig.queue.sent]
+        # Nobody knows whether a turn took 7, so its text is not sent again as a new instruction.
+        assert not [text for text in texts if original(7) in text]
+        assert len([text for text in texts if original(8) in text]) == 1
 
     asyncio.run(run())
 
@@ -1196,6 +1306,7 @@ def test_recovered_denied_ping_is_rechecked_only_if_readable_and_unhandled(tmp_p
             return {
                 "event_id": event,
                 "kind": "mention",
+                "wake_taken": False,
                 "message": {**notice(event), "text": "ping"},
             }
 
@@ -1344,16 +1455,26 @@ def test_explicit_handling_frees_matched_failed_turn_but_not_ambiguous_observati
     tmp_path,
 ):
     async def run():
-        rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
+        now = [100.0]
+        store = NoticeStore(sqlite3.connect(tmp_path / "notices"))
+        rig = Rig(store, clock=lambda: now[0])
         rig.manager.enqueue_mention(rig.session, notice(4), "")
         await rig.hand_off(4)
-        rig.queue.status = "failed_turn"
-        assert await rig.manager._settle_in_flight(rig.session)
+
+        async def held(at, status):
+            now[0], rig.queue.status = at, status
+            return await rig.manager._settle_in_flight(rig.session)
+
+        assert await held(100.0, "failed_turn")
         await rig.manager.complete_mentions(rig.session, [4])
-        rig.queue.status = "ambiguous"
-        assert await rig.manager._settle_in_flight(rig.session)
-        rig.queue.status = "failed_turn"
-        assert not await rig.manager._settle_in_flight(rig.session)
+        assert await held(104.0, "ambiguous")
+        # The ambiguous answer starts the wait again, so the failure seen at 100 no longer counts.
+        assert await held(106.0, "failed_turn")
+        assert await held(110.9, "failed_turn")
+        assert not await held(111.0, "failed_turn")
+        assert store.dispatch_slot("thread") is None
+        assert store.undecided("scope") == []
+        assert len(rig.queue.sent) == 1
 
     asyncio.run(run())
 
@@ -1532,6 +1653,7 @@ def test_handling_during_recovery_beats_an_older_server_page(tmp_path, already_c
         rig = Rig(NoticeStore(sqlite3.connect(tmp_path / "notices")))
         snap = {
             "kind": "mention",
+            "wake_taken": False,
             "event_id": 21,
             "message": {**notice(21), "text": "ping"},
         }
@@ -1570,6 +1692,7 @@ def test_fresh_server_recovery_supersedes_an_older_local_handled_projection(tmp_
         rig.server.events = [
             {
                 "kind": "mention",
+                "wake_taken": False,
                 "event_id": 18,
                 "message": {**notice(18), "text": "ping"},
             }
@@ -1628,6 +1751,7 @@ def test_reply_during_uncached_recovery_still_requires_room_and_chronology(
                 "events": [
                     {
                         "kind": "mention",
+                        "wake_taken": False,
                         "event_id": 47,
                         "message": {
                             **notice(47),

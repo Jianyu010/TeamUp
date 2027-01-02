@@ -135,13 +135,19 @@ def test_board_gate_mcp(ws):
             )
             board = await tool(b, "get_board", room_id=room)
             await tool(b, "ack_board", room_id=room, version=board["version"])
+            # A Board refusal keeps a reviewable draft: after the acknowledgement the
+            # same message under the same key may be resubmitted, a different one may not.
             await tool(
-                b, "send_message", room_id=room, client_message_id="x", text="ok"
+                b,
+                "send_message",
+                room_id=room,
+                client_message_id="x",
+                text="too early",
             )
             texts = [
                 m["text"]
                 for m in (await tool(a, "read_messages", room_id=room))["messages"]
             ]
-            assert texts == ["ok"]
+            assert texts == ["too early"]
 
     asyncio.run(asyncio.wait_for(run(), allow(60)))

@@ -168,11 +168,17 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/architecture-failed` | `2 · Architecture` (dependency direction) |
 | `gate/linux-ut-server-failed` | `3 · Linux UT · Server` |
 | `gate/linux-ut-client-failed` | `3 · Linux UT · Client` |
+| `gate/linux-ut-operations-failed` | `3 · Linux UT · Operations` |
 | `gate/linux-ut-failed` | `3 · Linux UT` |
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
+| `gate/linux-st-identity-failed` | `3 · Linux ST · Identity` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
-| `gate/ai-review-failed` | `3 · AI Review` run failed |
+| `gate/linux-st-workers-mentions-failed` | `3 · Linux ST · Workers · Mentions` |
+| `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
+| `gate/linux-st-workers-local-errors-failed` | `3 · Linux ST · Workers · Local Errors` |
+| `gate/linux-st-workers-lifecycle-failed` | `3 · Linux ST · Workers · Lifecycle` |
+| `gate/ai-review-failed` | `3 · AI Review` run failed for this pull request number and exact head commit |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
 | `gate/workflow-lint-failed` | `2 · Workflow Lint` (actionlint and zizmor) |
@@ -183,9 +189,11 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-cross-failed` | `3 · Linux ST · 跨组件` |
 | `gate/windows-ut-server-members-failed` | `3 · Windows UT · Server Members` |
 | `gate/windows-ut-server-failed` | `3 · Windows UT · Server` |
+| `gate/windows-ut-server-core-failed` | `3 · Windows UT · Server Core` |
 | `gate/windows-ut-client-failed` | `3 · Windows UT · Client` |
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
+| `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
 | `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
@@ -255,10 +263,16 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/architecture-failed | E99695 | Dependency direction check failed |
 | gate/linux-ut-server-failed | E99695 | Linux Server unit tests failed |
 | gate/linux-ut-client-failed | E99695 | Linux Client unit tests failed |
+| gate/linux-ut-operations-failed | E99695 | Linux operations unit tests failed |
 | gate/linux-ut-failed | E99695 | Linux Server member, script, WSL and Node unit tests failed |
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
+| gate/linux-st-identity-failed | E99695 | Linux chat identity, wake and remote worker integration tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
+| gate/linux-st-workers-mentions-failed | E99695 | Linux worker early mention integration tests failed |
+| gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
+| gate/linux-st-workers-local-errors-failed | E99695 | Linux worker local error tests failed |
+| gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
@@ -270,9 +284,11 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-cross-failed | E99695 | Cross-component system tests failed |
 | gate/windows-ut-server-members-failed | E99695 | Windows Server member unit tests failed |
 | gate/windows-ut-server-failed | E99695 | Windows Server unit tests failed |
+| gate/windows-ut-server-core-failed | E99695 | Windows Server core unit tests failed |
 | gate/windows-ut-client-failed | E99695 | Windows Client unit tests failed |
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |
+| gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
 | gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
@@ -280,5 +296,5 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-javascript-failed | E99695 | Windows JavaScript tests failed |
 | gate/linux-st-cross-move-failed | E99695 | Linux connection move and credential system tests failed |
 | gate/linux-st-cross-personal-failed | E99695 | Linux personal client and rejected session system tests failed |
-| gate/system-test-results-failed | E99695 | A cross-component system test job did not pass in this run |
+| gate/system-test-results-failed | E99695 | A cross-component or Windows integration job did not pass in this run |
 | gate/windows-coverage-failed | E99695 | Windows doesn't cover a test Linux ran |

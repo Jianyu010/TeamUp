@@ -402,6 +402,121 @@ test("a write refused for a revoked session has Workspace clear the views at onc
     assert.equal(delays.includes(0), true, "the next Workspace poll has to run now");
 })(), "a write refused for a revoked session has Workspace clear the views at once"));
 
+// #1020 F6: the box shows the setting that the Client has saved, never a guess. ``client``
+// holds the saved value, says how it answers a change, and whether it can still be read.
+async function changeOwnerRelease(client) {
+  installDom();
+  document.getElementById("stage").hidden = true;  // as the page starts
+  const asked = [];
+  let readAgain = false;
+  const {refresh, get} = await loadConsole((path, init) => {
+    if (path === "/api/workspace") return liveWorkspace();
+    if (path !== "/api/codex-owner-release") return {};
+    if (init.method === "POST") {
+      asked.push(JSON.parse(init.body));
+      return client.change(asked.at(-1).enabled);
+    }
+    readAgain = asked.length > 0;
+    if (client.unreadable) throw new TypeError("connection lost");
+    return {state: "ready", enabled: client.saved};
+  });
+  await refresh();
+  await flush();
+  const box = get("codex-owner-release");
+  assert.equal(get("release-option").hidden, false);
+  assert.equal(box.checked, client.saved);
+  const wanted = !client.saved;
+  box.checked = wanted;
+  box.fire("change");
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [{enabled: wanted}]);
+  assert.equal(get("login-preference-status").hidden, false, "the owner is told nothing");
+  assert.equal(box.disabled, false);
+  return {box, readAgain, shown: !get("release-option").hidden};
+}
+
+for (const saved of [true, false]) {
+  const before = saved ? "on" : "off";
+  const after = saved ? "off" : "on";
+  for (const [name, lost, change] of [
+    [`a refused change leaves owner release shown as ${before}`, false,
+      () => () => ({httpStatus: 503, body: {state: "unavailable"}})],
+    [`owner release is shown as ${after} when only the answer to the change was lost`, true,
+      (client) => (enabled) => { client.saved = enabled; throw new TypeError("connection lost"); }],
+    [`owner release is shown as ${before} when the change itself was lost`, true,
+      () => () => { throw new TypeError("connection lost"); }],
+  ]) {
+    test(name, async () => within((async () => {
+      const client = {saved};
+      client.change = change(client);
+      const {box, readAgain, shown} = await changeOwnerRelease(client);
+      if (lost) assert.equal(readAgain, true, "the page did not read the setting again");
+      assert.equal(shown, true);
+      assert.equal(box.checked, client.saved, "the box shows a value that the Client has not saved");
+    })(), name));
+  }
+}
+
+test("owner release is hidden when nobody knows whether the change was saved", async () => within((async () => {
+  const client = {saved: true};
+  client.change = () => { client.unreadable = true; throw new TypeError("connection lost"); };
+  const {readAgain, shown} = await changeOwnerRelease(client);
+  assert.equal(readAgain, true, "the page did not read the setting again");
+  assert.equal(shown, false, "the box shows an unknown value");
+})(), "an unknown owner release setting"));
+
+// #1020 F8: what the owner reads when the review, or the release after a good review, is refused.
+async function refusedRelease({review, release}) {
+  installDom();
+  document.getElementById("stage").hidden = true;
+  const refusal = body => ({httpStatus: body.state === "blocked" ? 409 : 503, body});
+  const sent = [];
+  const {refresh, get} = await loadConsole((path, init) => {
+    if (path === "/api/workspace") {
+      return {...liveWorkspace(), sessions: [{...session, wake_delivery: {state: "ambiguous", reason: "turn_uncertain"}}]};
+    }
+    if (path === "/api/codex-owner-release") return {state: "ready", enabled: true};
+    if (path === "/api/sessions/release-review") {
+      return review ? refusal(review) : {state: "ready", eligible: true, queue: "empty", token: "e".repeat(64),
+        mentions: [{event_id: "41", room_id: DM, message_id: "32", handled: true}]};
+    }
+    if (path !== "/api/sessions/release-chat") return {};
+    sent.push(JSON.parse(init.body).token);
+    return refusal(release);
+  });
+  await refresh();
+  await flush();
+  await refresh();  // the setting is known now, so the list offers the review
+  const open = get("sessions").children.find(child => child.textContent === "Review blocked mentions");
+  assert.ok(open, "the page offers no review");
+  open.fire("click");
+  await flush();
+  if (!review) {
+    get("release-idle").checked = true;
+    get("release-checks").fire("change");
+    assert.equal(get("release-confirm").disabled, false, "the release can't be confirmed");
+    get("release-confirm").fire("click");
+    await flush();
+  }
+  assert.equal(sent.length, review ? 0 : 1);
+  assert.equal(get("release-refresh").hidden, false, "the owner can't review again");
+  return get("release-status").textContent;
+}
+
+test("a refused release names the queue as the reason, as a refused review does", async () => within((async () => {
+  const release = {state: "blocked", released: false};
+  const general = await refusedRelease({release});
+  assert.match(general, /Release could not be confirmed/);
+  assert.equal(await refusedRelease({release: {state: "unavailable"}}), general);
+  for (const [queue, advice] of [["pending", /queue/], ["unknown", /connection/]]) {
+    const text = await refusedRelease({release: {...release, queue}});
+    assert.match(text, advice);
+    assert.notEqual(text, general, queue);
+    assert.equal(text, await refusedRelease({review: {state: "blocked", eligible: false, queue}}), queue);
+  }
+})(), "a refused release"));
+
 // The Board editor on Native: each outcome of a publication, as the page shows it.
 async function openBoardEditor(publish) {
   installDom();

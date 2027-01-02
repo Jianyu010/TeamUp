@@ -20,6 +20,7 @@ from secrets import token_urlsafe
 import pytest
 from teamup_server.collaboration import Collaboration, CollaborationError
 
+from tests._same_account import answered_no
 from tests.fixtures.room_visibility import make_main_database as main_fixture
 
 _PASSWORD = "a sufficiently long password"
@@ -233,8 +234,17 @@ def test_a_database_written_by_the_previous_release_answers_as_that_release_did(
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 20
         assert connection.execute("SELECT COUNT(*) FROM rooms WHERE visible_to_enabled").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM room_visible_to").fetchone()[0] == 0
-    # Every answer the previous release gave is given again, key for key.
-    assert main_fixture.answers(svc, members, recorded["rooms"]) == recorded["answers"]
+    # Every answer the previous release gave is given again, key for key. A row of history now also
+    # says that its sender isn't another session of the reader's account.
+    expected = {
+        name: {
+            read: {**answer, "messages": answered_no(*answer["messages"])}
+            if read.endswith(":messages") and isinstance(answer, dict) else answer
+            for read, answer in mine.items()
+        }
+        for name, mine in recorded["answers"].items()
+    }
+    assert main_fixture.answers(svc, members, recorded["rooms"]) == expected
     assert recorded["answers"]["bobby"]["private:messages"]["messages"], "the fixture has content"
     assert not _contains_key(recorded["answers"], "visible_to_enabled")
 

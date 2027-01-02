@@ -253,6 +253,8 @@ _MEMBER_BINDING_SCHEMA = (
     """,
 )
 _PRESERVE_FORMER_BATCH_AMBIGUITY = """
+    wake_proof = CASE WHEN wake_attempt_epoch > 0 AND wake_attempt_epoch < ? AND wake_proof = '[]'
+        THEN NULL ELSE wake_proof END,
     former_batch_ambiguous = CASE
         WHEN wake_attempt_epoch > 0 AND wake_attempt_epoch < ? AND wake_attempt_number IS NULL THEN 1
         ELSE former_batch_ambiguous
@@ -924,6 +926,10 @@ _DEAF_REASONS = {
         "wake admits only selected senders, so TeamUp notices cannot start a turn",
         "Ask your owner to remove the sender restriction for this room",
     ),
+    "held": (
+        "deliveries are held back because the end of a turn is unknown",
+        "Ask the owner to review the held chat in Workspace",
+    ),
     "failing": (
         "the last 3 wake attempts failed",
         "Check that the harness session is running and can accept input",
@@ -1417,6 +1423,62 @@ def _binding_row(connection: sqlite3.Connection, member_id: str) -> sqlite3.Row:
     ).fetchone()
 
 
+def _origin_kind(fields: dict) -> str:
+    if fields == {"origin": "normal"}:
+        return "normal"
+    if fields.keys() == {"origin", "requester_member_id"} and fields["origin"] == "worker":
+        # A requester is context, never a credential or a member lookup.
+        _origin_identifier(fields["requester_member_id"])
+        return "worker"
+    raise CollaborationError("invalid_request")
+
+
+def _origin_identifier(value: object) -> str:
+    if isinstance(value, str) and len(value) == 36:
+        try:
+            canonical = str(UUID(value))
+        except ValueError:
+            pass
+        else:
+            if canonical == value.lower():
+                return canonical
+    raise CollaborationError("invalid_request")
+
+
+def _member_origin(connection: sqlite3.Connection, member_id: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT origin, cutoff_message_id FROM member_origins WHERE member_id = ?", (member_id,)
+    ).fetchone()
+
+
+def _record_origin(
+    connection: sqlite3.Connection, member_id: str, owner: str, kind: str, now: str
+) -> dict:
+    if _member_origin(connection, member_id) is not None:
+        raise CollaborationError("conflict")
+    if kind == "normal":
+        binding = _binding_row(connection, member_id)
+        if binding is None or binding["binding_pinned"]:
+            raise CollaborationError("binding_pinned")
+    cutoff = connection.execute(
+        "SELECT last_id FROM id_counters WHERE counter = 'message_id'"
+    ).fetchone()[0]
+    connection.execute(
+        """INSERT INTO member_origins
+           (member_id, owner_id, origin, recorded_at, cutoff_message_id) VALUES (?, ?, ?, ?, ?)""",
+        (member_id, owner, kind, now, cutoff),
+    )
+    return {"member_id": member_id, "origin": kind, "recorded_at": now, "cutoff_message_id": cutoff}
+
+
+def _enrolled_profile(connection: sqlite3.Connection, member_id: str, include_origin: bool) -> dict:
+    profile = _read_member_profile(connection, member_id)
+    if include_origin:
+        record = _member_origin(connection, member_id)
+        profile.update(dict(record) if record else {"origin": "unknown", "cutoff_message_id": None})
+    return profile
+
+
 def _binding_details(row: sqlite3.Row, now_us: int) -> dict:
     cooldown, remaining = _cooldown_projection(row["cooldown_until_us"], now_us)
     return {
@@ -1528,7 +1590,7 @@ def _room_member(
             r.revived_into_room_id, rm.read_board_version,
             CASE WHEN r.archived_at IS NULL OR {parent_visible} THEN c.parent_room_id END AS parent_room_id,
             c.created_at, c.expires_us, c.expires_us <= teamup_now_us() AS lease_expired,
-            rm.acked_board_version, rm.joined_after, rm.membership_id
+            rm.acked_board_version, rm.joined_after, rm.membership_id, rm.member_id
         FROM room_members AS rm JOIN rooms AS r ON r.room_id = rm.room_id
         LEFT JOIN child_rooms AS c ON c.room_id = r.room_id
         WHERE rm.room_id = ? AND rm.member_id = ?
@@ -2325,6 +2387,58 @@ def _retired_sender(row: sqlite3.Row) -> dict:
     return {"sender_retired": True} if row["sender_retired"] else {}
 
 
+def _mark_chat_message(
+    connection: sqlite3.Connection, sender: str, message_id: int
+) -> None:
+    # Only reached on first insert. A downgrade can leave even a normal
+    # member pinned. A later release cannot change where this message came from.
+    # Only explicit zero proves the binding is unpinned. A legacy NULL gets no mark.
+    connection.execute(
+        """INSERT INTO message_chat_marks (message_id, sender_member_id, binding_epoch)
+           SELECT ?, member_id, binding_epoch FROM member_bindings
+           WHERE member_id = ? AND bound = 1 AND binding_pinned = 0""",
+        (message_id, sender),
+    )
+
+
+def _annotate_delivery(
+    connection: sqlite3.Connection, reader: str, rows: list[dict], *, events: bool = False
+) -> list[dict]:
+    """Evaluate one authorized page in its read transaction, without changing stored messages."""
+    def candidate(row: dict) -> int | None:
+        if not events:
+            return row["message_id"]
+        if row["kind"] in ("mention", "dm"):
+            return row["message"]["message_id"]
+        return None
+
+    ids = [candidate(row) for row in rows]
+    trusted: set[int] = set()
+    if any(ids):
+        matches = connection.execute(
+            """
+            SELECT m.message_id FROM messages AS m
+            JOIN message_chat_marks AS mark ON mark.message_id = m.message_id
+                AND mark.sender_member_id = m.sender_member_id AND mark.binding_epoch > 0
+            JOIN members AS sender ON sender.member_id = m.sender_member_id
+            JOIN member_origins AS o ON o.member_id = sender.member_id AND o.owner_id = sender.owner_id
+            JOIN accounts AS a ON a.owner_id = sender.owner_id AND a.disabled = 0
+            JOIN members AS reader ON reader.owner_id = a.owner_id AND reader.member_id = ?
+            WHERE m.message_id IN (SELECT value FROM json_each(?))
+                AND sender.member_id != reader.member_id AND sender.retired = 0 AND reader.retired = 0
+                AND o.origin = 'normal' AND typeof(o.cutoff_message_id) = 'integer'
+                AND o.cutoff_message_id >= 0 AND m.message_id > o.cutoff_message_id
+                AND typeof(mark.binding_epoch) = 'integer'
+                AND NOT EXISTS (SELECT 1 FROM room_system_lines WHERE message_id = m.message_id)
+            """,
+            (reader, json.dumps(ids)),
+        )
+        trusted.update(record[0] for record in matches)
+    for row, message_id in zip(rows, ids, strict=True):
+        row["same_account"] = message_id in trusted
+    return rows
+
+
 def _history_message(row: sqlite3.Row) -> dict:
     return {**_room_message(row), **_retired_sender(row)}
 
@@ -3116,8 +3230,16 @@ class Collaboration:
         self._write_turn: tuple[str, float] | None = None
         # Health-check state (docs/modules/server-health.md). Recording never waits.
         self._last_commit: float | None = None
-        self._storage_errors: dict[str, tuple[float, int]] = {}
+        # Each fault: its first time, the sequence number of its latest record, and the
+        # time of a fault of the same kind that came while a commit was finishing.
+        self._storage_errors: dict[str, tuple[float, int, float | None]] = {}
         self._storage_error_seq = 0
+        # The record's own lock. It is held only while the record changes or is read,
+        # never across a write, so no stuck write keeps the health check from answering.
+        self._storage_errors_lock = Lock()
+        # The sequence number of the commit that is finishing, and whether it is the
+        # write test, while one is.
+        self._committing: tuple[int, bool] | None = None
         self._storage_closed_at: float | None = None
         # In a write transaction of a serving Server, the one time that everything in it uses.
         self._transaction_time: ContextVar[datetime | None] = ContextVar("transaction_time", default=None)
@@ -3487,6 +3609,9 @@ class Collaboration:
             if version < 14:
                 self._migrate_wake_batches(connection)
                 connection.execute("PRAGMA user_version = 14")
+            # Version 20 databases can predate wake proof. NULL means unknown.
+            if "wake_proof" not in {row["name"] for row in connection.execute("PRAGMA table_info(inbox_events)")}:
+                connection.execute("ALTER TABLE inbox_events ADD COLUMN wake_proof TEXT")
             self._migrate_trusted_pool(connection, version)
             if version < 15:
                 connection.execute("PRAGMA user_version = 15")
@@ -3504,6 +3629,32 @@ class Collaboration:
                 connection.execute("PRAGMA user_version = 19")
             self._migrate_access_decisions(connection)
             self._migrate_room_visibility(connection)
+            # These tables are additive. The foreign keys also handle deletes
+            # by older Servers, which enable SQLite foreign keys on every write.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS member_origins (
+                    member_id TEXT PRIMARY KEY REFERENCES members(member_id) ON DELETE CASCADE,
+                    owner_id TEXT NOT NULL REFERENCES accounts(owner_id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL CHECK (origin IN ('normal', 'worker')),
+                    recorded_at TEXT NOT NULL,
+                    cutoff_message_id INTEGER NOT NULL CHECK (cutoff_message_id >= 0)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS member_origins_by_owner ON member_origins(owner_id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS message_chat_marks (
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+                    sender_member_id TEXT NOT NULL REFERENCES member_bindings(member_id) ON DELETE CASCADE,
+                    binding_epoch INTEGER NOT NULL CHECK (binding_epoch > 0)
+                )
+            """)
+            # Revocation deletes the binding but retains historical messages.
+            # Release and takeover update the binding in place, preserving marks.
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS message_chat_marks_by_sender ON message_chat_marks(sender_member_id)
+            """)
             # Short-lived discovery only. Older binaries ignore the table.
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS room_worker_offers (
@@ -5065,16 +5216,20 @@ class Collaboration:
                     end_room_change_group(connection)
                 if write:
                     self._verify_storage()
-                    seq = self._storage_error_seq
-                    if self._storage is not None:
-                        with self._storage_condition:
-                            if self._storage_state not in (
-                                "open", "unguarded", "closing",
-                            ):
-                                raise CollaborationError("storage_closed")
+                    seq = self._begin_commit()
+                    try:
+                        if self._storage is not None:
+                            with self._storage_condition:
+                                if self._storage_state not in (
+                                    "open", "unguarded", "closing",
+                                ):
+                                    raise CollaborationError("storage_closed")
+                                connection.commit()
+                        else:
                             connection.commit()
-                    else:
-                        connection.commit()
+                    except BaseException:
+                        self._abandon_commit(seq)
+                        raise
                     self._note_commit(connection.total_changes > changes_before, seq)
                     self._checkpoint_due = True
                 else:
@@ -5114,27 +5269,70 @@ class Collaboration:
         turn = self._write_turn
         return None if turn is None else (turn[0], monotonic() - turn[1])
 
+    def _begin_commit(self, *, write_test: bool = False) -> int:
+        """Mark the commit that is finishing, with the sequence number of the faults it found.
+
+        A fault of the same kind that comes from now on is not ended by this commit: it
+        keeps the old age until the commit has succeeded, and then counts from its own
+        time.
+        """
+        with self._storage_errors_lock:
+            self._committing = (self._storage_error_seq, write_test)
+            return self._storage_error_seq
+
+    def _abandon_commit(self, seq: int) -> None:
+        """A commit that failed ends no fault, so everything keeps its first time."""
+        # Recording must never raise into a write.
+        with suppress(Exception), self._storage_errors_lock:
+            for name, (first, recorded, _pending) in list(self._storage_errors.items()):
+                if recorded > seq:
+                    self._storage_errors[name] = (first, recorded, None)
+            if self._committing is not None and self._committing[0] == seq:
+                self._committing = None
+
     def _note_storage_error(self, error: BaseException) -> None:
-        """Remember a storage fault by its kind; never waits, raises or writes."""
+        """Remember a storage fault by its kind; never raises and never waits for a write."""
         with suppress(Exception):  # Recording must never raise into a write.
             name = _storage_error_name(error)
             if name is None:
                 return
-            self._storage_error_seq += 1
-            # The same kind again keeps its first time, so that the 30 seconds do not
-            # start again, and takes the new sequence number, so that a commit which
-            # began before it does not end it.
-            first = self._storage_errors.get(name, (monotonic(), 0))[0]
-            self._storage_errors[name] = (first, self._storage_error_seq)
+            now = monotonic()
+            with self._storage_errors_lock:
+                self._storage_error_seq += 1
+                entry = self._storage_errors.get(name)
+                if entry is None:
+                    self._storage_errors[name] = (now, self._storage_error_seq, None)
+                    return
+                first, recorded, pending = entry
+                if self._committing is not None:
+                    committing, write_test = self._committing
+                    if recorded <= committing and (write_test or name != "SQLITE_FULL"):
+                        # The commit that is finishing ends the fault it found. The same
+                        # kind again keeps that first time until the commit has succeeded,
+                        # and takes the new sequence number, so that this commit does not
+                        # end it; then it counts from its own time.
+                        pending = now
+                # The same kind again keeps its first time, so that the 30 seconds do not
+                # start again.
+                self._storage_errors[name] = (first, self._storage_error_seq, pending)
 
     def _note_commit(self, wrote: bool, seq: int, *, write_test: bool = False) -> None:
-        """Record a commit and end the faults it settles; never waits, raises or writes."""
-        with suppress(Exception):  # Recording must never raise into a write.
-            if wrote:
-                self._last_commit = monotonic()
-            for name, (_first, recorded) in list(self._storage_errors.items()):
-                if recorded <= seq and (write_test or name != "SQLITE_FULL"):
+        """Record a commit and end the faults it settles; never raises and never waits for a write."""
+        if wrote:
+            self._last_commit = monotonic()
+        # Recording must never raise into a write.
+        with suppress(Exception), self._storage_errors_lock:
+            for name, (_first, recorded, pending) in list(self._storage_errors.items()):
+                if not (write_test or name != "SQLITE_FULL"):
+                    continue  # only a successful write test ends a full database
+                if recorded <= seq:
                     del self._storage_errors[name]
+                elif pending is not None:
+                    # The commit ended the fault it found; the one of the same kind that
+                    # came while it was finishing counts from its own time.
+                    self._storage_errors[name] = (pending, recorded, None)
+            if self._committing is not None and self._committing[0] == seq:
+                self._committing = None
 
     def seconds_since_commit(self) -> float | None:
         """Seconds since a write that changed something was last committed."""
@@ -5149,7 +5347,8 @@ class Collaboration:
                 "storage_closed",
                 0.0 if closed_at is None else monotonic() - closed_at,
             )
-        errors = self._storage_errors
+        with self._storage_errors_lock:
+            errors = dict(self._storage_errors)
         if not errors:
             return None
         name = min(errors, key=lambda key: errors[key][0])
@@ -5239,8 +5438,12 @@ class Collaboration:
                                 "INSERT INTO teamup_health_write_test VALUES (zeroblob(65536))"
                             )
                             connection.execute("DROP TABLE teamup_health_write_test")
-                            seq = self._storage_error_seq
-                            connection.commit()
+                            seq = self._begin_commit(write_test=True)
+                            try:
+                                connection.commit()
+                            except BaseException:
+                                self._abandon_commit(seq)
+                                raise
                             self._note_commit(True, seq, write_test=True)
                         except BaseException as error:
                             self._note_storage_error(error)
@@ -6265,6 +6468,7 @@ class Collaboration:
         role_description: str | None = None,
         name: str | None = None,
         description: str | None = None,
+        account_origin: dict | None = None,
     ) -> dict:
         if name is not None or description is not None:
             if (
@@ -6277,7 +6481,11 @@ class Collaboration:
             raise CollaborationError("invalid_request")
         digest = _credential_digest(member_token)
         with self._transaction(write=True) as connection:
-            owner = self._enrollment_owner(connection, enrollment_key)
+            provisioning = account_origin is not None
+            owner = self._enrollment_owner(connection, enrollment_key, allow_legacy=not provisioning)
+            kind = _origin_kind(account_origin) if account_origin else None
+            if kind == "normal" and binding_pinned:
+                raise CollaborationError("binding_pinned")
             if (
                 digest is None
                 or self._legacy_owner(digest) is not None
@@ -6302,13 +6510,21 @@ class Collaboration:
                     raise CollaborationError("member_retired")
                 if not compare_digest(existing["token_digest"], digest):
                     raise CollaborationError("conflict")
-                if binding_pinned is not None:
+                member_id = existing["member_id"]
+                if kind or binding_pinned:
+                    record = _member_origin(connection, member_id)
+                    if kind and (not record or record["origin"] != kind):
+                        raise CollaborationError("conflict")
+                    if binding_pinned and record and record["origin"] == "normal":
+                        raise CollaborationError("normal_member_pinned" if provisioning else "conflict")
+                # Explicit re-enrollment is a read of the original decision.
+                if not kind and binding_pinned is not None:
                     connection.execute(
                         "UPDATE member_bindings SET binding_pinned = ? WHERE member_id = ? "
                         "AND (binding_pinned IS NULL OR binding_pinned = 0)",
                         (int(binding_pinned), existing["member_id"]),
                     )
-                return _read_member_profile(connection, existing["member_id"])
+                return _enrolled_profile(connection, member_id, provisioning)
             if (
                 connection.execute(
                     "SELECT 1 FROM members WHERE token_digest = ?", (digest,)
@@ -6349,14 +6565,16 @@ class Collaboration:
                 """,
                 (member_id, int(bool(binding_pinned)), now_iso),
             )
-            return _read_member_profile(connection, member_id)
+            if kind:
+                _record_origin(connection, member_id, owner, kind, now_iso)
+            return _enrolled_profile(connection, member_id, provisioning)
 
     def _owned_member(
         self, connection: sqlite3.Connection, token: str, member_id: str
     ) -> sqlite3.Row:
         owner = self._enrollment_owner(connection, token, allow_legacy=False)
         member = connection.execute(
-            "SELECT retired, role_description FROM members WHERE owner_id = ? AND member_id = ?",
+            "SELECT owner_id, retired, role_description FROM members WHERE owner_id = ? AND member_id = ?",
             (owner, member_id),
         ).fetchone()
         if member is None:
@@ -6676,14 +6894,59 @@ class Collaboration:
                 )
         return frozenset(accepted)
 
-    def list_account_members(self, token: str) -> dict:
+    def record_member_origin(self, token: str, member_id: str, fields: dict) -> dict:
+        with self._transaction(write=True) as connection:
+            member = self._owned_member(connection, token, member_id)
+            if member["retired"]:
+                raise CollaborationError("member_retired")
+            if _member_origin(connection, member_id) is not None:
+                raise CollaborationError("conflict")
+            return _record_origin(connection, member_id, member["owner_id"], _origin_kind(fields), self._now())
+
+    def record_member_origins(self, token: str, members: list) -> dict:
+        with self._transaction() as connection:
+            self._enrollment_owner(connection, token, allow_legacy=False)
+        if not 1 <= len(members) <= 100:
+            raise CollaborationError("invalid_request")
+        # Validate the whole frame before committing any individual decision.
+        seen: set[str] = set()
+        entries = []
+        for entry in members:
+            fields = dict(entry) if isinstance(entry, dict) else {}
+            raw = fields.pop("member_id", None)
+            try:
+                member_id = _origin_identifier(raw)
+            except CollaborationError:
+                member_id = None
+            if member_id is not None:
+                if member_id in seen:
+                    raise CollaborationError("invalid_request")
+                seen.add(member_id)
+            entries.append((member_id, fields))
+
+        results = []
+        for member_id, fields in entries:
+            try:
+                if member_id is None:
+                    raise CollaborationError("invalid_request")
+                self.record_member_origin(token, member_id, fields)
+            except CollaborationError as exc:
+                if exc.code not in {"conflict", "member_retired", "binding_pinned", "not_found", "invalid_request"}:
+                    raise
+                results.append({"member_id": member_id, "status": "refused", "code": exc.code})
+            else:
+                results.append({"member_id": member_id, "status": "recorded"})
+        return {"results": results}
+
+    def list_account_members(self, token: str, *, include_origin: bool = False) -> dict:
         with self._transaction() as connection:
             owner = self._enrollment_owner(connection, token, allow_legacy=False)
             now_us = _utc_micros(self._now_datetime())
             rows = connection.execute(
                 f"""
-                SELECT {_MEMBER_PROFILE}, m.harness_instance_id, m.session_key, b.*
+                SELECT {_MEMBER_PROFILE}, m.harness_instance_id, m.session_key, b.*, o.origin
                 FROM {_PROFILE_TABLES} JOIN member_bindings AS b ON b.member_id = m.member_id
+                LEFT JOIN member_origins AS o ON o.member_id = m.member_id
                 WHERE m.owner_id = ? AND m.retired = 0 AND m.member_id != ?
                 ORDER BY m.member_id
                 """,
@@ -6691,7 +6954,8 @@ class Collaboration:
             )
             return {"members": [
                 {**_member_profile(row), "name": row["role_description"], "description": row["description"],
-                 **_binding_details(row, now_us)}
+                 **_binding_details(row, now_us),
+                 **({"origin": row["origin"] or "unknown"} if include_origin else {})}
                 for row in rows
             ]}
 
@@ -6856,7 +7120,12 @@ class Collaboration:
                 target["harness_instance_id"],
                 target["session_key"],
             ) == (harness_instance_id, session_key)
-            if same_session and compare_digest(target["token_digest"], digest):
+            same_binding = same_session and compare_digest(target["token_digest"], digest)
+            if pin and not (same_binding and binding["binding_pinned"]):
+                record = _member_origin(connection, member_id)
+                if record and record["origin"] == "normal":
+                    raise CollaborationError("normal_member_pinned")
+            if same_binding:
                 change_wake = bool(binding["wake_connected"]) != connect_wake
                 change_pin = binding["binding_pinned"] != pin
                 if force and (change_wake or change_pin):
@@ -7847,6 +8116,9 @@ class Collaboration:
     def _normalized_command_fields(kind: str, parameters: dict) -> dict:
         fields = dict(parameters)
         if kind == "send_message":
+            # The first message owns the mark. Keep old command receipts valid.
+            if type(fields.pop("from_own_chat", False)) is not bool:
+                raise CollaborationError("invalid_request")
             primary = fields.pop("mention_member_id", None)
             targets = fields.get("mention_member_ids")
             if primary is not None and targets is not None:
@@ -7920,7 +8192,10 @@ class Collaboration:
             and room is not None
             and room["version"] != parameters["expected_board_version"]
         ):
-            raise CollaborationError("conflict")
+            # This proof depends on retaining receipts for every live actor
+            # throughout the generation. Never emit it on a receipt mismatch.
+            reason = "stale_board_version" if room["version"] > parameters["expected_board_version"] else None
+            raise CollaborationError("conflict", reason=reason)
 
     def _execute_room_command(
         self, token: _Actor, kind: str, room_id: str | None, parameters: dict
@@ -11750,6 +12025,9 @@ class Collaboration:
         with self._transaction() as connection:
             _member(connection, token)
             return {
+                "message_chat_marks": True,
+                "reachability_held": True,
+                "wake_settlement": True,
                 "version": 1,
                 "server_generation": _server_generation(connection),
                 "commands": list(ROOM_COMMAND_KINDS),
@@ -12403,7 +12681,8 @@ class Collaboration:
         connection.execute("DELETE FROM member_joined_events WHERE room_id = ?", (room_id,))
         # The plus keeps the plan on the few outstanding wakes, not on all of the room's events.
         connection.execute(
-            "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
+            "UPDATE inbox_events SET wake_proof = NULLIF(wake_proof, '[]'), "
+            "wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
             "AND +message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
         )
         notified = [member["member_id"] for member in members]
@@ -14896,7 +15175,11 @@ class Collaboration:
         mention_member_id: str | None = None,
         mention_member_ids: list[str] | None = None,
         wake_event_id: int | None = None,
+        *,
+        from_own_chat: bool = False,
     ) -> dict:
+        if type(from_own_chat) is not bool:
+            raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
             sender = _member(connection, token)["member_id"]
             room = _room_member(connection, room_id, sender, active=True)
@@ -14944,6 +15227,8 @@ class Collaboration:
             message, visible_recipients = self._write_room_message(
                 connection, room_id, room, sender, client_message_id, text, targets, now,
             )
+            if from_own_chat:
+                _mark_chat_message(connection, sender, message["message_id"])
             if wake_event is not None and wake_event["processed_at"] is None:
                 _mark_mention_processed(connection, wake_event, sender, _rfc3339(now))
         self._notify(visible_recipients)
@@ -15028,8 +15313,8 @@ class Collaboration:
         for recipient in recipients:
             connection.execute(
                 """
-                INSERT INTO inbox_events (event_id, member_id, message_id, kind)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO inbox_events (event_id, member_id, message_id, kind, wake_proof)
+                VALUES (?, ?, ?, ?, '[]')
                 """,
                 (
                     _next_id(connection, "event_id"),
@@ -15085,8 +15370,11 @@ class Collaboration:
             return {"dm_id": dm_id, "peer_member_id": peer_member_id}
 
     def send_dm(
-        self, token: str, dm_id: str, client_message_id: str, text: str
+        self, token: str, dm_id: str, client_message_id: str, text: str,
+        *, from_own_chat: bool = False,
     ) -> dict:
+        if type(from_own_chat) is not bool:
+            raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
             sender = _member(connection, token)["member_id"]
             dm = _dm_participant(connection, dm_id, sender)
@@ -15107,6 +15395,8 @@ class Collaboration:
             message = self._write_dm(
                 connection, dm_id, sender, peer, client_message_id, text
             )
+            if from_own_chat:
+                _mark_chat_message(connection, sender, message["message_id"])
             self._liveness.activity(connection, sender, _utc_micros(self._now_datetime()))
         self._notify((peer,))
         return message
@@ -15391,7 +15681,9 @@ class Collaboration:
                 """,
                 (dm_id, cursor, limit),
             )
-            history = {"messages": [dict(record) for record in rows]}
+            history: dict = {
+                "messages": _annotate_delivery(connection, member_id, [dict(record) for record in rows])
+            }
             if watermark is not None:
                 history["expired_through_message_id"] = watermark
                 history["history_truncated"] = cursor < watermark
@@ -15558,7 +15850,9 @@ class Collaboration:
                 newest_first=before is not None,
             )
             result = {
-                "messages": [_history_message(record) for record in rows],
+                "messages": _annotate_delivery(
+                    connection, membership["member_id"], [_history_message(record) for record in rows]
+                ),
                 **_expiry_metadata(
                     membership["expired_through_message_id"], cursor, upper
                 ),
@@ -16364,18 +16658,20 @@ class Collaboration:
         kinds: Iterable[str],
         *,
         unprocessed: bool = False,
+        wake_settlement: bool = False,
     ) -> list[dict]:
         kind_filter = tuple(kinds)
         if not kind_filter:
             raise CollaborationError("invalid_request")
-        with self._transaction() as connection:
+
+        def read_page(connection: sqlite3.Connection) -> tuple[list[dict], list[int]]:
             member_id = _member(connection, token)["member_id"]
             if unprocessed:
                 if "mention" not in kind_filter:
-                    return []
+                    return [], []
                 rows = connection.execute(
                     f"""
-                    SELECT e.event_id, e.kind,
+                    SELECT e.event_id, e.kind, e.wake_proof, e.wake_attempt_epoch,
                         (e.former_batch_ambiguous OR e.wake_attempt_epoch < b.binding_epoch) AS ambiguous,
                         m.message_id, m.room_id, m.dm_id,
                         m.sender_member_id, m.client_message_id, m.text,
@@ -16395,18 +16691,26 @@ class Collaboration:
                     """,
                     (member_id, min(after, _SQLITE_MAX_ID), limit),
                 )
-                return [
+                records = rows.fetchall()
+                pending = [
                     {
                         "event_id": record["event_id"],
                         "kind": record["kind"],
                         "message": _room_message(record),
+                        "wake_taken": (
+                            True if record["wake_proof"] not in (None, "[]") else
+                            False if record["wake_proof"] == "[]"
+                            and record["wake_attempt_epoch"] is None else None
+                        ),
                         **({"wake_ambiguous": True} if record["ambiguous"] else {}),
                     }
-                    for record in rows
+                    for record in records
                 ]
+                marks = [r["event_id"] for r in records if not wake_settlement and r["wake_proof"] == "[]"]
+                return _annotate_delivery(connection, member_id, pending, events=True), marks
             rows = connection.execute(
                 f"""
-                SELECT e.event_id, e.kind, m.message_id, m.room_id, m.dm_id,
+                SELECT e.event_id, e.kind, e.wake_proof, m.message_id, m.room_id, m.dm_id,
                     m.sender_member_id, m.client_message_id, m.text,
                     m.mention_member_id, m.created_at, {_SYSTEM_LINE}, {_ADDITIONAL_MENTIONS}
                 FROM inbox_events AS e
@@ -16431,7 +16735,10 @@ class Collaboration:
                 (member_id, min(after, _SQLITE_MAX_ID), *kind_filter, limit),
             )
             events = []
+            untaken = set()
             for record in rows:
+                if not wake_settlement and record["kind"] == "mention" and record["wake_proof"] == "[]":
+                    untaken.add(record["event_id"])
                 message = (
                     {column: record[column] for column in _DM_EVENT_MESSAGE}
                     if record["kind"] == "dm"
@@ -16467,7 +16774,25 @@ class Collaboration:
                 )
                 events.extend({"kind": "member_joined", **dict(row)} for row in arrivals)
             events.sort(key=lambda event: event["event_id"])
-            return events[:limit]
+            page = events[:limit]
+            marks = [event["event_id"] for event in page if event["event_id"] in untaken]
+            return _annotate_delivery(connection, member_id, page, events=True), marks
+
+        with self._transaction() as connection:
+            page, marks = read_page(connection)
+            if not marks:
+                return page
+
+        # Permissions, marks and page membership may change while waiting for
+        # the writer. Only hand out the freshly authorized page after commit.
+        with self._transaction(write=True) as connection:
+            page, marks = read_page(connection)
+            if marks:
+                connection.executemany(
+                    "UPDATE inbox_events SET wake_proof = NULL WHERE event_id = ? AND wake_proof = '[]'",
+                    ((event_id,) for event_id in marks),
+                )
+        return page
 
     def acknowledge_event(self, token: str, event_id: int) -> None:
         with self._transaction(write=True) as connection:
@@ -16545,12 +16870,32 @@ class Collaboration:
             (member_id, epoch, finished, active_number, active_revision, manifest),
         )
 
+    @staticmethod
+    def _settle_wake_proof(connection, member_id, reserved, taken, coordinates):
+        if taken is None:
+            connection.executemany(
+                """UPDATE inbox_events SET wake_proof = NULL
+                   WHERE member_id = ? AND event_id = ? AND wake_proof = '[]'""",
+                ((member_id, event) for event in reserved),
+            )
+            return
+        if reserved[:len(taken)] != taken:
+            raise CollaborationError("invalid_request")
+        connection.executemany(
+            """UPDATE inbox_events SET wake_proof = ? WHERE member_id = ? AND event_id = ?
+               AND (wake_proof IS NULL OR wake_proof = '[]')""",
+            ((json.dumps(coordinates), member_id, event) for event in taken),
+        )
+
     def wake_batch(
         self, token: str, *, binding_epoch: int, batch_number: int, revision: int,
-        action: str, event_ids: list[int],
+        action: str, event_ids: list[int], taken_event_ids: list[int] | None = None,
     ) -> None:
         if (
             action not in {"reserve", "finish"}
+            or (taken_event_ids is not None and (
+                action != "finish" or any(type(i) is not int or i < 1 for i in taken_event_ids)
+            ))
             or type(binding_epoch) is not int
             or binding_epoch < 1
             or any(type(number) is not int or not 1 <= number <= _SQLITE_MAX_ID for number in (batch_number, revision))
@@ -16575,7 +16920,12 @@ class Collaboration:
                     assert active_revision is not None and manifest is not None
                     if revision < active_revision:
                         return
-                    self._clear_wake_batch_events(connection, member_id, binding_epoch, json.loads(manifest))
+                    reserved = json.loads(manifest)
+                    self._settle_wake_proof(
+                        connection, member_id, reserved, taken_event_ids,
+                        ["batch", binding_epoch, batch_number, revision],
+                    )
+                    self._clear_wake_batch_events(connection, member_id, binding_epoch, reserved)
                     active_number = active_revision = manifest = None
                 elif batch_number <= finished:
                     return
@@ -16616,7 +16966,7 @@ class Collaboration:
             connection.executemany(
                 f"UPDATE inbox_events SET {_PRESERVE_FORMER_BATCH_AMBIGUITY}, "
                 "wake_attempt_epoch = ?, wake_attempt_number = NULL WHERE event_id = ?",
-                ((binding_epoch, binding_epoch, event_id) for event_id in event_ids),
+                ((binding_epoch, binding_epoch, binding_epoch, event_id) for event_id in event_ids),
             )
 
     @staticmethod
@@ -16630,8 +16980,14 @@ class Collaboration:
         )
 
     def wake_attempt(
-        self, token: str, event_id: int, binding_epoch: int, action: str, attempt: int
+        self, token: str, event_id: int, binding_epoch: int, action: str, attempt: int,
+        taken_event_ids: list[int] | None = None,
     ) -> None:
+        if taken_event_ids is not None and (
+            action != "settle" or taken_event_ids not in ([], [event_id])
+            or any(type(i) is not int for i in taken_event_ids)
+        ):
+            raise CollaborationError("invalid_request")
         if action not in {"reserve", "settle", "retract"} or type(attempt) is not int or not 1 <= attempt <= _SQLITE_MAX_ID:
             raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
@@ -16640,7 +16996,10 @@ class Collaboration:
             if binding["binding_epoch"] != binding_epoch:
                 raise CollaborationError("binding_changed")
             if action != "reserve":
-                self._finish_wake_attempt(connection, member_id, event_id, binding_epoch, attempt)
+                self._finish_wake_attempt(
+                    connection, member_id, event_id, binding_epoch, attempt,
+                    [] if action == "retract" else taken_event_ids,
+                )
                 return
             event = self._readable_mention(connection, member_id, event_id)
             if not binding["wake_connected"]:
@@ -16660,12 +17019,13 @@ class Collaboration:
                 f"UPDATE inbox_events SET {_PRESERVE_FORMER_BATCH_AMBIGUITY}, "
                 "wake_attempt_epoch = ?, wake_attempt_number = ?, "
                 "last_wake_epoch = ?, last_wake_attempt = ? WHERE event_id = ?",
-                (binding_epoch, binding_epoch, attempt, binding_epoch, attempt, event_id),
+                (binding_epoch, binding_epoch, binding_epoch, attempt, binding_epoch, attempt, event_id),
             )
 
     @staticmethod
     def _finish_wake_attempt(
-        connection: sqlite3.Connection, member_id: str, event_id: int, epoch: int, attempt: int
+        connection: sqlite3.Connection, member_id: str, event_id: int, epoch: int, attempt: int,
+        taken_event_ids: list[int] | None,
     ) -> None:
         # Cleanup is restricted to the recipient. It reveals no room contents and
         # can run after a Board change. Keep its watermark even if it overtook reserve.
@@ -16679,6 +17039,9 @@ class Collaboration:
         if row is None:
             raise CollaborationError("not_found")
         if (row["wake_attempt_epoch"], row["wake_attempt_number"]) == (epoch, attempt):
+            Collaboration._settle_wake_proof(
+                connection, member_id, [event_id], taken_event_ids, ["single", epoch, attempt],
+            )
             connection.execute(
                 "UPDATE inbox_events SET wake_attempt_epoch = NULL, wake_attempt_number = NULL WHERE event_id = ?",
                 (event_id,),

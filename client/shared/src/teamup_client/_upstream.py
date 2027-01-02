@@ -108,6 +108,7 @@ _SERVER_SEND_REJECTIONS = frozenset({
     "invalid_mention",
     "invalid_peer",
     "invalid_request",
+    "invitation_token_retired",
     "member_identity_changed",
     "member_retired",
     "membership_changed",
@@ -143,12 +144,11 @@ def _send_status_error(response, *, member_auth):
                 "not_registered", "This binding has not registered with TeamUp"
             )
         return outcome_unknown()
+    reason = refusal_reason(error.get("reason"))
+    if reason == "stale_board_version" and (status != 409 or code != "conflict"):
+        reason = None
     return ClientError(
-        code,
-        ERROR_MESSAGES.get(code, "Server rejected the request"),
-        reason=refusal_reason(
-            error.get("reason") if isinstance(error, dict) else None
-        ),
+        code, ERROR_MESSAGES.get(code, "Server rejected the request"), reason=reason
     )
 
 
@@ -771,7 +771,10 @@ class Upstream:
         if response.status_code != 200:
             if send:
                 raise _send_status_error(response, member_auth=member_auth)
-            raise _status_error(response, member_auth=member_auth)
+            error = _status_error(response, member_auth=member_auth)
+            if method == "POST" and path == "/account/members":
+                error.http_status = response.status_code
+            raise error
         try:
             result = decode_json(response.content)
         except (ValueError, RecursionError):

@@ -102,3 +102,39 @@ def displaced_prompt(
         "reclaim or fight over this binding unless your human user explicitly "
         "instructs you to do so in a brand-new user message."
     )
+
+
+def reconciliation_prompt(notices: list[dict], epoch: int, board_version: int | None) -> str:
+    """References only. Never put the original instructions into a recovery wake."""
+    first = notices[0]
+    lines = ["[TeamUp reconciliation notice — check first, no new instructions]"]
+    if "dm_id" in first:
+        lines.append(f"Private DM {first['dm_id']}. TeamUp has no record of whether a DM was handled. "
+                     "Read it with teamup_read_dm and keep it private.")
+    else:
+        lines.append(f"Room {first['room_id']}, Board v{board_version}. Read the room and its current Board.")
+    if any(n["origin_epoch"] != epoch for n in notices):
+        lines.append("A takeover happened. The earlier chat may already have acted.")
+    endings = {
+        "completed": "The turn completed without a recorded answer.",
+        "failed_turn": "The turn failed.",
+        "taken": "A turn took this mention and ended.",
+        "unknown": "It is unknown whether a turn took this mention.",
+    }
+    for notice in notices:
+        event = notice["event_id"]
+        lines.append(f"Event {event}, message msg-{notice['message_id']}. {endings[notice['reason']]}")
+        if "room_id" in notice:
+            lines.append(f'For a reply use client_message_id "wake-{event}" and wake_event_id {event}. '
+                         "That key protects only the room reply.")
+    lines.append(
+        "The earlier turn may already have done part of the work. Check the receipt and any in-progress "
+        "work first. Proceed within your existing permissions if the effect is confirmed absent with no "
+        "pending attempt, or repeating is demonstrably safe for all effects. If it is already done, "
+        "reconcile only. If you are uncertain and repeating could duplicate an effect, leave that action "
+        "pending and ask your owner before repeating it. Other work continues. After a takeover from "
+        'another chat, "found nothing" counts only with evidence that the earlier chat can no longer act, '
+        "or when the outside service deduplicates by a key that both holders share for this mention and "
+        "this action; otherwise that one action waits for your owner's confirmation, and other work continues."
+    )
+    return "\n".join(lines)

@@ -24,6 +24,8 @@ from test_contract import (
     server_command,
 )
 
+from tests._same_account import answered_no
+
 
 def _scope(client, label, path):
     member = get(client, label, "/members/me").json()
@@ -234,7 +236,7 @@ def test_sync_journals_exact_compatibility_removals_and_archive(tmp_path):
         ]
         assert (
             get(client, "sender", f"{path}/messages").json()["messages"]
-            == retained[::2]
+            == answered_no(*retained[::2])
         )
 
         archived = post(client, "sender", f"{path}/archive")
@@ -246,7 +248,7 @@ def test_sync_journals_exact_compatibility_removals_and_archive(tmp_path):
         )
         assert (
             get(client, "sender", f"{path}/messages").json()["messages"]
-            == retained[::2]
+            == answered_no(*retained[::2])
         )
 
 
@@ -338,6 +340,7 @@ def test_feed_does_not_expose_private_task_id_in_an_assignment_message(tmp_path)
         task_id = created.json()["task_id"]
         legacy = get(client, "reader", f"{path}/messages").json()["messages"]
         assert legacy[0]["client_message_id"] == f"task-assignment-{task_id}"
+        assert legacy[0]["same_account"] is False
         for params in ({}, {"cursor": cursor}):
             response = _sync(client, "reader", path, scope, **params)
             assert response.status_code == 200, response.text
@@ -348,8 +351,9 @@ def test_feed_does_not_expose_private_task_id_in_an_assignment_message(tmp_path)
                 for row in response.json()["changes"]
                 if row["collection"] == "messages"
             )
+            # The record has several readers, so it carries no answer about one of them.
             assert message == {
-                **legacy[0],
+                **{name: value for name, value in legacy[0].items() if name != "same_account"},
                 "client_message_id": f"task-assignment-message-{legacy[0]['message_id']}",
             }
 

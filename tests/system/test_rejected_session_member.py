@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.scenarios import _binding_handoff
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import Api, Server, allow, new_secret
@@ -604,6 +605,99 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
                 "releases": 1,
                 "decision": {"state": "rejected", "server_release": "pending"},
             }, f"found {found}{door.story()}"
+
+    client.start()
+    asyncio.run(asyncio.wait_for(exercise(), allow(120)))
+
+
+@pytest.mark.parametrize("answered", ["refused", "lost"])
+def test_a_reconnect_does_not_end_a_request_from_before(stack, monkeypatch, answered):
+    """A reconnect replaces the binding of a session that nobody rejected. The Client still
+    records a refusal that arrives afterwards, so the member can read the Board and go on. If
+    the answer is lost, the member still hears the state of its own request (#1001)."""
+    server, client, door = stack("reconnect1001")
+    thread, witness_thread = str(uuid4()), str(uuid4())
+    results = []
+
+    class Session(_binding_handoff.ClientSession):
+        """Keeps each tool result whole: the session helper returns no metadata of a failure."""
+
+        async def call_tool(self, *args, **kwargs):
+            results.append(await super().call_tool(*args, **kwargs))
+            return results[-1]
+
+    monkeypatch.setattr(_binding_handoff, "ClientSession", Session)
+
+    async def exercise():
+        async with (
+            client.session(thread=witness_thread) as witness,
+            client.session(thread=thread) as sender,
+        ):
+            await witness("register", name="Witness", description="Leads the room.")
+            room = (await witness("create_room", name="Reconnect 1001"))["room_id"]
+            await enter_room(witness, room, join=False)
+            member_id = (
+                await sender("register", name="Sender", description="Stays approved.")
+            )["member_id"]
+            await enter_room(sender, room, join=True)
+            if answered == "refused":
+                await witness(
+                    "publish_board", room_id=room, expected_version=1, rules="New", protocol="New"
+                )
+                await enter_room(witness, room, join=False)
+            method, path = MESSAGE
+            held = door.hold(
+                method, path, door.tokens[thread], at="answer", drop=answered == "lost"
+            )
+
+            async def attempt():
+                try:
+                    result = await sender(
+                        "send_message", room_id=room, client_message_id="early", text="early"
+                    )
+                except AssertionError as refused:
+                    _, content = refused.args[0]
+                    [failed] = [row for row in results if row.content is content]
+                    return content[0].text, failed.meta
+                return f"a result: {result}", None
+
+            send = asyncio.create_task(attempt())
+            await door.until(held.arrived.is_set, "answer to hold")
+            await asyncio.to_thread(server.restart)
+
+            async def connected():
+                while True:
+                    try:
+                        view = await server_view(witness, member_id)
+                        if view["bound"] and view["wake_connected"]:
+                            return
+                    except AssertionError:
+                        pass  # The Client is still connecting again.
+                    await asyncio.sleep(0.2)
+
+            await asyncio.wait_for(connected(), allow(30))
+            held.go.set()
+            answer, meta = await send
+            if answered == "refused":
+                assert answer.startswith("board_ack_required:"), f"found {answer}{door.story()}"
+                await enter_room(sender, room, join=False)
+                order = ["next", "early"]  # The refused one goes out only when asked again.
+            else:
+                assert answer.startswith("command_outcome_unknown:"), (
+                    f"found {answer}{door.story()}"
+                )
+                # The chat reads the state as a sentence. The data is beside the text, not in it.
+                assert "{" not in answer and "State: unknown." in answer, f"found {answer}"
+                assert (meta or {}).get("disposition") == {
+                    "state": "unknown", "reason": "outcome_unknown",
+                    "holds_slot": True, "can_retry": True,
+                }
+                order = ["early", "next"]  # The same request recovers its receipt.
+            for text in order:
+                await sender("send_message", room_id=room, client_message_id=text, text=text)
+            messages = (await witness("read_messages", room_id=room, limit=100))["messages"]
+            posted = [m["text"] for m in messages if m["sender_member_id"] == member_id]
+            assert posted == order, f"found {posted}{door.story()}"
 
     client.start()
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))

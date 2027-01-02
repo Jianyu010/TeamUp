@@ -42,7 +42,7 @@ has no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it
 PRs spend none of the gateway's shared slots. Only members use this reviewer. Accepted guides use the fork verdict.
 Other outside PRs require a maintainer's ``ready``. A review counts only when ``github-actions[bot]`` posted it with the
 head's marker while the successful ``review`` job of a dispatch of that workflow on ``main`` for
-that head was running.
+that PR and head was running.
 When that run ended with no review (the reviewer could not run), the sweep re-runs it, at most
 until its ``REVIEW_RERUNS``-th attempt.
 
@@ -255,7 +255,7 @@ class GitHub:
             if not isinstance(batch, list) or len(batch) > 100:
                 raise urllib.error.URLError(f"invalid check-runs page {page}")
             count = data.get("total_count")
-            if count is not None and type(count) is not int:
+            if type(count) is not int:
                 raise urllib.error.URLError("invalid check-runs count")
             if page == 1:
                 total = count
@@ -466,7 +466,7 @@ class GitHub:
             (
                 str(e.get("created_at") or "")
                 for e in events
-                if e.get("event") == "base_ref_changed"
+                if fork_policy.changes_target(e)
             ),
             default="",
         )
@@ -788,8 +788,14 @@ def _reviews(gh: Any, number: int) -> list[dict[str, Any]]:
     return _memo(gh, ("reviews", number), lambda: gh.reviews(number))
 
 
-def _review_runs(gh: Any, sha: str) -> list[dict[str, Any]]:
-    return _memo(gh, ("review_runs", sha), lambda: gh.review_runs(sha))
+def review_runs_for(gh: GitHub, number: int, sha: str) -> list[dict[str, Any]]:
+    """Only the dispatch naming this PR and head can supply a verdict or consume a retry."""
+    title = f"OpenCode review of #{number} at {sha}"
+    return _memo(
+        gh,
+        ("review_runs", number, sha),
+        lambda: [run for run in gh.review_runs(sha) if run.get("display_title") == title],
+    )
 
 
 def _threads(gh: Any, number: int) -> list[dict[str, Any]]:
@@ -830,7 +836,7 @@ def layer1_verdicts(
         and not pull.get("draft")
         and not _own_reviews(sha, _reviews(gh, number))
     ):
-        runs = _review_runs(gh, sha)
+        runs = review_runs_for(gh, number, sha)
         latest = max(
             runs,
             key=lambda r: str(r.get("run_started_at") or r.get("created_at") or ""),
@@ -947,7 +953,7 @@ def request_review(
     """Start the head's review when nothing else stops the PR; a note for the status ("" if none).
 
     The first time, the review is dispatched (a member's PR only). Afterwards only the sweep acts:
-    it re-runs the head's newest run when that run completed as success, failure or timed out
+    it re-runs this PR's newest run for the head when that run completed as success, failure or timed out
     without a review, has had fewer than ``REVIEW_RERUNS`` attempts and ended
     ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced it) is
     left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
@@ -955,7 +961,7 @@ def request_review(
     if not review_target(pull):
         return ""  # the review takes place on the pull request into main
     number, sha = int(pull["number"]), pull["head"]["sha"]
-    runs = gh.review_runs(sha)
+    runs = review_runs_for(gh, number, sha)
     if not runs:
         if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
             return ""
@@ -1234,7 +1240,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     if review_exempt(paths, policy) or not review_target(pull):
         return problems
     reviews = _reviews(gh, number)
-    review_runs = _review_runs(gh, sha) if _own_reviews(sha, reviews) else []
+    review_runs = review_runs_for(gh, number, sha) if _own_reviews(sha, reviews) else []
     review_issues = review_problems(sha, reviews, review_runs, gh.review_jobs, since)
     if not review_issues:
         review_issues = review_finding_problems(gh, pull, reviews)
@@ -1603,7 +1609,7 @@ def ready_is_stale(events: list[dict[str, Any]]) -> bool:
     changed = [
         str(e.get("created_at") or "")
         for e in events
-        if e.get("event") == "base_ref_changed"
+        if fork_policy.changes_target(e)
     ]
     return bool(added and changed) and str(added[-1].get("created_at") or "") <= max(changed)
 

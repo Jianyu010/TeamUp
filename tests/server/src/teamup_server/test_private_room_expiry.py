@@ -118,6 +118,7 @@ def test_schema_room_dependencies_are_covered_by_purge(tmp_path: Path) -> None:
         "liveness_alerts",
         "liveness_memberships",
         "messages",
+        "message_chat_marks",  # goes with its message
         "task_origins",
         "task_assignments",
         "task_outcomes",

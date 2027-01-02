@@ -10,16 +10,19 @@ import asyncio
 import json
 import os
 import re
+import secrets
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import closing, contextmanager
 
 import pytest
-from teamup_client.ipc import call
+from teamup_client.ipc import ClientError, call, review_worker_request, share_workers
 from test_loop import (
     available_port,
     client_is_ready,
@@ -28,6 +31,8 @@ from test_loop import (
     wait_for_start,
 )
 from test_worker_client_loss import (
+    alive,
+    assert_groups_stopped,
     held,
     journal,
     kill_client,
@@ -46,8 +51,10 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervi
 NOTICE = b"was interrupted when its Client"
 RETIRED = "running_without_process"
 IDENTITY = ("pid", "pgid", "started")
-# The columns of a journal from before the Client linked a process to its answer.
-OLD_COLUMNS = {"task", "grant_id", "number", "kind", "session", "member", "epoch", "state", *IDENTITY}
+# The column a journal has had since the Client linked a process to its answer.
+LINK = "reply_event"
+# The columns a journal has had since a notice goes only to the origin of its entry.
+ORIGIN = ("install_id", "room_id", "lead_id")
 # The supervisor waits 30 seconds before it tries again. Only its own long waits get shorter.
 _IMPATIENT = """
 import asyncio, sys
@@ -57,8 +64,37 @@ def shorter(delay, *args, **kwargs):
     return sleep(1 if own and delay >= 10 else delay, *args, **kwargs)
 asyncio.sleep = shorter
 """
+# A Client that may not signal one group: its second check fails to stop that leftover group.
+_REFUSE_STOP = """
+import os, signal
+_real = os.killpg
+def killpg(pgid, sig):
+    if sig == signal.SIGKILL and pgid == {pgid}:
+        raise PermissionError(1, "Operation not permitted")
+    return _real(pgid, sig)
+os.killpg = killpg
+"""
 
 _STREAM = re.compile(rb"^GET \S*/events[ ?]")
+
+
+def _pieces(source):
+    while data := source.recv(65536):
+        yield data
+
+
+def _requests(source):
+    """Whole requests, however the network cuts them up. The Client gives every body a length."""
+    data = b""
+    for piece in _pieces(source):
+        data += piece
+        while (end := data.find(b"\r\n\r\n") + 4) > 3:
+            length = re.search(rb"\r\ncontent-length: *(\d+)", data[:end], re.IGNORECASE)
+            end += int(length[1]) if length else 0
+            if len(data) < end:
+                break
+            yield data[:end]
+            data = data[end:]
 
 
 class Relay:
@@ -80,6 +116,7 @@ class Relay:
         self.spoiled = None  # The first line of that request.
         self.reads, self.dropped = [], 0  # The first line of each request that went through.
         self.notices = 0  # How often a Client tried to send one.
+        self.lost = 0  # How often one, or its answer, really got lost.
         self.up()
 
     def up(self):
@@ -135,23 +172,29 @@ class Relay:
                     far.close()
                     return
                 self.pairs.add(pair)
-            for source, target, forward in ((near, far, self._request), (far, near, self._answer)):
-                threading.Thread(target=self._pump, args=(pair, state, source, target, forward), daemon=True).start()
+            for source, target, read, forward in (
+                (near, far, _requests, self._request), (far, near, _pieces, self._answer),
+            ):
+                threading.Thread(
+                    target=self._pump, args=(pair, state, read(source), target, forward), daemon=True).start()
 
     def _pump(self, pair, state, source, target, forward):
         try:
-            while (data := source.recv(65536)) and forward(pair, state, target, data):
-                pass
+            for data in source:
+                if not forward(pair, state, target, data):
+                    break
         except OSError:
             pass
         self._end(pair)
 
     def _request(self, pair, state, target, data):
         if NOTICE in data:
+            lose = self.lose
             self.notices += 1
-            if self.lose == "request":
+            if lose == "request":
+                self.lost += 1
                 return False
-            state["lost"] = self.lose == "answer"
+            state["lost"] = lose == "answer"
         if _STREAM.search(data):
             self.streams.add(pair)
         if self.swallow and self.swallow.search(data):
@@ -177,6 +220,7 @@ class Relay:
 
     def _answer(self, pair, state, target, data):
         if state["lost"]:
+            self.lost += 1
             return False
         if state["last"]:
             # Nobody is there any more before the Client has read this answer, and the header
@@ -222,12 +266,17 @@ def two(lab):  # noqa: F811
 
 
 @contextmanager
-def client(lab, name, *, impatient=False, ready=True):  # noqa: F811
+def client(lab, name, *, impatient=False, ready=True, refuse_stop=None):  # noqa: F811
     log, source = lab.root / f"{name}.log", CLIENT_PYTHONPATH
     if impatient:
         hook = lab.root / "impatient"
         hook.mkdir(exist_ok=True)
         (hook / "sitecustomize.py").write_text(_IMPATIENT)
+        source = str(hook) + os.pathsep + source
+    if refuse_stop is not None:
+        hook = lab.root / f"{name}-hooks"
+        hook.mkdir(exist_ok=True)
+        (hook / "sitecustomize.py").write_text(_REFUSE_STOP.format(pgid=refuse_stop))
         source = str(hook) + os.pathsep + source
     with log.open("wb") as output:
         child = subprocess.Popen(
@@ -262,12 +311,11 @@ def marks(lab, task):  # noqa: F811
         return dict(db.execute("SELECT event, state FROM replies WHERE task=?", (task["task_id"],)))
 
 
-def age(lab):  # noqa: F811
-    """Give the journal the columns it had before the link existed."""
+def age(lab, *without):  # noqa: F811
+    """Take columns away from the journal, as a Client that did not write them left it."""
     with journal(lab) as db:
-        for column in [row[1] for row in db.execute("PRAGMA table_info(launches)")]:
-            if column not in OLD_COLUMNS:
-                db.execute(f"ALTER TABLE launches DROP COLUMN {column}")
+        for column in without:
+            db.execute(f"ALTER TABLE launches DROP COLUMN {column}")
 
 
 def sent(lab, task):  # noqa: F811
@@ -344,6 +392,25 @@ def assert_redacted(lab, name, *values):  # noqa: F811
         assert str(value) not in log
 
 
+def lose_client_and_keeper(proc, keeper):
+    """End the Client and one keeper before either can clean up: that turn's group is left running."""
+    os.kill(keeper, signal.SIGSTOP)
+    try:
+        proc.kill()
+        proc.wait(timeout=2)
+    finally:
+        os.kill(keeper, signal.SIGKILL)
+
+
+def assert_no_notice_while(lab, seconds, *tasks):  # noqa: F811
+    """No task's interruption is reported while this much time passes."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        for task in tasks:
+            assert notices(lab, task) == []
+        time.sleep(0.02)
+
+
 def assert_nothing_ran_again(lab, name, expected):  # noqa: F811
     """No turn started twice, and every place that was used is still used."""
     with journal(lab) as db:
@@ -372,7 +439,7 @@ def test_several_old_marks_are_never_guessed_at(lab, two):  # noqa: F811
     assert pid
     with journal(lab) as db:
         db.execute("UPDATE replies SET state='running' WHERE event=?", (first,))
-    age(lab)
+    age(lab, LINK)
     with client(lab, "after"):
         wait_until(lambda: notices(lab, clear) == [f"worker-{clear['task_id']}"])
         wait_until(lambda: "running" not in marks(lab, unclear).values())
@@ -385,7 +452,79 @@ def test_several_old_marks_are_never_guessed_at(lab, two):  # noqa: F811
         assert_nothing_ran_again(lab, "after", {dsh: 4, codex: 2})
 
 
+def test_a_journal_from_before_the_ids_is_settled_in_silence(lab, two):  # noqa: F811
+    """A journal from before a notice named the origin of its entry. Nobody is told, the
+    group that can be proved is still stopped, and the entry is settled, so that the worker
+    answers a new question."""
+    dsh, codex = lab.root / "dsh", lab.root / "codex"
+    with client(lab, "before") as proc:
+        unclear = answered(lab, dsh, "dsh")
+        first = ask(lab, unclear, "one")
+        wait_until(lambda: f"wake-{first}" in sent(lab, unclear))
+        (codex / "hold").write_text("2")
+        clear = lab.create("codex")
+        keeper = held(codex)
+        second = interrupted_answer(lab, dsh, unclear, "two")
+        lose_client_and_keeper(proc, keeper)
+    assert_groups_stopped([dsh], time.monotonic() + 2)
+    assert alive(codex / "cli") and alive(codex / "child")
+    pid = launched(lab, unclear)["pid"]
+    assert pid
+    with journal(lab) as db:
+        db.execute("UPDATE replies SET state='running' WHERE event=?", (first,))
+    age(lab, LINK, *ORIGIN)
+    with client(lab, "after"):
+        # The process proof applies to every entry, also to one that gets no notice.
+        wait_until(lambda: ("leftover_stopped", clear["task_number"], None) in said(lab, "after"))
+        assert not alive(codex / "cli") and not alive(codex / "child")
+        wait_until(lambda: "running" not in marks(lab, unclear).values())
+        assert_no_notice_while(lab, 2, unclear, clear)
+        assert set(marks(lab, unclear)) == {first, second}
+        wait_until(lambda: launched(lab, unclear)["pid"] is None and launched(lab, clear)["pid"] is None)
+        assert_redacted(lab, "after", pid)
+        assert_nothing_ran_again(lab, "after", {dsh: 4, codex: 2})
+        # The worker is no longer held: a new question gets its answer.
+        following = ask(lab, unclear, "three")
+        wait_until(lambda: f"wake-{following}" in sent(lab, unclear))
+        assert turns(dsh) == 5
+
+
+def test_a_group_that_could_not_be_stopped_keeps_its_record(lab):  # noqa: F811
+    """An entry without the three IDs is settled only after its group was stopped. When the
+    stop fails, the record and the mark stay, so that the next start can try again."""
+    dsh = lab.root / "dsh"
+    with client(lab, "before") as proc:
+        task = answered(lab, dsh, "dsh")
+        hold_next(dsh)
+        event = ask(lab, task, "one")
+        keeper = held(dsh)
+        lose_client_and_keeper(proc, keeper)
+    assert alive(dsh / "cli") and alive(dsh / "child")
+    record = launched(lab, task)
+    assert record["pid"]
+    age(lab, LINK, *ORIGIN)
+    with client(lab, "after", refuse_stop=record["pgid"]):
+        wait_until(lambda: ("leftover_stop_failed", task["task_number"], None) in said(lab, "after"))
+        assert_no_notice_while(lab, 2, task)
+        assert {field: launched(lab, task)[field] for field in IDENTITY} == {
+            field: record[field] for field in IDENTITY}
+        assert marks(lab, task) == {event: "running"}
+        assert alive(dsh / "cli") and alive(dsh / "child")
+    with client(lab, "again"):
+        wait_until(lambda: ("leftover_stopped", task["task_number"], None) in said(lab, "again"))
+        assert not alive(dsh / "cli") and not alive(dsh / "child")
+        wait_until(lambda: "running" not in marks(lab, task).values())
+        assert_no_notice_while(lab, 2, task)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert_nothing_ran_again(lab, "again", {dsh: 3})
+        following = ask(lab, task, "two")
+        wait_until(lambda: f"wake-{following}" in sent(lab, task))
+        assert turns(dsh) == 4
+
+
 def test_an_old_mark_without_a_process_is_retired_in_silence(lab):  # noqa: F811
+    """A mark from before the link existed, without a process. The IDs of the entry would
+    allow a notice, so the missing process is the only reason for the silence."""
     dsh = lab.root / "dsh"
     with client(lab, "before"):
         task = answered(lab, dsh, "dsh")
@@ -394,7 +533,7 @@ def test_an_old_mark_without_a_process_is_retired_in_silence(lab):  # noqa: F811
     with journal(lab) as db:
         db.execute("UPDATE replies SET state='running' WHERE event=?", (event,))
         db.execute("UPDATE launches SET pid=NULL, pgid=NULL, started=NULL")
-    age(lab)
+    age(lab, LINK)
     before = messages(lab_reader(lab))
     with client(lab, "after"):
         wait_until(lambda: marks(lab, task)[event] != "running")
@@ -491,7 +630,7 @@ def test_a_notice_lost_on_its_way_arrives_exactly_once(lab, relay, turn, lost): 
             time.sleep(1.5)
             relay.up()
         else:
-            wait_until(lambda: relay.notices)
+            wait_until(lambda: relay.lost)
             relay.lose = None
         wait_until(lambda: room(lab) and notices(lab, task) == [key], 40)
         mentioned = sent(lab, task)[key]["mention_member_id"]
@@ -589,33 +728,111 @@ def give_up(lab, relay, task):  # noqa: F811
     assert notices(lab, task) == [] and relay.notices == 0
 
 
-def test_a_notice_refused_for_good_is_given_up_after_five_tries(lab, relay):  # noqa: F811
-    with unsent(lab, relay) as (task, _):
-        relay.refuse_once = MEMBERSHIP  # The queue keeps that; everything else works.
-        give_up(lab, relay, task)
+def test_a_notice_whose_membership_read_is_refused_once_is_delivered_afterwards(lab, relay):  # noqa: F811
+    """A single refused membership read is temporary under #1001, not final: nothing is given
+    up, and once the read works the notice is delivered once, without a reconnect."""
+    with unsent(lab, relay) as (task, key):
+        relay.refuse_once = MEMBERSHIP  # the queue keeps that read; everything else works
+        relay.up()
+        wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 60)
+        assert given_up(lab, task) == [], "a temporary refusal was counted as final"
+        assert notices(lab, task) == [key] and relay.notices == 1
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        if relay.listener is None:
+            relay.up()  # the queue's room read let the relay go; the next question needs it back
         assert_next_answer(lab, task)
-        assert notices(lab, task) == [] and relay.notices == 0
+        assert notices(lab, task) == [key]
         assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
 
 
-def test_a_notice_left_in_the_queue_holds_up_answers_until_the_client_connects_again(lab, relay):  # noqa: F811
-    """A known limit of the queue, and the contract says so. A repair of the queue changes this test."""
+def test_a_notice_whose_capability_read_fails_more_than_five_times_is_not_given_up(lab, relay):  # noqa: F811
+    """The decisive case of #1001 for the queue: the supervisor's checks work and only the
+    queue's capability read fails, more than five times. An outage never counts toward the
+    old limit; when the read works again the notice is delivered once, without a reconnect,
+    and the next answer is accepted."""
     with unsent(lab, relay) as (task, key):
-        relay.drop = CAPABILITIES
-        give_up(lab, relay, task)
+        relay.drop = CAPABILITIES  # the checks work again, but not yet the queue's own read
+        relay.up()
+        # Each failed capability read leaves one retry line on stderr; the relay sees none of them.
+        def failed_reads():
+            return sum(1 for row in said(lab, "after") if row[0] == "interrupted_retry" and row[1] == task["task_number"])
+
+        wait_until(lambda: failed_reads() >= 6 or given_up(lab, task), 90)
+        assert given_up(lab, task) == [], "an outage was counted toward the limit"
+        assert failed_reads() >= 6
         relay.drop = None
-        refused = ask(lab, task, "refused")
-        wait_until(lambda: marks(lab, task)[refused] in ("sent", "blocked"))
-        assert ("reply_blocked", task["task_number"], "command_pending") in said(lab, "after")
-        assert f"wake-{refused}" not in sent(lab, task) and notices(lab, task) == []
-        ran = turns(lab.root / "dsh")
-        relay.end_streams()
-        wait_until(lambda: notices(lab, task) == [key], 30)
-        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
-        assert_next_answer(lab, task)
+        if relay.listener is None:
+            relay.up()
+        wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 60)
+        assert given_up(lab, task) == []
         assert notices(lab, task) == [key] and relay.notices == 1
-        assert f"wake-{refused}" not in sent(lab, task)
-        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": ran + 1})
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        if relay.listener is None:
+            relay.up()  # the queue's room read let the relay go; the next question needs it back
+        assert_next_answer(lab, task)
+        assert notices(lab, task) == [key]
+        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
+
+
+@contextmanager
+def plain_client(lab, name):  # noqa: F811
+    """The owner's Client without the worker option: it serves the lead's calls and starts
+    no worker, so a queued notice stays where it is."""
+    log = lab.root / f"{name}.log"
+    with log.open("wb") as output:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "teamup_client.main", "serve", "--config", lab.dev.config_path],
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
+            start_new_session=True, stdout=output, stderr=output,
+        )
+        def answers():
+            try:
+                return lab.call("get_board") is not None
+            except ClientError:  # the killed Client's stale socket, or not up yet
+                return False
+
+        try:
+            wait_until(answers)
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
+
+def test_a_notice_refused_for_good_by_a_lost_scope_is_given_up_once(lab, relay):  # noqa: F811
+    """A real final block: the worker's member is removed from the room while its notice is
+    unsent. Then the notice is given up: one redacted line on stderr, no further try, nothing
+    in the room, and the task is settled."""
+    dsh = lab.root / "dsh"
+    with client(lab, "before") as proc:
+        task = answered(lab, dsh, "dsh")
+        key = f"wake-{interrupted_answer(lab, dsh, task, 'one', proc)}"
+    worker = launched(lab, task)["member"]
+    with closing(sqlite3.connect(lab.db)) as db:  # the Server's own record of the membership
+        (membership_id,) = db.execute(
+            "SELECT membership_id FROM room_members WHERE room_id=? AND member_id=?", (task["room_id"], worker)
+        ).fetchone()
+    # The lead removes the worker while the relay still stands: the scope is truly lost. A
+    # plain owner Client serves the lead's calls; it has no supervisor, so nothing is sent yet.
+    with plain_client(lab, "lead"):
+        lab.call("remove_room_member", member_id=worker, membership_id=membership_id)
+    # The relay stays up: with the member gone the queue never reaches the room read that
+    # would make it let go, and the Client meets the final block on its next try.
+    with client(lab, "after", impatient=True):  # its second check settles the turn
+        wait_until(lambda: given_up(lab, task), 60)
+        tries_before = tries(relay, task)
+        time.sleep(3)
+        assert len(given_up(lab, task)) == 1, "a final block is reported in one line"
+        assert tries(relay, task) == tries_before, "the Client went on after the final block"
+        assert notices(lab, task) == [] and relay.notices == 0
+        assert_redacted(lab, "after")
+        assert "running" not in marks(lab, task).values()
+        assert sent(lab, task).get(key) is None
 
 
 def test_a_full_outage_does_not_use_up_a_try(lab, relay):  # noqa: F811
@@ -632,7 +849,7 @@ def test_a_full_outage_does_not_use_up_a_try(lab, relay):  # noqa: F811
         assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
 
 
-@pytest.mark.parametrize("then", ["back", "blocked"])
+@pytest.mark.parametrize("then", ["back", "out_again"])
 def test_other_errors_do_not_use_up_a_try(lab, relay, then):  # noqa: F811
     with unsent(lab, relay) as (task, key):
         before = tries(relay, task)
@@ -653,9 +870,19 @@ def test_other_errors_do_not_use_up_a_try(lab, relay, then):  # noqa: F811
             assert_next_answer(lab, task)
             assert relay.notices == 1 and given_up(lab, task) == []
         else:
+            # Out again, more than five failed reads in all: an outage never counts toward the
+            # old limit (#1001), so nothing is given up, and once the read works the notice is
+            # delivered exactly once.
             relay.drop = CAPABILITIES
-            wait_until(lambda: given_up(lab, task), 30)
-            assert tries(relay, task) == before + 5 and notices(lab, task) == []
+            wait_until(lambda: tries(relay, task) >= before + 6 or given_up(lab, task), 30)
+            assert given_up(lab, task) == [] and notices(lab, task) == []
+            relay.drop = None
+            wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 30)
+            assert notices(lab, task) == [key] and given_up(lab, task) == []
+            if relay.listener is None:
+                relay.up()
+            assert_next_answer(lab, task)
+            assert relay.notices == 1
 
 
 def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noqa: F811
@@ -822,9 +1049,10 @@ def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, t
 
 
 def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(lab, two, relay):  # noqa: F811
-    """The Client is killed after it took up an answer and before a process exists.
+    """An older Client was killed after it took up an answer and before a process existed.
 
-    Nobody can know whether that answer was sent, so the lead gets no message about it.
+    Nobody can know whether that answer was sent, so the lead gets no message about it. A Client
+    since #1057 writes `running` only together with the process, so the test writes the old mark.
     """
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
@@ -832,9 +1060,10 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         others = interrupted_answer(lab, codex, other, "other")
         relay.swallow = task_read(stuck)  # The last thing the worker reads before it starts a process.
         stale = ask(lab, stuck, "stale")
-        wait_until(lambda: marks(lab, stuck)[stale] == "running")
         assert relay.swallowed.wait(15)
         kill_client(proc, [codex])
+    with journal(lab) as db:
+        db.execute("UPDATE replies SET state='running' WHERE event=?", (stale,))
     assert marks(lab, stuck) == {stale: "running"} and launched(lab, stuck)["pid"] is None
     with journal(lab) as db:
         db.execute(f"CREATE TRIGGER refuse BEFORE UPDATE ON replies WHEN OLD.task='{stuck['task_id']}' "
@@ -855,7 +1084,8 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
         wait_until(lambda: marks(lab, stuck) == {stale: "blocked", queued: "sent"})
         assert said(lab, "writable").count((RETIRED, stuck["task_number"], None)) == 1
-        assert f"wake-{stale}" not in sent(lab, stuck) and notices(lab, stuck) == []
+        assert_no_notice_while(lab, 2, stuck)
+        assert f"wake-{stale}" not in sent(lab, stuck)
         assert notices(lab, other) == [f"wake-{others}"]
         assert_nothing_ran_again(lab, "writable", {dsh: 3, codex: 4})
 
@@ -971,3 +1201,343 @@ def test_a_version_that_records_no_process_ran_in_between(lab):  # noqa: F811
         assert set(states) - about_a, f"nothing says that an answer was given up: {states}"
         assert_redacted(lab, "back", linked["pid"])
         assert_nothing_ran_again(lab, "back", {dsh: 3})
+
+
+# --- a consent belongs to the grant it was given for -----------------------------------------------
+
+
+# The trusted interactive session that approves a request: a second session of this Client.
+RECEIVER = {"kind": "codex", "id": "test-agent"}
+
+
+async def once(prompt):
+    return "once"
+
+
+async def dsh_only(prompt):
+    return ["dsh"]
+
+
+@contextmanager
+def lead_daemon(lab):  # noqa: F811
+    """The lead's own Client, for the calls that need one: registering a session, issuing a grant."""
+    lab.dev.socket_path.unlink(missing_ok=True)
+    with lab.dev.daemon():
+        yield
+
+
+def receiver_session(lab):  # noqa: F811
+    """A second session of this Client, in the room: the receiver of an --ask or --on-join grant."""
+    config = json.loads(lab.dev.config_path.read_text())
+    key = secrets.token_urlsafe(32)
+    config["bindings"].append({
+        "harness_instance_id": "target", "session_key": RECEIVER["id"], "binding_key": key,
+        "member_token": secrets.token_urlsafe(32), "harness": RECEIVER["kind"],
+    })
+    lab.dev.config_path.write_text(json.dumps(config))
+    with lead_daemon(lab):
+        room = asyncio.run(call(lab.dev.socket_path, lab.dev.binding_key, "list_rooms", {}))["rooms"][0]["room_id"]
+        member = asyncio.run(call(lab.dev.socket_path, key, "register", {
+            "name": "Receiver", "description": "Approves worker requests in this test."}))
+        asyncio.run(call(lab.dev.socket_path, key, "join_room", {
+            "room_id": room, "client_request_id": "join-receiver"}))
+        board = asyncio.run(call(lab.dev.socket_path, key, "get_board", {"room_id": room}))
+        asyncio.run(call(lab.dev.socket_path, key, "ack_board", {"room_id": room, "version": board["version"]}))
+    return key, member["member_id"], room
+
+
+def grant(lab, room, mode, quota):  # noqa: F811
+    """A grant of this installation for the receiver, with --ask or --on-join and this quota."""
+    lab.policy.unlink(missing_ok=True)
+    subprocess.run(
+        [sys.executable, "-m", "teamup_client.main", "workers", "authorize",
+         "--config", lab.dev.config_path, {"ask": "--ask", "on_join": "--on-join"}[mode],
+         "--receiver", "target", RECEIVER["id"], "--install", "workers",
+         "--room", room, "--workspace", lab.root / "workspace", "--quota", str(quota),
+         "--homes", lab.root, "--allow", "dsh", "--output", lab.policy],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH, "PATH": str(lab.root / "bin")},
+                        home=lab.dev.config_path.parent),
+        stdout=subprocess.DEVNULL, timeout=30, check=True,
+    )
+
+
+def until_available(ask):
+    """The receiver's answer, once the Client has a request to show."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return ask()
+        except ClientError as exc:
+            assert exc.code == "unavailable", exc
+            assert time.monotonic() < deadline, "the receiver was never asked"
+            time.sleep(0.1)
+
+
+def approved_interruption(lab, mode):  # noqa: F811
+    """A first turn that the receiver approved and that the end of its Client interrupted."""
+    key, member, room = receiver_session(lab)
+    with lead_daemon(lab):
+        grant(lab, room, mode, 1)
+    dsh = lab.root / "dsh"
+    (dsh / "hold").write_text("2")
+    with client(lab, "before") as proc:
+        if mode == "ask":
+            task = lab.call("create_task", title=f"[ask:dsh@{member}] Review",
+                            description="test task marker", client_task_id=secrets.token_hex(8))
+            assert until_available(lambda: asyncio.run(review_worker_request(
+                lab.dev.socket_path, key, RECEIVER, room, task["task_id"], once))) == {"state": "reserved"}
+        else:
+            assert until_available(lambda: asyncio.run(share_workers(
+                lab.dev.socket_path, key, RECEIVER, room, dsh_only, automatic=False)))["state"] == "shared"
+            (offer,) = lab.call("list_worker_offers")["offers"]
+            task = lab.call("create_task", title=f"[auto:dsh@{offer['offer_id']}] Review",
+                            description="test task marker", client_task_id=secrets.token_hex(8))
+        held(dsh)
+        kill_client(proc, [dsh])
+    return task, room
+
+
+def test_an_on_join_consent_of_the_same_grant_gives_one_notice(lab):  # noqa: F811
+    """The consent the receiver gave for this grant still holds: the lead is told once."""
+    task, _room = approved_interruption(lab, "on_join")
+    dsh = lab.root / "dsh"
+    pid = launched(lab, task)["pid"]
+    assert pid
+    with client(lab, "after"):
+        wait_until(lambda: notices(lab, task) == [f"worker-{task['task_id']}"])
+        assert sent(lab, task)[f"worker-{task['task_id']}"]["mention_member_id"] == lab.leader
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert turns(dsh) == 2
+        assert_redacted(lab, "after", pid)
+
+
+@pytest.mark.parametrize("mode", ["ask", "on_join"])
+def test_a_consent_of_another_grant_gives_no_notice(lab, mode):  # noqa: F811
+    """A consent is not carried over to another grant, also not for the notice. A new grant of
+    the same installation, room and lead with another quota: nothing is sent, the entry is
+    settled, and one redacted line is written to stderr."""
+    task, room = approved_interruption(lab, mode)
+    dsh = lab.root / "dsh"
+    pid = launched(lab, task)["pid"]
+    assert pid
+    with lead_daemon(lab):
+        grant(lab, room, mode, 2)
+    with client(lab, "after"):
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert_no_notice_while(lab, 2, task)
+        assert turns(dsh) == 2
+        lines = [row for row in said(lab, "after") if "interrupt" in row[0]]
+        assert len(lines) == 1, lines
+        assert_redacted(lab, "after", pid)
+
+
+@pytest.mark.parametrize("scope", ["once", str(uuid.UUID(int=1))], ids=["ask", "on_join"])
+def test_a_direct_grant_tells_the_lead_whatever_an_older_consent_was(lab, scope):  # noqa: F811
+    """A direct grant needs no consent, so an older --ask or --on-join grant of the entry
+    doesn't silence the notice. No Client leaves this state today, because the titles of the
+    tasks differ between the grants. The test writes the older grant into the journal."""
+    dsh = lab.root / "dsh"
+    (dsh / "hold").write_text("2")
+    with client(lab, "before") as proc:
+        task = lab.create("dsh")
+        held(dsh)
+        kill_client(proc, [dsh])
+    entry = launched(lab, task)
+    assert entry["pid"] and entry["lead_id"] == lab.leader
+    with journal(lab) as db:
+        db.execute("UPDATE launches SET grant_id='older-grant' WHERE task=?", (task["task_id"],))
+        db.execute("CREATE TABLE IF NOT EXISTS worker_consents (task TEXT PRIMARY KEY, grant_id TEXT, "
+                   "kind TEXT, requester TEXT, membership TEXT, scope TEXT)")
+        db.execute("INSERT INTO worker_consents VALUES (?, 'older-grant', 'dsh', ?, ?, ?)",
+                   (task["task_id"], lab.leader, str(uuid.UUID(int=2)), scope))
+    key = f"worker-{task['task_id']}"
+    for name in ("after", "again"):
+        with client(lab, name):
+            wait_until(lambda: launched(lab, task)["pid"] is None)
+            assert notices(lab, task) == [key], "the lead was not told"
+            assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+            time.sleep(2)  # A second notice would come in this time.
+            assert notices(lab, task) == [key] and turns(dsh) == 2
+            assert_redacted(lab, name, entry["pid"], "older-grant")
+
+
+# --- A group that can't be stopped (#1143, F44) --------------------------------------------------
+#
+# While a group that is proven to be the Client's own can't be stopped, its process record, its
+# reply link and its running mark all stay, the worker takes no new turn and the lead hears nothing.
+# The next start tries again, and the start that settles the record sends the one notice. Neither
+# the end of the Client nor a withdrawn policy clears such a record. The case of an older record,
+# without the three IDs, is test_a_group_that_could_not_be_stopped_keeps_its_record. A process proof
+# that can't be read is in test_worker_local_read_error.py.
+
+# The stop goes through and is reported as failed: the system says that the group is gone, or only
+# the process proof shows it afterwards.
+_STOPPED_BUT = """
+import os, signal, time
+_real = os.killpg
+def killpg(pgid, sig):
+    _real(pgid, sig)
+    if sig == signal.SIGKILL and pgid == {{pgid}}:
+        time.sleep(1)
+        raise {error}
+os.killpg = killpg
+"""
+
+
+def leave_a_group(lab, turn):  # noqa: F811
+    """A turn of a Client that is gone: its CLI still runs, and its record is complete."""
+    dsh = lab.root / "dsh"
+    with client(lab, "before") as proc:
+        if turn == "first":
+            (dsh / "hold").write_text("2")
+            task, event = lab.create("dsh"), None
+        else:
+            task = answered(lab, dsh, "dsh")
+            hold_next(dsh)
+            event = ask(lab, task, "one")
+        keeper = held(dsh)
+        lose_client_and_keeper(proc, keeper)
+    assert alive(dsh / "cli") and alive(dsh / "child")
+    record = launched(lab, task)
+    assert all(record[field] for field in (*IDENTITY, "install_id", "room_id", "lead_id", "member"))
+    return task, event, record
+
+
+def assert_kept(lab, task, event, record):  # noqa: F811
+    now = launched(lab, task)
+    for field in (*IDENTITY, LINK, "state"):
+        assert now[field] == record[field], f"the record lost its {field}"
+    if event is not None:
+        assert marks(lab, task)[event] == "running"
+
+
+def lines(lab, name, task, state):  # noqa: F811
+    return said(lab, name).count((state, task["task_number"], None))
+
+
+def assert_failed_start(lab, name, task, event, record, seconds=3):  # noqa: F811
+    """One start whose stop fails: nothing is lost, and nobody hears of it."""
+    wait_until(lambda: lines(lab, name, task, "leftover_stop_failed"))
+    assert_no_notice_while(lab, seconds, task)
+    assert_kept(lab, task, event, record)
+    assert lines(lab, name, task, "leftover_stop_failed") == 1
+    assert_redacted(lab, name, record["pid"])
+
+
+def assert_one_notice(lab, task, event):  # noqa: F811
+    key = f"wake-{event}" if event else f"worker-{task['task_id']}"
+    wait_until(lambda: notices(lab, task))
+    wait_until(lambda: launched(lab, task)["pid"] is None)
+    time.sleep(1)
+    assert notices(lab, task) == [key]
+    assert launched(lab, task)[LINK] is None and "running" not in marks(lab, task).values()
+
+
+def assert_gone(dsh):
+    wait_until(lambda: not alive(dsh / "cli") and not alive(dsh / "child"), 5)
+
+
+@pytest.mark.parametrize("turn", ["first", "later"])
+def test_a_complete_record_is_kept_until_its_group_is_stopped(lab, turn):  # noqa: F811
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, turn)
+    ran = turns(dsh)
+    for name in ("after", "after-2"):
+        with client(lab, name, refuse_stop=record["pgid"]):
+            assert_failed_start(lab, name, task, event, record)
+            assert alive(dsh / "cli") and alive(dsh / "child")
+        # The ordinary end of the Client clears nothing either.
+        assert_kept(lab, task, event, record)
+    with client(lab, "again"):
+        wait_until(lambda: lines(lab, "again", task, "leftover_stopped"))
+        assert_gone(dsh)
+        assert_one_notice(lab, task, event)
+        assert_nothing_ran_again(lab, "again", {dsh: ran})
+    with client(lab, "last"):
+        assert_nothing_ran_again(lab, "last", {dsh: ran})
+        assert len(notices(lab, task)) == 1
+
+
+def test_a_worker_takes_no_new_turn_while_its_old_group_may_run(lab):  # noqa: F811
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, "later")
+    with client(lab, "after", refuse_stop=record["pgid"]):
+        wait_until(lambda: lines(lab, "after", task, "leftover_stop_failed"))
+        mention(lab, record["member"], "two")
+        assert_failed_start(lab, "after", task, event, record, seconds=5)
+        assert turns(dsh) == 3, "a turn started next to the old group"
+        before = {*sent(lab, task), f"wake-{event}"}
+    with client(lab, "again"):
+        assert_gone(dsh)
+        wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
+        # The question that waited is answered now, in one new turn with a record of its own.
+        wait_until(lambda: set(sent(lab, task)) - before, 30)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
+        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
+        following = ask(lab, task, "three")
+        wait_until(lambda: f"wake-{following}" in sent(lab, task), 30)
+        assert launched_state(lab, task) == "active"
+
+
+@pytest.mark.parametrize("turn", ["first", "later"])
+def test_a_group_that_ended_between_two_starts_is_settled_with_one_notice(lab, turn):  # noqa: F811
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, turn)
+    ran = turns(dsh)
+    with client(lab, "after", refuse_stop=record["pgid"]):
+        assert_failed_start(lab, "after", task, event, record)
+    (dsh / "stop").touch()
+    assert_gone(dsh)
+    with client(lab, "again"):
+        wait_until(lambda: lines(lab, "again", task, "leftover_unproven"))
+        assert_one_notice(lab, task, event)
+        assert_nothing_ran_again(lab, "again", {dsh: ran})
+
+
+@pytest.mark.parametrize("error", ["ProcessLookupError(3, 'No such process')",
+                                   "PermissionError(1, 'Operation not permitted')"],
+                         ids=["the system says so", "the proof no longer holds"])
+def test_a_group_that_is_gone_after_the_failed_stop_is_settled_in_the_same_start(lab, monkeypatch, error):  # noqa: F811
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, "later")
+    monkeypatch.setattr(sys.modules[__name__], "_REFUSE_STOP", _STOPPED_BUT.format(error=error))
+    with client(lab, "after", refuse_stop=record["pgid"]):
+        assert_gone(dsh)
+        assert_one_notice(lab, task, event)
+        following = ask(lab, task, "two")
+        wait_until(lambda: f"wake-{following}" in sent(lab, task))
+        assert turns(dsh) == 4
+
+
+@pytest.mark.parametrize("turn", ["first", "later", "later, and a question waits"])
+def test_a_withdrawn_policy_does_not_clear_the_record(lab, turn):  # noqa: F811
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, turn)
+    policy = lab.policy.read_bytes()
+    with client(lab, "after", refuse_stop=record["pgid"]):
+        wait_until(lambda: lines(lab, "after", task, "leftover_stop_failed"))
+        if turn.endswith("waits"):
+            mention(lab, record["member"], "two")
+            time.sleep(1)
+        lab.policy.unlink()
+        wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
+        time.sleep(1)
+        assert_kept(lab, task, event, record)
+        before = {*sent(lab, task), f"wake-{event}"}
+    assert_kept(lab, task, event, record)
+    # The same permission is back: the next start still knows the group and stops it.
+    lab.policy.touch(mode=0o600)
+    lab.policy.write_bytes(policy)
+    with client(lab, "again"):
+        wait_until(lambda: lines(lab, "again", task, "leftover_stopped"))
+        assert_gone(dsh)
+        if not turn.endswith("waits"):
+            assert_one_notice(lab, task, event)
+            return
+        # The question that waited is answered now, in one new turn with a record of its own.
+        wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
+        wait_until(lambda: set(sent(lab, task)) - before, 30)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
+        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()

@@ -40,12 +40,11 @@ def _credential_id(member_token):
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
     # token or server does not inherit an earlier member's notifications.
-    identity = [
-        server_profile,
-        binding.harness_instance_id,
-        binding.session_key,
-        binding.member_token,
-    ]
+    return _credential_scope(server_profile, binding.harness_instance_id, binding.session_key, binding.member_token)
+
+
+def _credential_scope(server_profile, install, session, token):
+    identity = [server_profile, install, session, token]
     return hashlib.sha256(frame(identity)).hexdigest()
 
 
@@ -237,6 +236,26 @@ class NoticeStore:
             for name, definition in _DM_DELIVERY_COLUMNS.items():
                 if name not in dm_columns:
                     db.execute(f"ALTER TABLE dm_notices ADD COLUMN {name} {definition}")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS wake_reconciliation (
+                    binding_scope TEXT NOT NULL,
+                    event_id INTEGER NOT NULL,
+                    origin_epoch INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    PRIMARY KEY (binding_scope, event_id)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS wake_taken (
+                    marker TEXT PRIMARY KEY, event_ids TEXT NOT NULL
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS wake_recovery_epochs (
+                    binding_scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL
+                ) WITHOUT ROWID
+            """)
             # The physical Codex thread is the gate, including across Client restarts
             # and changes of member. Each reservation names its exact binding epoch.
             db.execute("""
@@ -308,6 +327,34 @@ class NoticeStore:
                     harness TEXT,
                     server_release TEXT,
                     PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_proofs (
+                    harness_instance_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS session_proofs_state AFTER UPDATE OF state ON sessions
+                BEGIN
+                    DELETE FROM session_proofs
+                    WHERE harness_instance_id = OLD.harness_instance_id
+                      AND session_key = OLD.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS session_proofs_gone AFTER DELETE ON sessions
+                BEGIN
+                    DELETE FROM session_proofs
+                    WHERE harness_instance_id = OLD.harness_instance_id
+                      AND session_key = OLD.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS worker_installations (
+                    harness_instance_id TEXT PRIMARY KEY
                 ) WITHOUT ROWID
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
@@ -612,6 +659,8 @@ class NoticeStore:
             for table in (
                 "notices",
                 "dm_notices",
+                "wake_reconciliation",
+                "wake_recovery_epochs",
                 "dm_wake_permissions",
                 "room_control_notices",
                 "local_notices",
@@ -850,7 +899,7 @@ class NoticeStore:
             for row in cursor
         }
 
-    def record(self, scope, notice, preview="", *, epoch=1, deliver_dm=False):
+    def record(self, scope, notice, preview="", *, epoch=1, deliver_dm=False, recovery=None, provisional=False):
         fields = {
             key: value for key, value in notice.items() if key not in ("kind", "scope")
         }
@@ -881,29 +930,74 @@ class NoticeStore:
                         state, attempts, preview, harness_state, delivery_epoch
                     ) VALUES (
                         :scope, :event_id, :room_id, :message_id, :sender_member_id,
-                        'pending', 0, :preview, NULL, :epoch
+                        'pending', 0, :preview, :harness_state, :epoch
                     )
                     ON CONFLICT (binding_scope, event_id) DO NOTHING
                     """,
-                    {"scope": scope, "preview": preview, "epoch": epoch, **fields},
+                    {"scope": scope, "preview": preview, "epoch": epoch, **fields,
+                     "harness_state": "recovering" if provisional else None},
                 )
             if result.rowcount == 1:
+                if recovery:
+                    self._queue_reconciliation(scope, notice["event_id"], 0, recovery)
                 self._note_arrival(scope, notice["event_id"])
         return result.rowcount == 1
 
-    def recover_mention(self, scope, notice, preview, epoch, ambiguous, *, wake_allowed=False):
+    def first_recovery(self, scope, epoch):
+        return self._db.execute(
+            "SELECT 1 FROM wake_recovery_epochs WHERE binding_scope = ? AND epoch >= ?", (scope, epoch),
+        ).fetchone() is None
+
+    def _release_recovered(self, scope, epoch, event, reason):
+        released = self._db.execute(
+            """UPDATE notices SET harness_state = 'waiting'
+               WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
+                 AND harness_state = 'recovering' AND completed_on_server = 0""",
+            (scope, event, epoch),
+        )
+        if released.rowcount and reason:
+            self._queue_reconciliation(scope, event, 0, reason)
+        return bool(released.rowcount)
+
+    def finish_recovery(self, scope, epoch, decisions):
+        """Publish the first complete scan atomically. An interrupted scan cannot dispatch."""
+        with self._db:
+            for event, reason in decisions.items():
+                self._release_recovered(scope, epoch, event, reason)
+            self._db.execute(
+                """INSERT INTO wake_recovery_epochs VALUES (?, ?) ON CONFLICT(binding_scope)
+                   DO UPDATE SET epoch = MAX(epoch, excluded.epoch)""", (scope, epoch),
+            )
+
+    def recover_mention(
+        self, scope, notice, preview, epoch, ambiguous, *, wake_allowed=False, recovery=None, provisional=False,
+    ):
         """Return whether the notice arrived and whether its dispatch state changed."""
         event_id = notice["event_id"]
-        added = self.record(scope, notice, preview, epoch=epoch)
+        # Keep page arrivals readable, but fence their delivery until the final page.
+        # Same-epoch rows already handled or dispatched never enter this state.
+        # Unknown events first seen *after* recovery are ordinary arrivals.
+        immediate = "taken" if not provisional and recovery == "taken" else None
+        added = self.record(
+            scope, notice, preview, epoch=epoch, recovery=immediate, provisional=provisional,
+        )
         dispatch_changed = False
         with self._db:
             reset = self._db.execute(
-                """UPDATE notices SET delivery_epoch = ?, harness_state = 'waiting',
+                """UPDATE notices SET delivery_epoch = ?, harness_state = ?,
                        state = 'pending', completed_on_server = 0, redeliver_count = ?
                    WHERE binding_scope = ? AND event_id = ? AND delivery_epoch < ?""",
-                (epoch, int(ambiguous), scope, event_id, epoch),
+                (epoch, "recovering" if provisional else "waiting", int(ambiguous), scope, event_id, epoch),
             )
             if reset.rowcount:
+                # Only an unspent budget can change on takeover. The previous
+                # epoch's local evidence cannot overrule the Server's decision.
+                self._db.execute(
+                    "DELETE FROM wake_reconciliation WHERE binding_scope = ? AND event_id = ? AND state = 'pending'",
+                    (scope, event_id),
+                )
+                if immediate:
+                    self._queue_reconciliation(scope, event_id, 0, immediate)
                 self._note_arrival(scope, event_id)
             elif ambiguous:
                 tagged = self._db.execute(
@@ -912,6 +1006,10 @@ class NoticeStore:
                          AND redeliver_count = 0""", (scope, event_id, epoch),
                 )
                 dispatch_changed = bool(tagged.rowcount)
+            if not provisional and not added and not reset.rowcount:
+                # A provisional row omitted from the successful scan (e.g. lost
+                # room access) stays fenced until a readable page includes it.
+                dispatch_changed |= self._release_recovered(scope, epoch, event_id, recovery)
             if wake_allowed:
                 requeued = self._db.execute(
                     """UPDATE notices SET harness_state = 'waiting'
@@ -1100,7 +1198,9 @@ class NoticeStore:
             FROM (
                 SELECT event_id, room_id, NULL AS dm_id, message_id, sender_member_id,
                     'mention' AS kind, NULL AS payload
-                FROM notices WHERE {wanted}
+                FROM notices WHERE {wanted} AND (completed_on_server = 0 OR NOT EXISTS (
+                    SELECT 1 FROM wake_reconciliation r
+                    WHERE r.binding_scope = notices.binding_scope AND r.event_id = notices.event_id))
                 UNION ALL
                 SELECT event_id, NULL, dm_id, message_id, sender_member_id, 'dm', NULL
                 FROM dm_notices WHERE {wanted} AND :include_dms
@@ -1153,6 +1253,13 @@ class NoticeStore:
                         "sender_member_id": sender,
                     }
                 )
+            if kind in ("mention", "dm"):
+                receipt = self._db.execute(
+                    "SELECT state FROM wake_reconciliation WHERE binding_scope = ? AND event_id = ?",
+                    (scope, event_id),
+                ).fetchone()
+                if receipt and receipt[0] == "undelivered":
+                    rows[-1]["undelivered"] = True
         return rows
 
     def mark_delivered(self, scope, event_ids, after=0):
@@ -1264,6 +1371,7 @@ class NoticeStore:
         """Directed messages not yet decided for the harness, oldest first."""
         pending = """
             WHERE binding_scope = :scope
+                AND event_id NOT IN (SELECT event_id FROM wake_reconciliation WHERE binding_scope = :scope)
                 AND (harness_state IS NULL OR harness_state = 'waiting')
                 AND (:epoch IS NULL OR delivery_epoch = :epoch)
         """
@@ -1309,6 +1417,13 @@ class NoticeStore:
                  AND phase NOT IN ('submitted', 'failed', 'waiting')
                  AND unresolved_since IS NOT NULL LIMIT 1""",
             (scope, epoch, current_key),
+        ).fetchone() is not None
+
+    def dispatch_held(self, thread_id):
+        return self._db.execute(
+            """SELECT 1 FROM codex_dispatch_slots WHERE thread_id = ?
+               AND unresolved_since IS NOT NULL AND phase IN ('in_flight', 'queued', 'submitting')""",
+            (thread_id,),
         ).fetchone() is not None
 
     def dispatch_slot(self, thread_id) -> DispatchSlot | None:
@@ -1389,25 +1504,96 @@ class NoticeStore:
             self._set_batch_states(slot, slot.candidate[0], "in_flight")
             return self.dispatch_slot(thread_id)
 
-    def settle_earlier_batch(self, thread_id, slot, manifest):
-        """Record the earlier manifest a turn took and return the other events to pending."""
+    def record_turn_end(self, thread_id, slot, status, manifest=None):
+        """Fence the taken input and create its notice budget in one durable write."""
         with self._db:
-            changed = self._db.execute(
-                """UPDATE codex_dispatch_slots
-                   SET confirmed = ?, candidate = NULL, candidate_writing = 0, earlier = '[]',
-                       phase = 'submitted'
-                   WHERE thread_id = ? AND binding_scope = ? AND binding_epoch = ?
-                       AND attempt = ? AND batch_revision = ?""",
-                (json.dumps(manifest), thread_id, slot.scope, slot.epoch,
-                 slot.attempt, slot.batch_revision),
-            )
-            if not changed.rowcount:
+            self._db.execute("BEGIN IMMEDIATE")
+            if self.dispatch_slot(thread_id) != slot:
                 return None
-            for replaced in (slot.confirmed, slot.candidate):
-                if replaced is not None:
-                    self._set_batch_states(slot, replaced[0], "waiting")
-            self._set_batch_states(slot, manifest[0], "submitted")
+            events = (slot.event_id,)
+            if manifest is not None:
+                events = manifest[0]
+                for replaced in (slot.confirmed, slot.candidate):
+                    if replaced is not None:
+                        self._set_batch_states(slot, replaced[0], "waiting")
+                self._set_batch_states(slot, events, "submitted")
+            self._db.execute(
+                """UPDATE codex_dispatch_slots SET phase = 'submitted',
+                   confirmed = ?, candidate = NULL, candidate_writing = 0, earlier = '[]'
+                   WHERE thread_id = ?""",
+                (json.dumps(manifest) if manifest else None, thread_id),
+            )
+            if slot.server_tracked:
+                self._db.execute("INSERT OR REPLACE INTO wake_taken VALUES (?, ?)", (slot.marker, json.dumps(events)))
+            if slot.kind in ("mention", "mention-batch") or (slot.kind == "dm" and status == "failed_turn"):
+                for event in events:
+                    if slot.kind == "dm" or self._db.execute(
+                        "SELECT 1 FROM notices WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?",
+                        (slot.scope, event, slot.epoch),
+                    ).fetchone():
+                        self._queue_reconciliation(slot.scope, event, slot.epoch, status)
             return self.dispatch_slot(thread_id)
+
+    def taken_events(self, slot):
+        result = self._db.execute("SELECT event_ids FROM wake_taken WHERE marker = ?", (slot.marker,)).fetchone()
+        return json.loads(result[0]) if result else None
+
+    def _queue_reconciliation(self, scope, event, epoch, reason):
+        self._db.execute(
+            """INSERT INTO wake_reconciliation VALUES (?, ?, ?, ?, 'pending')
+               ON CONFLICT (binding_scope, event_id) DO NOTHING""", (scope, event, epoch, reason),
+        )
+
+    def has_reconciliations(self, scope, epoch):
+        return self._db.execute(
+            """SELECT 1 FROM wake_reconciliation r
+               LEFT JOIN notices n USING (binding_scope, event_id)
+               LEFT JOIN dm_notices d USING (binding_scope, event_id)
+               WHERE r.binding_scope = ? AND r.state = 'pending'
+                 AND ((n.completed_on_server = 0 AND n.delivery_epoch = ?) OR d.event_id IS NOT NULL) LIMIT 1""",
+            (scope, epoch),
+        ).fetchone() is not None
+
+    def reconciliations(self, scope, epoch):
+        rows = self._db.execute(
+            """SELECT event_id, message_id, sender_member_id, room_id, NULL, reason, origin_epoch
+               FROM notices n JOIN wake_reconciliation r USING (binding_scope, event_id)
+               WHERE binding_scope = ? AND delivery_epoch = ? AND r.state = 'pending' AND completed_on_server = 0
+               UNION ALL
+               SELECT event_id, message_id, sender_member_id, NULL, dm_id, reason, origin_epoch
+               FROM dm_notices n JOIN wake_reconciliation r USING (binding_scope, event_id)
+               WHERE binding_scope = ? AND r.state = 'pending'
+               ORDER BY event_id""", (scope, epoch, scope),
+        )
+        return [
+            dict(event_id=event, message_id=message, sender_member_id=sender, reason=reason,
+                 origin_epoch=epoch, **({"room_id": room} if room else {"dm_id": dm, "kind": "dm"}))
+            for event, message, sender, room, dm, reason, epoch in rows
+        ]
+
+    def reserve_reconciliation(self, scope, notices):
+        """A crash after reservation consumes the budget and leaves delivery unknown."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            for notice in notices:
+                event = notice["event_id"]
+                changed = self._db.execute(
+                    """UPDATE wake_reconciliation SET state = 'undelivered'
+                       WHERE binding_scope = ? AND event_id = ? AND state = 'pending'""", (scope, event),
+                )
+                if not changed.rowcount or self.mention_handled(scope, event):
+                    self._db.rollback()
+                    return False
+            return True
+
+    def reconciliation_delivered(self, scope, notices):
+        with self._db:
+            for notice in notices:
+                args = (scope, notice["event_id"])
+                self._db.execute(
+                    """UPDATE wake_reconciliation SET state = 'delivered'
+                       WHERE binding_scope = ? AND event_id = ? AND state = 'undelivered'""", args,
+                )
 
     def mark_one_shot_unknown(self, thread_id, slot):
         """Fence every candidate atomically before an unobservable external write."""
@@ -1525,6 +1711,7 @@ class NoticeStore:
             )
             if not cleared.rowcount:
                 return False
+            self._db.execute("DELETE FROM wake_taken WHERE marker = ?", (slot.marker,))
             if slot.kind in ("mention", "dm"):
                 table = _delivery_table(slot.kind)
                 self._db.execute(
@@ -1537,10 +1724,10 @@ class NoticeStore:
                     self._set_batch_states(slot, slot.candidate[0], "waiting")
                 if slot.confirmed is not None:
                     self._set_batch_states(slot, slot.confirmed[0], mention_state)
-            elif slot.kind == "control" and mention_state in ("submitted", "failed"):
+            elif slot.kind == "control" and mention_state in ("submitted", "failed", "retry_control"):
                 self._db.execute(
-                    "UPDATE room_control_notices SET harness_attempted = 1 WHERE binding_scope = ? AND event_id = ?",
-                    (slot.scope, slot.event_id),
+                    "UPDATE room_control_notices SET harness_attempted = ? WHERE binding_scope = ? AND event_id = ?",
+                    (mention_state != "retry_control", slot.scope, slot.event_id),
                 )
             return True
 
@@ -1898,7 +2085,63 @@ class NoticeStore:
                 (harness, harness_instance_id, session_key),
             )
 
-    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None):
+    def remember_worker_history(self, pairs: set[tuple[str, str]]) -> None:
+        """Only a unique installation for an exact launch pair establishes worker use."""
+        if not pairs:
+            return
+        matches: dict[tuple[str, str], set[str]] = {pair: set() for pair in pairs}
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            for install, session, member in self._db.execute("""
+                SELECT harness_instance_id, session_key, member_id FROM session_member_bindings
+                UNION ALL
+                SELECT harness_instance_id, session_key, member_id FROM retired_sessions
+            """):
+                if (session, member) in matches:
+                    matches[session, member].add(install)
+
+            # v0.5.3 can leave only the original credential and its confirmed
+            # member. Resolve those locally, including on earlier Server profiles.
+            launched = {session for session, _ in pairs}
+            for install, session, token in self._db.execute(
+                "SELECT harness_instance_id, session_key, member_token FROM sessions"
+            ):
+                if session not in launched:
+                    continue
+                addresses = self._db.execute(
+                    "SELECT server_url FROM credential_servers WHERE credential = ? AND server_url != ?",
+                    (_credential_id(token), UNKNOWN_SERVER),
+                )
+                for (address,) in addresses:
+                    if not address:
+                        continue
+                    member_row = self.binding_member(_credential_scope(address, install, session, token))
+                    if member_row and (session, member_row[0]) in matches:
+                        matches[session, member_row[0]].add(install)
+            self._db.executemany(
+                "INSERT OR IGNORE INTO worker_installations VALUES (?)",
+                [tuple(found) for found in matches.values() if len(found) == 1],
+            )
+
+    def check_worker_history(self) -> None:
+        self._db.execute("SELECT harness_instance_id FROM worker_installations LIMIT 1").fetchone()
+
+    def reserve_worker_installation(self, install: str) -> None:
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO worker_installations VALUES (?)", (install,))
+
+    def worker_installation(self, install: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM worker_installations WHERE harness_instance_id = ?", (install,)
+        ).fetchone() is not None
+
+    def session_proof(self, install: str, session: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM session_proofs WHERE harness_instance_id = ? AND session_key = ?",
+            (install, session),
+        ).fetchone() is not None
+
+    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None, owner_decision=False):
         with self._db:
             pending = self._db.execute(
                 "SELECT member_token FROM sessions WHERE harness_instance_id = ? "
@@ -1924,6 +2167,12 @@ class NoticeStore:
                 "WHERE harness_instance_id = ?2 AND session_key = ?3",
                 (state, harness_instance_id, session_key),
             )
+            if result.rowcount and owner_decision and state == "approved":
+                if self.worker_installation(harness_instance_id):
+                    raise sqlite3.IntegrityError("Installation reserved for workers")
+                self._db.execute(
+                    "INSERT INTO session_proofs VALUES (?, ?)", (harness_instance_id, session_key)
+                )
         return result.rowcount == 1
 
     def sessions_owing_release(self):

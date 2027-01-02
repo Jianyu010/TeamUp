@@ -3,7 +3,9 @@
 import json
 import os
 import re
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -196,10 +198,34 @@ async def receive(args):
     member = await request("register", name=args.name,
                            description="Receives targeted tasks under a local owner grant.")
     member_id = member["member_id"]
-    try:
-        await request("join_room", room_id=args.room, client_request_id=f"receiver-{args.room}-{member_id}")
-    except ClientError as exc:
-        raise ConfigError(f"Receiver {member_id} could not join ({exc.code}). Check room admission.") from None
+    # Keep the original key across upgrades, lost replies and successful runs.
+    # A terminal join may be replaced on the next explicit run even if
+    # delivery is unknown. A member cannot join twice. Never do this for sends.
+    base = f"receiver-{args.room}-{member_id}"
+    path = config.socket_path.with_name(config.socket_path.name + ".receiver.sqlite3")
+    os.close(private_file(path, create=True))
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS joins (base TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
+        row = db.execute("SELECT generation FROM joins WHERE base = ?", (base,)).fetchone()
+        generation = row[0] if row else 0
+        key = f"{base}-{generation}" if generation else base
+        try:
+            await request("join_room", room_id=args.room, client_request_id=key)
+        except ClientError as exc:
+            outcome = exc.disposition
+            if (outcome and outcome["state"] in {"refused", "unknown"}
+                    and not outcome["can_retry"] and not outcome["holds_slot"]):
+                # A late refusal from another process must not skip a key
+                # that is now pending or already confirmed.
+                with db:
+                    db.execute("""
+                        INSERT INTO joins VALUES (?, ?)
+                        ON CONFLICT(base) DO UPDATE SET generation = excluded.generation
+                        WHERE joins.generation = ?
+                    """, (base, generation + 1, generation))
+            raise ConfigError(
+                f"Receiver {member_id} could not join ({exc.code}). Check room admission and run the command again."
+            ) from None
     board = await request("get_board", room_id=args.room)
     await request("ack_board", room_id=args.room, version=board["version"])
     return {"receiver_member_id": member_id, "room_id": args.room, "board_version": board["version"]}

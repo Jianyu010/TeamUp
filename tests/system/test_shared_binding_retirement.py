@@ -21,6 +21,7 @@ from _stack import (
 )
 from teamup_client.ipc import attach
 
+from tests._same_account import answered_no
 from tests.scenarios._wake import assert_wake_session, wake_harnesses
 
 # Above the 18 s the Console itself allows (CONSOLE_REQUEST_SECONDS). httpx's default
@@ -147,7 +148,7 @@ async def walk(developer):
         )
         assert await tool(successor, "find_members") == {"members": [replacement]}
         assert await tool(successor, "read_messages", room_id=room_id) == {
-            "messages": [{**sent, "sender_retired": True}]
+            "messages": answered_no({**sent, "sender_retired": True})
         }
 
 

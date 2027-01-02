@@ -1,12 +1,30 @@
 """Offline wake endpoints for static bindings and account-backed installations."""
 
 import json
+import re
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from tests._dsh_receiver import DshReceiver, DshSession
 from tests._env import assert_isolated_drivers
-from tests.scenarios._stack import FakeHarness
+from tests.scenarios._stack import FakeHarness, wake_prompts
+
+
+def check_first_notices(harness):
+    """The reconciliation notices that the harness received (#1026)."""
+    return wake_prompts(harness, "TeamUp reconciliation notice")
+
+
+def assert_check_first(notice, pings, *, ending, takeover):
+    """One notice names exactly these mentions, and repeats none of them as an instruction."""
+    assert "check first" in notice.partition("\n")[0]
+    assert re.findall(
+        r"^Event (\d+), message msg-(\d+)\. (.+)$", notice, re.MULTILINE
+    ) == [(str(ping["event_id"]), str(ping["message_id"]), ending) for ping in pings]
+    for ping in pings:
+        assert ping["text"] not in notice
+        assert f'client_message_id "wake-{ping["event_id"]}"' in notice
+    assert ("A takeover happened." in notice) == takeover
 
 
 def assert_wake_session(status, harness):

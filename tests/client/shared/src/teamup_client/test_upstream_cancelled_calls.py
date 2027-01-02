@@ -36,6 +36,7 @@ class LocalServer:
 
     def __init__(self):
         self.writers: dict[int, asyncio.StreamWriter] = {}  # by the Client's port
+        self.received: dict[int, int] = {}  # every byte, also of half a request; kept after the close
         self.closed: list[int] = []
         self.requests: list[tuple[str, str]] = []  # ("METHOD path", client_message_id or "")
         self.hold = False
@@ -50,10 +51,6 @@ class LocalServer:
         self.hold = False
         self.release.set()
 
-    def bytes_of(self, port) -> int:
-        writer = self.writers.get(port)
-        return 0 if writer is None else writer._transport.get_write_buffer_size() + getattr(writer, "_served", 0)
-
     def served(self, prefix: str) -> int:
         return sum(1 for request in self.requests if request[0].startswith(prefix))
 
@@ -66,15 +63,16 @@ class LocalServer:
     async def serve(self, reader, writer):
         port = writer.get_extra_info("peername")[1]
         self.writers[port] = writer
-        writer._served = 0
+        self.received[port] = 0
         try:
             while True:
                 head = await reader.readuntil(b"\r\n\r\n")
+                self.received[port] += len(head)
                 body = b""
                 for line in head.split(b"\r\n"):
                     if line.lower().startswith(b"content-length:"):
                         body = await reader.readexactly(int(line.split(b":")[1]))
-                writer._served += len(head) + len(body)
+                self.received[port] += len(body)
                 first = head.split(b"\r\n")[0].decode()
                 method, path = first.split(" ")[0], first.split(" ")[1]
                 message_id = ""
@@ -86,8 +84,10 @@ class LocalServer:
                     await self.release.wait()
                 writer.write(HEAD + ANSWER)
                 await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionError):
-            pass
+        except asyncio.IncompleteReadError as end:
+            self.received[port] += len(end.partial)
+        except ConnectionError:
+            self.received[port] += len(reader._buffer)  # what a reset connection leaves unread
         finally:
             self.closed.append(port)
             del self.writers[port]
@@ -296,13 +296,13 @@ def test_1_5_cancelled_after_the_socket_opened_and_before_any_byte_leaks_no_sock
                 task = asyncio.create_task(get(upstream, "/never-sent"))
                 await asyncio.wait_for(handed_over.wait(), 10)
                 await until(lambda: local.writers, what="the Server accepted the socket")
+                [port] = local.writers  # Read it now: the close can be over before the caller returns.
                 task.cancel()
                 await cancelled(task)
             finally:
                 httpcore.AsyncHTTP11Connection.handle_async_request = real_handle
-            port = next(iter(local.writers))
             await until(lambda: port in local.closed, what="the opened socket closed", timeout=5)
-            assert local.bytes_of(port) == 0  # zero request bytes
+            assert local.received[port] == 0  # zero request bytes
             assert stuck(pool) == 0
             assert await usable(local, upstream) == LIMIT
 

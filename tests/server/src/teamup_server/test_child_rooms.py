@@ -14,6 +14,8 @@ from teamup_core.collaboration import (
 )
 from test_task_tracer import Clock, collaboration, enroll, stamp, team, token
 
+from tests._same_account import answered_no
+
 
 def child(service, parent, actor="sender", name="Focus", key="create"):
     return service.create_linked_room(token(actor), parent, name, None, None, "retained", key)
@@ -268,7 +270,7 @@ def test_roll_up_keeps_an_idle_parent_live_until_the_inherited_work_is_seen(tmp_
     clock.advance(24 * 3600)
     service.archive_inactive_rooms()
     assert service.room_detail(token("sender"), parent)["archive_reason"] == "inactive"
-    assert service.history(token("sender"), parent, 0, 50)["messages"] == [sent]
+    assert service.history(token("sender"), parent, 0, 50)["messages"] == answered_no(sent)
     assert titles(service, "sender", parent) == ["Pending"]
 
 

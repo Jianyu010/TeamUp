@@ -10,8 +10,10 @@ As a pytest plugin it deselects every ``windows_exclusions.pytest`` entry, as on
 ``--deselect=<node ID>`` each would, and stops pytest when the list is missing
 or malformed. No shell carries the list, so none can lose it (#848).
 ``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
-writing their outcome file; it writes an empty file when none do. It exits 0 whatever the
-listed tests did, and 1 when Python or pytest itself failed. ``coverage`` applies the shared
+writing their outcome file; it writes an empty file when none do. pytest reads the IDs from
+a file next to that outcome file, because a Windows command line holds 32,767 characters
+(#1103). It exits 0 whatever the listed tests did, and 1 when Python or pytest itself
+failed. ``coverage`` applies the shared
 ``results.windows_coverage`` rule to the outcome files. ``use-fast-drive`` points the
 job's later steps at a private temporary folder on ``D:``, after giving that drive's root an
 owner the Server trusts; ``--env`` names further variables to point there. It runs only in
@@ -199,6 +201,21 @@ def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
     raise RuntimeError(f"pytest --collect-only exited {result.returncode}")
 
 
+def _carried(node: str) -> bool:
+    """Whether a file can give pytest this node ID as one argument.
+
+    pytest's parser reads ``@FILE`` (argparse's ``_read_args_from_files``, which pytest
+    turns on with ``fromfile_prefix_chars``): it opens the file with the filesystem
+    encoding, splits the text with ``str.splitlines()`` and takes every line whole. A line
+    that starts with ``@`` is then read as another file and one that starts with ``-`` as
+    an option, and an empty line is an empty argument, which collects the whole working
+    directory. No collected node ID starts with ``@`` or ``-`` and none holds a line break
+    (``collected`` reads the IDs with ``splitlines()`` too), so this refuses only what no
+    file can pass.
+    """
+    return bool(node) and node[0] not in "@-" and node.splitlines() == [node]
+
+
 def _run_excluded(args: argparse.Namespace) -> int:
     deadline = time.monotonic() + EXCLUDED_LIMIT
     wanted = sorted(
@@ -207,6 +224,8 @@ def _run_excluded(args: argparse.Namespace) -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("", encoding="utf-8")  # present even if the step is stopped early
+    ids = out.with_name(out.name + ".ids")
+    ids.unlink(missing_ok=True)  # never the list an earlier run left
     # pytest refuses the whole call when one node ID is not collected, so a listed ID this
     # platform never generates would stop the others from running.
     try:
@@ -220,10 +239,20 @@ def _run_excluded(args: argparse.Namespace) -> int:
     if not nodes:
         print("No collected windows_exclusions.pytest entries under these paths.")
         return 0
+    lost = [node for node in nodes if not _carried(node)]
+    if lost:
+        print("\n::error::Listed IDs not run: no file can pass " + ", ".join(lost))
+        return 1
+    # The parser opens the file with the filesystem encoding and errors (UTF-8 on every
+    # runner); the default here would be the locale's.
+    ids.write_text(
+        "".join(f"{node}\n" for node in nodes),
+        encoding=sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors(),
+    )
     command = [
         # A dump at 120 s still prints inside the excluded step's 5-minute limit.
         sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "faulthandler_timeout=120",
-        "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
+        "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", f"@{ids}",
     ]
     code = _call(command, deadline - time.monotonic())
     finished, started = _progress(out)

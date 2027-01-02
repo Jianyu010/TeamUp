@@ -30,6 +30,7 @@ from test_contract import (
 
 from tests._env import PROCESS_START_TIMEOUT
 from tests._running_time import server_ran_until
+from tests._same_account import answered_no
 
 
 def test_creator_freezes_room_and_keeps_history_and_roster(tmp_path):
@@ -92,7 +93,7 @@ def test_creator_freezes_room_and_keeps_history_and_roster(tmp_path):
     with api(database) as client:
         assert get(client, "sender", "/rooms/archive").json()["rooms"] == [receipt]
         assert get(client, "sender", f"{path}/members").json() == roster
-        assert get(client, "sender", f"{path}/messages").json()["messages"] == [message]
+        assert get(client, "sender", f"{path}/messages").json()["messages"] == answered_no(message)
         assert (
             get(client, "sender", f"{path}/tasks/{task['task_id']}").json()["status"]
             == "open"
@@ -122,7 +123,7 @@ def test_inactivity_and_chat_retry_use_the_original_commit_time(tmp_path):
     now = start + timedelta(hours=47)
     assert collaboration.archive_inactive_rooms() is False
     assert collaboration.archive_room(token, active)["archive_reason"] == "inactive"
-    assert collaboration.history(token, active, 0, 50)["messages"] == [original]
+    assert collaboration.history(token, active, 0, 50)["messages"] == answered_no(original)
 
 
 def test_archive_and_send_serialize(tmp_path):
@@ -147,7 +148,7 @@ def test_archive_and_send_serialize(tmp_path):
             result = racing_chat.result()
         messages = get(client, "sender", f"{path}/messages").json()["messages"]
         if result.is_success:
-            assert messages == [result.json()]
+            assert messages == answered_no(result.json())
         else:
             error(result, 409, "room_archived")
             assert messages == []
@@ -236,9 +237,9 @@ def test_legacy_migration_archives_known_inactivity_but_gives_unknown_rooms_a_da
             legacy.rsplit("/", 1)[1],
             purged.rsplit("/", 1)[1],
         }
-        assert get(client, "sender", f"{known}/messages").json()["messages"] == [
+        assert get(client, "sender", f"{known}/messages").json()["messages"] == answered_no(
             {**message, "created_at": old},
-        ]
+        )
 
 
 def test_backup_and_restore_preserve_archived_room_through_the_api(tmp_path):
@@ -286,7 +287,7 @@ def test_backup_and_restore_preserve_archived_room_through_the_api(tmp_path):
     with api(restored) as client:
         assert get(client, "target", "/rooms/archive").json()["rooms"] == [archive]
         assert get(client, "target", f"{path}/members").json() == roster
-        assert get(client, "target", f"{path}/messages").json()["messages"] == [message]
+        assert get(client, "target", f"{path}/messages").json()["messages"] == answered_no(message)
         error(send(client, path, "late"), 409, "room_archived")
 
 

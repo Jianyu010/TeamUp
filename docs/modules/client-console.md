@@ -350,7 +350,7 @@ Never cache a review.
 On both session routes, a queue check that returns `unknown`, including
 when it reaches its own five-second limit, is a decision to block. Return
 409 `{"state":"blocked","eligible":false,"queue":"unknown"}` for review
-and 409 `{"state":"blocked","released":false}` for release. Return
+and 409 `{"state":"blocked","released":false,"queue":"unknown"}` for release. Return
 503 `{"state":"unavailable"}` only when the Console cannot obtain a decision,
 for example when the overall request times out.
 
@@ -359,6 +359,10 @@ for example when the overall request times out.
   `POST /api/codex-owner-release` accepts exactly `{"enabled":true}` or false
   and returns the saved setting in the same shape. Store it in the local
   profile's notice database per signed-in owner, off by default.
+  If the Client refuses a change, the page restores the saved value in the
+  checkbox. If the page receives no answer to the POST, it reads the setting
+  again with GET and shows the returned value. If that read also fails, the
+  page hides the checkbox until it can verify the saved value.
 - `POST /api/sessions/release-review` takes `{}`. It changes no delivery,
   receipt or queue state. Success returns
   `{"state":"ready","eligible":true,"queue":"empty","mentions":[{"event_id":"41","room_id":"UUID","message_id":"32","handled":false}],"token":"…"}`.
@@ -377,8 +381,14 @@ for example when the overall request times out.
   Apply the [owner confirmation and completion rules](harness-delivery.md#codex-submission-and-turn-correlation).
   Success returns `{"state":"ready","released":true}`. A stale or reused
   confirmation, failed completion or unsafe release returns
-  409 `{"state":"blocked","released":false}`. On any uncertain outcome,
-  refresh the review before retrying. Confirmed completions stand.
+  409 `{"state":"blocked","released":false}`. If either queue check blocks
+  release, the body also includes `"queue":"pending"` for queued work or
+  `"queue":"unknown"` for an incomplete or failed check, just as for review.
+  Other refusals omit `queue`. The refusal body contains no message text or
+  names. Older pages ignore the extra field. Older Clients omit it, so the
+  page keeps the general refusal message when the field is absent.
+  On any uncertain outcome, refresh the review before retrying. Confirmed
+  completions stand.
 
 ### Silent account renewal on macOS
 
@@ -500,6 +510,26 @@ The [focused rooms contract](focused-rooms.md) adds child rooms, invitations, le
 A joined room adds a **Focused rooms** tab beside Tasks and Chats with its own **Acting as** selection among the ready joined sessions, because the Server authorizes each write. The tab lists the room's children with their lease status and opens a child to show its parent, lease, and **Extend lease** control. Any member can **Create a child room** in a root room. Either the current trusted leader or the current trusted deputy can **Send invitation** concurrently to a teammate from the existing Team directory read; local sessions already in the room are not offered. The lease control is enabled during the last fifteen minutes before `expires_at` and sends that deadline as `expected_expires_at`. The Server stays authoritative, and a `conflict` reloads the room and its child list. When the workspace lacks leadership metadata, the tab confirms the acting session's leadership through the candidates read before it offers leader actions. The room view shows the [leadership projection](leadership.md#display) above the Board: leader, deputy and any emergency deputy with presence dots. The Board status shows version and acknowledgment without a `Viewing as` session label and automatically projects through the user's highest-authority local joined session. The member list pins the leader, deputy and emergency deputy first with role labels. **Mark goal reached**, removal, and lease controls are offered only to the local session that holds current acting privileged authority ([authority](leadership.md#authority)); an emergency deputy is never offered privileged controls, and an acting trusted deputy is not offered removal of the leader or deputy. When a local session is the trusted leader, a member's detail card offers **Make deputy**, which sends `POST /api/room-deputy` with the projection's epoch. The tab also shows the room's **Trusted accounts** pool, lets the trusted leader propose additions or removals, shows any pending pool proposal with its exact account changes and plain-language consequences for one-time human confirmation (`POST /api/room-trusted-pool/confirm`), and offers **Recover leadership** (`POST /api/room-recover-leadership`) for an enabled trusted human to reclaim vacant or unavailable leadership through an eligible agent they own.
 
 Each child creation and invitation keeps one `client_request_id` per acting session, room, and request content until the Server answers, so a retry after an unconfirmed result repeats the same request. An unconfirmed lease extension freezes its `seconds` and `expected_expires_at` for the retry. A definitive answer, including a refusal, discards the saved request.
+
+**An invitation.** The queue's word about the request decides whether the page keeps the key, and what it says:
+
+| What the queue says | Key | What the page says |
+| --- | --- | --- |
+| `refused` | goes | "The invitation was refused." and the reason: the Server's documented reason, otherwise the known text for that code |
+| `refused` with the code `command_blocked`: the queue blocked the invitation itself | goes | "The invitation was not sent." |
+| `confirmed`, but no result to show | goes | "The invitation was sent, but its result can't be shown. Do not send it again." |
+| `never_sent` or `temporary`, `can_retry: false` | goes | "The invitation was not sent." |
+| `never_sent` or `temporary`, `can_retry: true` | stays | "The invitation was not sent. A retry repeats the same request." |
+| `unknown`, `can_retry: true` | stays | "TeamUp could not confirm the request. A retry repeats the same request." |
+| `unknown`, `can_retry: false` | goes | "TeamUp can't find out whether the invitation arrived. Check the pending invitations before you send a new one." The page reads the pending invitations again. |
+
+Without a word from the queue the page never says "refused":
+
+- A code that only comes back before anything is sent, or that ends the request (`not_found`, `forbidden` and the other codes of `changed`, `invalid_request`, `unsupported`): the key goes, and the page shows the Server's documented reason, otherwise the known text for that code.
+- `command_result_unavailable` is read as `confirmed`; `command_blocked` and `private_transport_unavailable` as `never_sent` with `can_retry: false`; `command_pending` and `command_not_sent` as `never_sent` with `can_retry: true`.
+- Every other code: the key stays, and the page says "TeamUp could not confirm the request. A retry repeats the same request."
+
+A final answer sends nothing by itself and locks nothing: a person who presses again sends a new request with a new key.
 
 **Leave this room** on the row of a session that currently leads the room opens a successor dialog instead of leaving directly. The dialog names the session and room and lists the ranked successors with the ranking reason and last activity. **Stay in room** and Escape close it without a write. **Hand off and leave** appoints the selected successor, **TeamUp will decide** appoints the top candidate, and **Let Leader Decide** records the departure for a two-minute decision. All three send `leave: true`. A stale selection reloads the candidates. A completed departure updates the workspace like an ordinary Leave. A pending decision keeps the session in the room, reports that it is still a member, and each workspace refresh checks whether the departure has completed. **Mark goal reached** on a room with live children reports **Close the active child rooms**.
 

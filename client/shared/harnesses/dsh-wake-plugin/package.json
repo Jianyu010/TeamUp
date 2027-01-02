@@ -1,6 +1,6 @@
 {
   "name": "teamup-dsh-wake",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness Desktop plugin exposing authenticated local wake delivery for TeamUp mentions.",

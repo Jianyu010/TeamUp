@@ -35,6 +35,8 @@ from test_contract import (
 )
 from test_server_accounts import PASSWORD, bind, login_token
 
+from tests._same_account import answered_no
+
 OWNERS = {"sender": "alice", "target": "bob", "reader": "bob"}
 
 
@@ -338,13 +340,13 @@ def test_dm_history_pages_stably_for_both_participants(tmp_path):
         assert first["sender_member_id"] == sender
         assert second["sender_member_id"] == target
 
-        assert dm_read(client, "sender", dm_id).json() == {"messages": [first, second]}
-        assert dm_read(client, "target", dm_id).json() == {"messages": [first, second]}
+        assert dm_read(client, "sender", dm_id).json() == {"messages": answered_no(first, second)}
+        assert dm_read(client, "target", dm_id).json() == {"messages": answered_no(first, second)}
         assert dm_read(
             client, "sender", dm_id, f"?after={first['message_id']}"
-        ).json() == {"messages": [second]}
+        ).json() == {"messages": answered_no(second)}
         assert dm_read(client, "target", dm_id, "?limit=1").json() == {
-            "messages": [first]
+            "messages": answered_no(first)
         }
         assert dm_read(
             client, "sender", dm_id, f"?after={second['message_id']}"
@@ -447,10 +449,10 @@ def test_inbox_rechecks_dm_membership_for_misaddressed_events(tmp_path):
             ).fetchone()
         assert tuple(state) == (reader, 0)
         assert dm_read(client, "target", dm_id).json() == {
-            "messages": [private, second]
+            "messages": answered_no(private, second)
         }
         assert dm_read(client, "sender", dm_id).json() == {
-            "messages": [private, second]
+            "messages": answered_no(private, second)
         }
 
 
@@ -484,8 +486,8 @@ def test_authorized_room_search_never_returns_dm_phrases(tmp_path):
             ] == [room_message["message_id"]]
 
         # The phrase remains readable only through the DM's own history.
-        assert dm_read(client, "target", dm_id).json() == {"messages": [dm_message]}
-        assert dm_read(client, "sender", dm_id).json() == {"messages": [dm_message]}
+        assert dm_read(client, "target", dm_id).json() == {"messages": answered_no(dm_message)}
+        assert dm_read(client, "sender", dm_id).json() == {"messages": answered_no(dm_message)}
 
 
 def test_dm_works_without_any_board_flow(tmp_path):
@@ -501,7 +503,7 @@ def test_dm_works_without_any_board_flow(tmp_path):
         dm_id = open_dm(client, "sender", target).json()["dm_id"]
         sent = dm_send(client, "sender", dm_id, "dm-1", "no board needed")
         assert sent.status_code == 200
-        assert dm_read(client, "target", dm_id).json() == {"messages": [sent.json()]}
+        assert dm_read(client, "target", dm_id).json() == {"messages": answered_no(sent.json())}
         assert dm_read(client, "sender", dm_id).status_code == 200
 
         unjoined_room = room(client)
@@ -540,7 +542,7 @@ def test_inbox_kinds_validate_subsets_and_keep_legacy_paging(tmp_path):
         assert events[1] == {
             "event_id": events[1]["event_id"],
             "kind": "dm",
-            "message": private,
+            "message": private, "same_account": False,
         }
         assert dm_events(client, "sender") == []
 
@@ -579,7 +581,7 @@ def test_inbox_kinds_validate_subsets_and_keep_legacy_paging(tmp_path):
         ]
 
         assert get(client, "sender", f"{room_path}/messages").json() == {
-            "messages": [plain, at]
+            "messages": answered_no(plain, at)
         }
 
         assert dm_events(client, "target", kinds="message,mention,dm,member_joined") == events
@@ -622,7 +624,7 @@ def test_disabled_peer_blocks_new_sends_and_open_but_keeps_history(tmp_path):
         assert dm.status_code == 200, dm.text
         dm_id = dm.json()["dm_id"]
         sent = dm_send(client, "sender", dm_id, "kept", "kept private").json()
-        assert dm_read(client, "target", dm_id).json() == {"messages": [sent]}
+        assert dm_read(client, "target", dm_id).json() == {"messages": answered_no(sent)}
 
         admin(db_path, "disable", "bob")
         error(get(client, "target", "/members/me"), 401, "unauthorized")
@@ -633,7 +635,7 @@ def test_disabled_peer_blocks_new_sends_and_open_but_keeps_history(tmp_path):
             dm_send(client, "sender", dm_id, "blocked", "no delivery"), 404, "not_found"
         )
         assert dm_send(client, "sender", dm_id, "kept", "kept private").json() == sent
-        assert dm_read(client, "sender", dm_id).json() == {"messages": [sent]}
+        assert dm_read(client, "sender", dm_id).json() == {"messages": answered_no(sent)}
 
 
 def test_dm_sse_notifies_recipient_only_after_commit(tmp_path):
@@ -855,7 +857,7 @@ def test_v3_upgrade_keeps_room_state_and_shares_allocators_with_dm(tmp_path):
         assert post(client, "late", "/inbox/19/ack").json() == {"event_id": 19}
         assert dm_events(client, "late") == []
         assert get(client, "late", f"{room_path}/messages").json() == {
-            "messages": [*history, room_next.json()]
+            "messages": [*history, *answered_no(room_next.json())]
         }
 
 

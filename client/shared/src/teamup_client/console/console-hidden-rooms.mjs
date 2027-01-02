@@ -254,6 +254,14 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
       return;
     }
     render();
+    if (result?.disposition?.state === "confirmed") {
+      status.textContent = "The room was created. Refresh the room list. Do not create it again.";
+      return;
+    }
+    if (result?.disposition?.state === "unknown" && !result.disposition.can_retry) {
+      status.textContent = "Creation is unconfirmed and recovery has ended. Do not create a replacement.";
+      return;
+    }
     status.textContent = refusalReason(result) ?? creation[result?.state] ??
       unconfirmed + "Create it again with the same entries: that cannot create a second room.";
     create.focus();

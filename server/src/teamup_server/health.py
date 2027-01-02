@@ -43,8 +43,9 @@ class Health:
         self._finished_at: float | None = None
         self._outcome: str | None = None
         self._probe_seconds: float | None = None
-        self._failure_first: float | None = None
-        self._failure_last: float | None = None
+        # The failed probes in a row: when each was submitted and when it ended. Only
+        # the first one that is left and the last one are kept.
+        self._failures: list[tuple[float, float]] = []
         self._commit_at: float | None = None
         # The last line somebody asked about, and for each line the time of its last
         # warning and how often it was reached since then.
@@ -67,20 +68,35 @@ class Health:
                 self._collaboration.probe_storage()  # type: ignore[attr-defined]
 
             await run_in_threadpool(run)
-            self._outcome = "ok"
-        except BaseException as error:  # A failed probe is a sign, not an error of the route.
+        except asyncio.CancelledError:
+            # A cancelled probe is no result: it changes nothing, neither the row nor the
+            # time of a finished probe, and the cancellation goes on to the outside.
+            raise
+        except BaseException:  # noqa: BLE001 - a failed probe is a sign, not an error of the route.
             self._outcome = "failed"
-            if isinstance(error, asyncio.CancelledError):
-                raise
-        finally:
-            self._finished_at = monotonic()
-            self._probe_seconds = self._finished_at - submitted
-            if self._outcome == "failed":
-                if self._failure_first is None:
-                    self._failure_first = submitted
-                self._failure_last = self._finished_at
-            else:
-                self._failure_first = self._failure_last = None
+        else:
+            self._outcome = "ok"
+        self._finished_at = monotonic()
+        self._probe_seconds = self._finished_at - submitted
+        if self._outcome == "failed":
+            self._note_failure(submitted, self._finished_at)
+        else:
+            self._failures.clear()
+
+    def _note_failure(self, submitted: float, finished: float) -> None:
+        """Add a failed probe to the row, once a commit has ended what was counted before it.
+
+        The first entry that is left and the last one are enough for every rule of the
+        row, so the row stays small however long the failures last.
+        """
+        now = monotonic()
+        since_commit = self._collaboration.seconds_since_commit()  # type: ignore[attr-defined]
+        if since_commit is not None:
+            commit_at = now - since_commit
+            self._failures = [item for item in self._failures if item[1] >= commit_at]
+        self._failures.append((submitted, finished))
+        if len(self._failures) > 2:
+            del self._failures[1:-1]
 
     async def answer(self) -> JSONResponse:
         """The answer for one caller: at most about a second, and never a worker thread."""
@@ -122,13 +138,12 @@ class Health:
         # A commit is recognized by its point in time, not by comparing two ages.
         commit_at = None if since_commit is None else now - since_commit
         self._commit_at = commit_at
-        if (
-            commit_at is not None
-            and self._failure_first is not None
-            and commit_at > self._failure_first
-        ):
-            # A commit ends what was counted before, except the wait for a worker thread.
-            self._failure_first = self._failure_last = None
+        # A commit ends what was counted before, except the wait for a worker thread:
+        # the failed probes that were over before it are dropped. A probe that ended at
+        # the commit's own reading stays, so that a fault is never lost to the order of
+        # two readings of the clock.
+        if commit_at is not None and self._failures:
+            self._failures = [item for item in self._failures if item[1] >= commit_at]
 
         turn = collaboration.write_turn()  # type: ignore[attr-defined]
         if turn is not None and turn[1] >= STUCK_SECONDS:
@@ -172,9 +187,15 @@ class Health:
                 "probe without result" if self._running_at is not None else "no worker thread"
             )
 
-        first, last = self._failure_first, self._failure_last
-        if first is not None and last is not None:
-            if last - first >= STUCK_SECONDS and (commit_at is None or commit_at <= first):
+        if self._failures:
+            # The row counts from the first failed probe that is left, so one old failure
+            # is not enough. When the commit fell into that probe, it counts from the
+            # commit: no write was committed in the time that is counted.
+            first = self._failures[0][0]
+            if commit_at is not None and commit_at > first:
+                first = commit_at
+            last = self._failures[-1][1]
+            if last - first >= STUCK_SECONDS:
                 return ("stuck", "probe failed")
             slow = slow or "probe failed"
 

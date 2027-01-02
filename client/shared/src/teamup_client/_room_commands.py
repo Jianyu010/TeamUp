@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -14,7 +14,7 @@ from . import _hidden_rooms
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_store import CommandScope, RoomStore, StoredCommand
 from ._upstream import Request, unavailable
-from .ipc import ClientError
+from .ipc import ClientError, command_disposition
 
 KINDS = {
     "create_room": "create_room",
@@ -73,7 +73,42 @@ ACCESS_LOST = {
     "room_archived",
     "server_generation_changed",
 }
-REVIEWABLE_REJECTIONS = {"board_ack_required", "board_read_required", "conflict"}
+BOARD_KINDS = TASKS | {"send_message"}
+REVIEWABLE_REJECTIONS = {"board_ack_required", "board_read_required"}
+TEMPORARY_AFTER_DISPATCH = {"rate_limited", "binding_cooldown", "wake_in_flight", "sync_reset_required"}
+INVALIDATING = {
+    "server_generation_changed", "membership_changed", "member_identity_changed", "room_archived",
+}
+REFUSED_FOR_GOOD = {
+    "unsupported_capability",  # Local loss of a required command or field.
+    "conflict", "forbidden", "not_found", "not_registered", "unauthorized",
+    "invalid_mention", "invalid_request", "invitation_token_retired",
+}
+
+# The native send transport also handles other routes. Its other recognized
+# errors cannot establish a definitive room-command refusal.
+NATIVE_OTHER = {
+    "member_retired", "binding_changed", "binding_displaced", "binding_in_use",
+    "binding_pinned", "binding_unbound", "session_expired", "session_revoked",
+    "private_transport_unavailable", "invalid_peer", "room_has_live_children",
+}
+
+
+def _reason(code: str) -> str:
+    if code == "unsupported_capability":
+        return "capability_lost"
+    if code == "server_generation_changed":
+        return "server_restored"
+    if code == "membership_changed":
+        return code
+    if code in ACCESS_LOST or code in {
+        "forbidden", "not_found", "unauthorized", "not_registered", "binding_changed",
+        "binding_displaced", "binding_unbound", "session_expired", "session_revoked",
+    }:
+        return "access_lost"
+    return "server_conflict" if code == "conflict" else code
+
+
 RECONNECT_LIMIT = 16
 
 
@@ -194,13 +229,46 @@ def _intent_parameters(kind: str, supplied: dict) -> dict:
     return fields
 
 
+def _describe(error: ClientError, command: StoredCommand | None = None) -> ClientError:
+    """Describe only this caller's operation, never a competing slot owner."""
+    code = error.code
+    if command is not None:
+        state = command.state
+        reason = command.reason
+        held = not command.blocked and state in {"unknown", "never_sent", "temporary"}
+        retry = command.request is not None and (not command.blocked or command.board_recovery)
+        if state == "confirmed":
+            reason = reason or "confirmed"
+        elif state == "unknown":
+            reason = reason or "outcome_unknown"
+        elif state == "never_sent":
+            reason = "not_sent"
+    else:
+        held = False
+        retry = code in {"command_pending", "unavailable", "rate_limited", "board_ack_required", "board_read_required"}
+        state = "temporary" if retry else "refused"
+        reason = "key_mismatch" if code == "conflict" else _reason(code)
+        if code == "command_result_unavailable":
+            state, reason = "confirmed", "confirmed"
+        elif code == "command_outcome_unknown":
+            state, reason = "unknown", "outcome_unknown"
+    error.disposition = command_disposition({
+        "state": state, "reason": reason or "legacy_unclassified", "holds_slot": held, "can_retry": retry,
+    })
+    return error
+
+
 def _blocked(command: StoredCommand) -> ClientError:
     if command.receipt is not None:
         return _result_unavailable()
-    if command.attempts:
-        return ClientError(
-            "command_outcome_unknown", "The room command outcome is unknown"
-        )
+    if command.state == "refused" and command.refusal_code:
+        return ClientError(command.refusal_code, "The original command was refused. Do not resend.")
+    if command.state == "unknown":
+        if command.board_recovery:
+            return ClientError("command_outcome_unknown", "The room command outcome is unknown. Do not post again. "
+                               "Review and acknowledge the Board before exact recovery.")
+        action = "Recovery has ended." if command.blocked else "Recover only the exact original request."
+        return ClientError("command_outcome_unknown", f"The room command outcome is unknown. Do not post again. {action}")
     return ClientError(
         "command_blocked", "The room command was blocked before dispatch"
     )
@@ -220,7 +288,14 @@ def _outcomes_unsupported() -> ClientError:
 def _result_unavailable() -> ClientError:
     return ClientError(
         "command_result_unavailable",
-        "The command committed but its result is unavailable",
+        "The command committed but its result is unavailable. Do not resend.",
+    )
+
+
+def _pending() -> ClientError:
+    return ClientError(
+        "command_pending",
+        "The room has an unresolved command. This request was not queued. Wait for the earlier command.",
     )
 
 
@@ -229,6 +304,12 @@ def _command_not_sent() -> ClientError:
         "command_not_sent",
         "The room command was not sent; retry with the same request key",
     )
+
+
+@dataclass(frozen=True)
+class PendingMessage:
+    fields: dict
+    close: Callable[[], Awaitable[None]]
 
 
 class RoomCommands[ActiveBinding: Binding]:
@@ -248,6 +329,23 @@ class RoomCommands[ActiveBinding: Binding]:
     @staticmethod
     def supports(method: str) -> bool:
         return method in KINDS
+
+    def pending_message(self, binding: ActiveBinding, room_id: str) -> PendingMessage | None:
+        """Return the pending message and a close operation limited to this attempt."""
+        scope = CommandScope(binding.server_profile, binding.account_id, binding.member_id, room_id)
+        pending = self._store.pending_command(scope)
+        if not pending or not pending.request or pending.request["kind"] != "send_message":
+            return None
+        fields = {k: v for k, v in pending.request["parameters"].items()
+                  if k not in ("membership_id", "expected_board_version")}
+
+        async def close():
+            # Let an in-flight send settle. Never block a receipt or a newer claim.
+            async with self._queue_lock(scope):
+                if self._store.pending_command(scope) == pending:
+                    self._store.block_command(pending.operation_id, attempt=pending.attempts, redact=True)
+
+        return PendingMessage(fields, close)
 
     def invalidate_member(
         self, server_profile: str, account_id: str, member_id: str
@@ -269,6 +367,7 @@ class RoomCommands[ActiveBinding: Binding]:
             member_id,
             room_id=room_id,
             membership_id=membership_id,
+            reason="membership_changed" if membership_id else "access_lost",
         )
 
     def _queue_lock(self, scope: CommandScope) -> asyncio.Lock:
@@ -277,7 +376,30 @@ class RoomCommands[ActiveBinding: Binding]:
             lock = self._queues[scope] = asyncio.Lock()
         return lock
 
-    async def execute(
+    async def execute(self, binding: ActiveBinding, method: str, params: dict) -> dict | None:
+        try:
+            return await self._execute(binding, method, params)
+        except ClientError as error:
+            if not self._binding_current(binding) and (
+                error.disposition is None or error.disposition["reason"] == "access_lost"
+            ):
+                # A reconnect alone does not end a pending operation.
+                # A revoked caller gets only the historical in-flight result,
+                # never the current disposition or recovery instructions.
+                if error.code == "command_result_unavailable":
+                    raise ClientError(error.code, "The command committed but its result is unavailable") from None
+                if error.code == "command_outcome_unknown":
+                    raise ClientError(error.code, "The room command outcome is unknown") from None
+                error.disposition = None
+            elif error.disposition is None:
+                _describe(error)
+            elif (method == "ack_board" and error.code == "command_outcome_unknown"
+                  and error.disposition["state"] == "unknown" and not error.disposition["can_retry"]):
+                raise ClientError(error.code, "The acknowledgement outcome is unknown. Read the Board and acknowledge it again.",
+                                  reason=error.reason, disposition=error.disposition) from None
+            raise
+
+    async def _execute(
         self, binding: ActiveBinding, method: str, params: dict
     ) -> dict | None:
         kind = KINDS.get(method)
@@ -327,8 +449,10 @@ class RoomCommands[ActiveBinding: Binding]:
         try:
             generation, supported, task_outcomes, hidden_rooms = await self._capabilities(binding)
         except ClientError:
-            return
-        if generation is None:
+            for _, operation_id in queue:
+                current = self._store.command_by_id(operation_id)
+                if current:
+                    self._store.defer_command(current)
             return
         for room_id, operation_id in queue:
             if not self._binding_current(binding):
@@ -339,6 +463,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 if (
                     command is None
                     or command.request is None
+                    or command.attempts
                     or command.operation_id != operation_id
                 ):
                     continue
@@ -349,7 +474,11 @@ class RoomCommands[ActiveBinding: Binding]:
                     # settled when it is asked for again, or by the next ordinary creation.
                     self._refuse_unsent(command, _hidden_rooms.unsupported())
                     continue
-                if kind not in supported:
+                if generation is not None and generation != command.generation:
+                    self._store.block_command(operation_id, redact=True, reason="server_restored")
+                    continue
+                if generation is None or kind not in supported:
+                    self._store.block_command(operation_id, redact=True, reason="capability_lost")
                     continue
                 if (
                     kind == "finish_task"
@@ -365,15 +494,19 @@ class RoomCommands[ActiveBinding: Binding]:
                         if room_id
                         else Membership(None, 0)
                     )
-                    if command.generation != generation or not self._still_eligible(
-                        command, kind, membership
-                    ):
-                        self._store.block_command(command.operation_id, redact=True)
+                    if not self._still_eligible(command, kind, membership):
+                        self._store.block_command(operation_id, redact=True, reason="membership_changed")
                         continue
+                    if kind in BOARD_KINDS:
+                        meta = await self._room_metadata(binding, room_id, membership)
+                        if self._check_board(command, meta):
+                            continue
+                except ClientError as exc:
+                    self._read_failure(command, exc)
+                    continue
+                try:
                     await self._dispatch(binding, command, automatic=True)
                 except ClientError as exc:
-                    if exc.code in {"room_archived", "membership_changed", "not_found"}:
-                        self._store.block_command(command.operation_id, redact=True)
                     if exc.code in {
                         "unavailable",
                         "member_identity_changed",
@@ -400,16 +533,34 @@ class RoomCommands[ActiveBinding: Binding]:
                     "conflict",
                     "The room command retry key refers to a different request",
                 )
-            if command.blocked:
-                raise _blocked(command)
+            if command.blocked and not command.board_recovery:
+                raise self._current_failure(command)
+        draft = None if command else self._store.reviewable_draft(scope, kind, retry_key, intent)
+        if draft and (draft.room_id != scope.room_id or draft.intent != intent):
+            # Only a reviewable draft may move to a fresh Board version.
+            # Compare every other field, including task and wake preconditions.
+            if draft.room_id != scope.room_id or kind not in BOARD_KINDS or not draft.request:
+                raise ClientError("conflict", "This key belongs to another request.")
+            original = draft.request["parameters"].copy()
+            original.pop("expected_board_version", None)
+            proposed = {**fields, "membership_id": draft.membership_id}
+            proposed.pop("expected_board_version", None)
+            if _fingerprint(original) != _fingerprint(proposed):
+                raise ClientError("conflict", "This key belongs to another request.")
         pending = self._store.pending_command(scope)
         try:
             generation, commands, task_outcomes, hidden_rooms = await self._capabilities(binding)
         except ClientError as exc:
             if command is not None:
-                self._block_if_denied(command, exc)
-                raise _blocked(command) from None
+                raise self._read_failure(command, exc) from None
             raise
+        if draft and (generation != draft.generation or kind not in commands):
+            reason = "server_restored" if generation and generation != draft.generation else "capability_lost"
+            self._store.block_command(draft.operation_id, redact=True, reason=reason)
+            raise self._current_failure(draft)
+        if command and generation is not None and command.generation != generation:
+            self._store.block_command(command.operation_id, redact=True, reason="server_restored")
+            raise self._current_failure(command)
         unoffered = "visible_to" in fields and not hidden_rooms
         if unoffered and (command is None or not command.attempts):
             # Never without the field either: that would create an ordinary room.
@@ -428,11 +579,10 @@ class RoomCommands[ActiveBinding: Binding]:
             raise _outcomes_unsupported()
         if kind not in commands or generation is None:
             if command is not None:
-                raise _blocked(command)
+                self._store.block_command(command.operation_id, redact=True, reason="capability_lost")
+                raise self._current_failure(command)
             if pending is not None:
-                raise ClientError(
-                    "command_pending", "The room has an unresolved command"
-                )
+                raise _pending()
             return None
         membership = Membership(None, 0)
         marked = False
@@ -448,22 +598,36 @@ class RoomCommands[ActiveBinding: Binding]:
                         scope.room_id,
                     )
                 if command is not None:
-                    # A disagreement between reads leaves the current generation
-                    # unconfirmed. The captured request still cannot be dispatched.
-                    if exc.code != "server_generation_changed":
-                        self._block_if_denied(command, exc)
-                    raise _blocked(command) from None
+                    raise self._read_failure(command, exc) from None
                 if kind == "leave_room" and exc.code == "not_found":
                     return self._leave_without_membership(
                         scope, generation, fields, retry_key, intent
                     )
                 raise
+        if draft and draft.membership_id != membership.identifier:
+            self._store.block_command(draft.operation_id, redact=True, reason="membership_changed")
+            raise self._current_failure(draft)
+        board_verified = False
         if command is not None:
-            if command.generation != generation or not self._still_eligible(
-                command, kind, membership
-            ):
-                self._store.block_command(command.operation_id, redact=True)
-                raise _blocked(command)
+            if not self._still_eligible(command, kind, membership):
+                self._store.block_command(command.operation_id, redact=True, reason="membership_changed")
+                raise self._current_failure(command)
+            if kind in BOARD_KINDS and command.request is not None:
+                try:
+                    meta = await self._room_metadata(binding, scope.room_id, membership)
+                except ClientError as exc:
+                    raise self._read_failure(command, exc) from None
+                if self._check_board(command, meta):
+                    if not command.attempts:
+                        raise self._current_failure(command)
+                    current = self._store.command_by_id(command.operation_id)
+                    if current is None or not current.board_recovery:
+                        raise self._current_failure(command)
+                    command = current
+                    board_verified = (is_integer(meta.get("acked_board_version"), 1)
+                                      and meta["acked_board_version"] == meta["current_board_version"])
+                if command.board_recovery and not board_verified:
+                    raise self._current_failure(command)
         else:
             if kind == "leave_room" and membership.identifier is None:
                 return self._leave_without_membership(
@@ -476,13 +640,32 @@ class RoomCommands[ActiveBinding: Binding]:
             )
             if pending is not None:
                 if pending.generation != generation:
-                    self._store.block_command(pending.operation_id, redact=True)
+                    self._store.block_command(pending.operation_id, redact=True, reason="server_restored")
+                elif pending.request and pending.request["kind"] not in commands:
+                    self._store.block_command(pending.operation_id, redact=True, reason="capability_lost")
                 elif _creates_hidden(pending) and not hidden_rooms:
                     # If it stays pending, ``stage_command`` below refuses the caller's
                     # command (one pending command in a queue) and nothing of it is sent.
                     await self._settle_hidden_creation(binding, pending)
                 else:
                     self._check_queue(pending, membership, metadata)
+            if draft and kind in BOARD_KINDS:
+                current_version = metadata.get("current_board_version")
+                ack = metadata.get("acked_board_version")
+                stale_version = (
+                    draft.request["parameters"].get("expected_board_version")
+                    if draft.reason == "stale_board_version" and draft.request else None
+                )
+                if (
+                    ack is None or not is_integer(ack, 1) or ack != current_version
+                    or fields.get("expected_board_version", current_version) != current_version
+                    or (draft.reason == "stale_board_version" and (
+                        stale_version is None or not is_integer(stale_version, 1) or ack <= stale_version
+                    ))
+                ):
+                    raise _describe(ClientError(
+                        "board_ack_required", "Read and acknowledge the current Board before resubmitting."
+                    ), draft)
             parameters = self._capture(kind, fields, membership, metadata)
             body = {
                 "operation_id": str(uuid4()),
@@ -495,29 +678,43 @@ class RoomCommands[ActiveBinding: Binding]:
             self._check_binding(binding)
             command = self._store.stage_command(
                 scope, generation, membership.identifier, retry_key, intent, body,
-                dispatching=True,
+                dispatching=True, predecessor=draft.operation_id if draft else None,
             )
             marked = True
             if command is None:
-                raise ClientError(
-                    "command_pending", "The room has an unresolved command"
-                )
+                winner = self._store.find_command(scope, kind, retry_key, intent)
+                if winner is not None:
+                    if winner.intent != intent:
+                        raise ClientError("conflict", "This key belongs to another request.")
+                    raise self._current_failure(winner)
+                raise _pending()
         receipt = command.receipt
         if receipt is None:
-            receipt = await self._dispatch(
-                binding, command, ephemeral_token=ephemeral_token, marked=marked, unoffered=unoffered
-            )
+            try:
+                receipt = await self._dispatch(
+                    binding, command, ephemeral_token=ephemeral_token, marked=marked,
+                    unoffered=unoffered, board_verified=board_verified,
+                )
+            except ClientError as error:
+                current = self._store.command_by_id(command.operation_id)
+                if current is not None and self._binding_current(binding):
+                    if current.receipt is not None:
+                        # Preserve the historical error code for a stale creation
+                        # refusal while reporting what the winning receipt proves.
+                        raise _describe(ClientError(error.code, "Committed. Do not resend."), current) from None
+                    _describe(error, current)
+                raise
         self._check_result_binding(binding, scope, kind, fields, retry_key, intent)
         if not self._store.command_result_current(command.operation_id):
-            raise _result_unavailable()
+            raise self._current_failure(command)
         try:
             result = await self._hydrate(
                 binding, generation, command, kind, fields, receipt
             )
         except ClientError as exc:
             if exc.code in ACCESS_LOST:
-                self._store.block_command(command.operation_id, redact=True)
-            raise _result_unavailable() from None
+                self._store.block_command(command.operation_id, redact=True, reason=_reason(exc.code))
+            raise self._current_failure(command) from None
         self._check_result_binding(binding, scope, kind, fields, retry_key, intent)
         if not self._store.release_command_result(command.operation_id):
             raise _result_unavailable()
@@ -679,17 +876,19 @@ class RoomCommands[ActiveBinding: Binding]:
         self, pending: StoredCommand, membership: Membership, metadata: dict
     ) -> None:
         if pending.request is None:
-            raise _blocked(pending)
+            raise _pending()
         kind = pending.request["kind"]
         if not self._still_eligible(pending, kind, membership):
-            self._store.block_command(pending.operation_id, redact=True)
+            self._store.block_command(pending.operation_id, redact=True, reason="membership_changed")
+            return
+        if kind in BOARD_KINDS and self._check_board(pending, metadata, competing=True):
             return
         parameters = pending.request["parameters"]
-        version = parameters.get("expected_board_version", parameters.get("version"))
+        version = parameters.get("version")
         if version is not None and metadata.get("current_board_version") != version:
-            self._store.block_command(pending.operation_id)
+            self._store.block_command(pending.operation_id, reason="stale_board_version", redact=True)
             return
-        raise ClientError("command_pending", "The room has an unresolved command")
+        raise _pending()
 
     _capture = staticmethod(capture_context)
 
@@ -704,18 +903,18 @@ class RoomCommands[ActiveBinding: Binding]:
         then writes nothing and leaves the command to the one that holds it.
         """
         if command.attempts:
-            self._store.block_command(command.operation_id)
-            return _blocked(command)
+            self._store.block_command(command.operation_id, reason="capability_lost", redact=True)
+            return self._current_failure(command)
         return self._refuse_unsent(command, _outcomes_unsupported())
 
     def _refuse_unsent(self, command: StoredCommand, refusal: ClientError) -> ClientError:
-        # Another Client process can take the command before the claim, or between the claim
-        # and the refusal. It may have sent it, so nothing is known here.
+        # A concurrent Client can take the command before the claim or
+        # between claim and refusal. In either case report the winner.
         if not self._store.mark_command_dispatch(command) or not self._store.reject_command(
-            command.operation_id, "unsupported_capability"
+            command.operation_id, "unsupported_capability", reason="capability_lost"
         ):
-            return ClientError("command_outcome_unknown", "The room command outcome is unknown")
-        return refusal
+            return self._current_failure(command)
+        return _describe(refusal, self._store.command_by_id(command.operation_id))
 
     async def _settle_hidden_creation(self, binding: ActiveBinding, pending: StoredCommand) -> None:
         """End a stored hidden-room creation so that another creation can follow.
@@ -730,11 +929,54 @@ class RoomCommands[ActiveBinding: Binding]:
         with suppress(ClientError):
             await self._dispatch(binding, pending, unoffered=True)
 
-    def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
-        if failure.code != "unavailable":
-            self._store.block_command(
-                command.operation_id, redact=failure.code in ACCESS_LOST
-            )
+    def _check_board(self, command: StoredCommand, metadata: dict, *, competing: bool = False) -> bool:
+        assert command.request is not None
+        observed = metadata.get("current_board_version")
+        expected = command.request["parameters"].get("expected_board_version")
+        if not is_integer(observed, 1) or not is_integer(expected, 1) or observed < expected:
+            if competing:
+                # An unreadable precondition cannot release another command's
+                # reservation or describe its delivery to the waiting caller.
+                raise _pending()
+            raise self._read_failure(command, unavailable())
+        if observed == expected:
+            return False
+        self._store.board_changed(command.operation_id)
+        return True
+
+    def _current_failure(self, command: StoredCommand) -> ClientError:
+        current = self._store.command_by_id(command.operation_id) or command
+        if current.state in {"never_sent", "temporary"}:
+            return _describe(ClientError("unavailable", "Retry the same request later."), current)
+        if current.state == "refused" and current.reason in REVIEWABLE_REJECTIONS and not current.blocked:
+            return _describe(ClientError(current.reason, "Read and acknowledge the current Board before resubmitting."), current)
+        return _describe(_blocked(current), current)
+
+    def _read_failure(self, command: StoredCommand, failure: ClientError) -> ClientError:
+        if command.receipt:
+            return _describe(_result_unavailable(), command)
+        if failure.code in {"room_archived", "membership_changed", "member_identity_changed", "member_retired", "not_found"}:
+            reason = "membership_changed" if failure.code == "membership_changed" else "access_lost"
+            self._store.block_command(command.operation_id, redact=True, reason=reason)
+        elif not command.attempts:
+            self._store.defer_command(command)
+            current = self._store.command_by_id(command.operation_id)
+            if current and current.state == "temporary":
+                return _describe(ClientError("unavailable", "Room check temporarily unavailable. Retry the same request later."), current)
+        return self._current_failure(command)
+
+    def _stale_refusal(self, binding: ActiveBinding, command: StoredCommand) -> ClientError:
+        """The conditional refusal lost to another claim, receipt or access change."""
+        if not self._binding_current(binding):
+            current = self._store.command_by_id(command.operation_id)
+            if current and current.receipt is not None:
+                return _result_unavailable()
+            if current and current.blocked and not current.board_recovery:
+                return ClientError("not_found", "Unknown or unapproved session")
+        return ClientError(
+            "command_outcome_unknown",
+            "The room command outcome is unknown. Do not post again. Recover only the exact original request.",
+        )
 
     async def _dispatch(
         self,
@@ -745,15 +987,16 @@ class RoomCommands[ActiveBinding: Binding]:
         ephemeral_token: str | None = None,
         marked: bool = False,
         unoffered: bool = False,
+        board_verified: bool = False,
     ) -> dict:
         """Send one command. ``unoffered``: a repeated hidden-room creation on a Server that
         offers no hidden rooms now. It looks for the receipt first, so its refusal of the
         request says that the room was never created."""
         self._check_binding(binding)
         if command.request is None or not (
-            marked or self._store.mark_command_dispatch(command, automatic=automatic)
+            marked or self._store.mark_command_dispatch(command, automatic=automatic, recover=board_verified)
         ):
-            raise _blocked(command)
+            raise self._current_failure(command)
         body = command.request
         if ephemeral_token is not None and body.get("kind") in {"join_room", "accept_invitation"}:
             body = {
@@ -764,48 +1007,63 @@ class RoomCommands[ActiveBinding: Binding]:
             result = await self._request(
                 "POST", "/room-commands", binding.token, body=body
             )
-        except (OSError, TimeoutError):
-            raise ClientError(
-                "command_outcome_unknown", "The room command outcome is unknown"
-            ) from None
+        except OSError:
+            raise self._current_failure(command) from None
         except ClientError as exc:
             if exc.code == "not_sent":
                 if self._store.rollback_command_dispatch(command.operation_id):
                     raise _command_not_sent() from None
-                raise ClientError(
-                    "command_outcome_unknown", "The room command outcome is unknown"
-                ) from None
-            if exc.code in {"unavailable", "outcome_unknown"}:
-                raise ClientError(
-                    "command_outcome_unknown", "The room command outcome is unknown"
-                ) from None
+                raise self._current_failure(command) from None
+            if exc.code in NATIVE_OTHER:
+                if _reason(exc.code) == "access_lost":
+                    self._store.block_command(
+                        command.operation_id, reason="access_lost", redact=True, attempt=command.attempts + 1
+                    )
+                raise self._current_failure(command) from None
+            if exc.code not in (REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH | INVALIDATING | REFUSED_FOR_GOOD):
+                # A transport failure or an unrecognized reply proves no refusal.
+                raise self._current_failure(command) from None
             if unoffered and exc.code == "invalid_request":
                 if self._store.reject_command(
                     command.operation_id, "unsupported_capability", attempt=command.attempts + 1
                 ):
                     raise _hidden_rooms.not_created() from None
-                # Sent again since, by another Client process: this refusal is out of date.
-                raise ClientError(
-                    "command_outcome_unknown", "The room command outcome is unknown"
-                ) from None
-            if command.attempts:
-                self._block_if_denied(command, exc)
-                raise _blocked(command) from None
+                raise self._stale_refusal(binding, command) from None
+            attempt = command.attempts + 1
+            # The transport accepts this reason only on a 409. After any
+            # uncertainty we also need the verified exact Board recovery.
+            stale_board = (
+                body["kind"] in BOARD_KINDS
+                and exc.code == "conflict"
+                and exc.reason == "stale_board_version"
+            )
+            proof = board_verified and stale_board
+            if command.attempts and not proof:
+                if (
+                    stale_board
+                    or (exc.code in REVIEWABLE_REJECTIONS and body["kind"] in BOARD_KINDS)
+                    or (command.board_recovery and exc.code == "conflict")
+                ):
+                    self._store.board_changed(command.operation_id, attempt=attempt)
+                elif unoffered or exc.code not in TEMPORARY_AFTER_DISPATCH:
+                    self._store.block_command(command.operation_id, reason=_reason(exc.code), redact=True, attempt=attempt)
+                raise self._current_failure(command) from None
             if not self._store.reject_command(
                 command.operation_id,
-                exc.code,
-                keep_draft=exc.code in REVIEWABLE_REJECTIONS,
+                exc.code, attempt=attempt, board_proof=proof,
+                reason="stale_board_version" if stale_board else _reason(exc.code),
+                keep_draft=stale_board or exc.code in REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH,
             ):
-                # Sent again since, by another Client process: this refusal is out of date.
+                raise self._stale_refusal(binding, command) from None
+            if stale_board:
                 raise ClientError(
-                    "command_outcome_unknown", "The room command outcome is unknown"
+                    "conflict", "The earlier operation did not commit. Resubmit the same request after Board review.",
+                    reason="stale_board_version",
                 ) from None
             raise
-        receipt = self._validate_receipt(command, command.request, result)
+        receipt = self._validate_receipt(command, command.request, result) if isinstance(result, dict) else None
         if receipt is None:
-            raise ClientError(
-                "command_outcome_unknown", "The room command outcome is unknown"
-            )
+            raise self._current_failure(command)
         self._store.save_command_receipt(command.operation_id, receipt)
         if command.request["kind"] == "leave_room":
             self._store.invalidate_commands(
@@ -815,6 +1073,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 room_id=command.room_id,
                 membership_id=command.membership_id,
                 keep_self_leave=True,
+                reason="left_room",
             )
         return receipt
 
@@ -931,8 +1190,8 @@ class RoomCommands[ActiveBinding: Binding]:
             scope, generation, None, retry_key, intent, body, blocked=True
         )
         if command is None:
-            raise ClientError("command_pending", "The room has an unresolved command")
-        raise _blocked(command)
+            raise _pending()
+        raise self._current_failure(command)
 
     @staticmethod
     def _invitation_fields(receipt: dict) -> dict:

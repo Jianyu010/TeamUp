@@ -15,6 +15,7 @@ from scripts.ci.fork_policy import (
     WORKFLOW,
     Pause,
     changed_files,
+    changes_target,
     grant_for,
     require,
     scope_digest,
@@ -114,7 +115,7 @@ def approve(gh, pr, grant):
         len(pulls) == 1
         and pulls[0]["number"] == number
         and run["created_at"] >= pr["created_at"]
-        and not any(e["event"] == "base_ref_changed" for e in events),
+        and not any(changes_target(e) for e in events),
         "Ambiguous source history. Please request manual workflow approval.",
     )
     merge = gh.call("GET", f"/git/commits/{pr['merge_commit_sha']}")

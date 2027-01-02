@@ -180,7 +180,7 @@ def has_notice(text, chat):
     return f"pins DSH chat {chat} with {PIN}" in text and "every chat" in text.lower()
 
 
-def member_tokens(path):
+def member_tokens_of(path):
     """The member tokens in a stopped Client's notices database.
 
     A hard stop in the middle of a write leaves a rollback journal that the next program to open
@@ -195,12 +195,7 @@ def member_tokens(path):
         if journal.exists():
             shutil.copyfile(journal, copy + "-journal")
         with closing(sqlite3.connect(copy)) as db:
-            tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-            return {
-                token for table in tables
-                if "member_token" in {row[1] for row in db.execute(f"PRAGMA table_info('{table}')")}
-                for (token,) in db.execute(f"SELECT member_token FROM '{table}'") if token
-            }
+            return member_tokens(db)
 
 
 class World:
@@ -305,12 +300,32 @@ class World:
 
     def assert_no_secret_was_printed(self):
         path = self.dsh.socket_path.with_name(f"{self.dsh.socket_path.name}.notices.sqlite3")
-        tokens = member_tokens(path)
+        tokens = member_tokens_of(path)
         assert tokens, "This test found no member token to look for"
         logs = [(self.directory / "dsh.log").read_text("utf-8", "replace"), self.dsh.log.read_text("utf-8", "replace")]
         for text in (*self.printed, *logs):
             for secret in (self.dsh.install_key, *tokens):
                 assert secret not in text, "A binding key or member token was printed"
+
+
+def member_tokens(db):
+    """Every member token in any table of a database."""
+    tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return {
+        token for table in tables
+        if db.execute("SELECT 1 FROM pragma_table_info(?) WHERE name = 'member_token'", (table,)).fetchone()
+        for (token,) in db.execute('SELECT member_token FROM "{}"'.format(table.replace('"', '""'))) if token
+    }
+
+
+def test_the_search_for_secrets_reads_a_table_of_any_name():
+    with closing(sqlite3.connect(":memory:")) as db:
+        for number, name in enumerate(("plain", "it's", 'a "quoted" one', "both ' and \"")):
+            quoted = name.replace('"', '""')
+            db.execute(f'CREATE TABLE "{quoted}" (member_token TEXT)')
+            db.execute(f'INSERT INTO "{quoted}" VALUES (?), (NULL)', (f"token-{number}",))
+        db.execute("CREATE TABLE other (name TEXT)")
+        assert member_tokens(db) == {f"token-{number}" for number in range(4)}
 
 
 @pytest.fixture

@@ -20,7 +20,11 @@ from tests.scenarios._stack import (
     wait_for,
     wake_prompts,
 )
-from tests.scenarios._wake import receiving_harness
+from tests.scenarios._wake import (
+    assert_check_first,
+    check_first_notices,
+    receiving_harness,
+)
 
 BOARD_RULE = "Verify each release against the staging checklist."
 
@@ -218,10 +222,24 @@ async def resolve_race(old, first, pings, ping, outcome):
     assert records(old, "wake") == [first]
 
     write_text(old.directory / f"turn-{first['submission_id']}", "completed")
-    [_, following] = await wait_for_records(old, "wake", 2)
+    # The turn ended without an answer: first one notice for the mentions it took (#1026).
+    [_, notice] = await wait_for_records(old, "wake", 2)
+    assert notice["thread"] == first["thread"]
+    assert_check_first(
+        notice["text"],
+        pings[:first_batch_size],
+        ending="The turn completed without a recorded answer.",
+        takeover=False,
+    )
+    # Then the mentions it never contained. They wait while the notice is in Codex's queue.
+    write_text(old.directory / f"turn-{notice['submission_id']}", "completed")
+    [_, _, following] = await wait_for_records(old, "wake", 3)
     assert following["thread"] == first["thread"]
-    assert following["submission_id"] != first["submission_id"]
-    assert following["client_id"] != first["client_id"]
+    assert following["submission_id"] not in (
+        first["submission_id"],
+        notice["submission_id"],
+    )
+    assert following["client_id"] not in (first["client_id"], notice["client_id"])
     assert_input(following, pings[first_batch_size:])
 
 
@@ -285,12 +303,11 @@ async def transfer(ws, owner, old, codex, mid, room, pings, *, first, power_off)
     if power_off:
         await codex("notifications", complete_event_ids=events[:1])
         await asyncio.to_thread(old.power_off)
-        pending = pings[1:]
-        ambiguous = set(events[1:4])
+        # Codex was given pings 2 to 4, and its turn's outcome is unknown. Ping 5 was never sent.
+        check_first, pending = pings[1:4], pings[4:]
     else:
         await release_codex(old, codex, first)
-        pending = pings
-        ambiguous = set()
+        check_first, pending = [], pings
 
     new = Installation(ws, "new-claude", old.server, owner)
     # The receiving harness runs before the new Client starts: on Windows the
@@ -318,7 +335,10 @@ async def transfer(ws, owner, old, codex, mid, room, pings, *, first, power_off)
 
                 await asyncio.to_thread(
                     wait_for,
-                    lambda: len(prompts()) >= len(pending),
+                    lambda: (
+                        len(prompts()) >= len(pending)
+                        and len(check_first_notices(harness)) >= bool(check_first)
+                    ),
                     new.proc,
                     20,
                     "the unhandled Codex mentions at the Claude socket",
@@ -328,8 +348,15 @@ async def transfer(ws, owner, old, codex, mid, room, pings, *, first, power_off)
                     assert f"Event: {event}, message msg-{ping['message_id']}" in prompt
                     assert f'client_message_id "wake-{event}"' in prompt
                     assert ping["text"] in prompt
-                    assert ("Re-delivered after binding switch" in prompt) == (
-                        event in ambiguous
+                    assert "Re-delivered after binding switch" not in prompt
+                notices = check_first_notices(harness)
+                assert len(notices) == bool(check_first)
+                for notice in notices:
+                    assert_check_first(
+                        notice,
+                        check_first,
+                        ending="It is unknown whether a turn took this mention.",
+                        takeover=True,
                     )
         finally:
             await asyncio.to_thread(new.stop)

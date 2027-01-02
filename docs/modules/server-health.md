@@ -54,7 +54,7 @@ Rules:
 
 ## Health check
 
-`GET /v1/health` says whether the Server can still do its work. A running process proves little: in [#824](https://github.com/Jianyu010/TeamUp/issues/824) the service manager called the Server active while it answered nobody. Tracked in [#827](https://github.com/Jianyu010/TeamUp/issues/827). This contract defines the route; its code follows. Until then, and on every older Server, the path answers 404.
+`GET /v1/health` says whether the Server can still do its work. A running process proves little: in [#824](https://github.com/Jianyu010/TeamUp/issues/824) the service manager called the Server active while it answered nobody. Tracked in [#827](https://github.com/Jianyu010/TeamUp/issues/827). This contract defines the route, and its code is in the Server. An older Server answers 404 on the path.
 
 | Answer | Status | Meaning |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Rules:
 - The answer itself needs no worker thread and no database. It comes within about 1 second, also while the probe is stuck; for a test, that means every answer within 2 seconds. A query string and a body are ignored, as `GET /v1/version` ignores them today, and the answer is the same; another method gets the Gateway's ordinary 405.
 - The check only reports. It never restarts the Server, stops a request or changes any state.
 
-**Progress** is only what really worked. A write that was committed is progress. A request whose handler ran on a worker thread and returned is progress, whatever its status; the health check's own probe does not count. A write turn that ended with an error is not progress, and neither is a request that was answered without a worker thread.
+**Progress** is only what really worked. A write that was committed is progress. A request whose handler ran on a worker thread and returned is progress, whatever its status; the health check's own probe does not count. A write turn that ended with an error is not progress, and neither is a request that was answered without a worker thread. A 401 for a request without a credential is answered before its handler runs and is not progress.
 
 | Sign | `slow` | `stuck` |
 | --- | --- | --- |
@@ -95,6 +95,7 @@ Rules:
   - A caller that has waited 1 second gets the answer that the signs give at that moment. The probe goes on for the next caller.
 - The probe waits for its write turn as long as it takes, like maintenance, until the Server is told to stop. Once it has the turn, it waits at most 0.1 seconds for a lock that another process holds, so that it does not keep other writes waiting. Not getting the lock is the storage error "locked", as it is for any write, not a failed probe. A lock that is held for a moment can therefore show `slow` for a few seconds.
 - A probe that took 1 second or longer shows `slow` until the next probe has answered.
+- A cancelled probe is no result, neither failed nor `ok`.
 
 **The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it writes 64 KiB into a new table, removes the table and commits. A success means that writes of this size work again. A larger one can still fail, and then the error is back at once. It waits at most 0.1 seconds for a lock that another process holds, so it does not keep other writes waiting: not getting the lock is an answer too. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. The health request itself writes nothing; a storage error that the probe is the first to record starts the write test.
 
@@ -151,7 +152,7 @@ Each line says what must be seen. The tests come from these.
 ## Interfaces of Collaboration and the Gateway
 
 - `Collaboration.probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails, except when another process holds the lock: that it only records for `storage_error()`. It can wait as long as another write holds the turn. That wait ends when the Server is told to stop, that is when `Collaboration.close()` has begun and the storage is `closing`; the probe then gives up without taking its turn, so a probe that waits never makes a stop of the Server take longer.
-- `Collaboration.seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count.
+- `Collaboration.seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count. A turn that committed its bookkeeping row has written to the disk, so it counts.
 - `Collaboration.storage_error()` returns SQLite's name of the oldest storage error that is not over yet, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
 - `Collaboration.retry_storage()` runs the write test if there is a storage error and does nothing otherwise. It always returns `False`, so it can be scheduled like a maintenance pass, and logs no error, because the health check reports it.
 - The Gateway keeps the monotonic time of the last request whose handler returned from a worker thread, whatever its status; the health check's own probe does not count. The health check reads it to decide whether a probe that waits for a worker thread is `stuck`.
@@ -161,4 +162,3 @@ Each line says what must be seen. The tests come from these.
 ## Planned, not implemented
 
 - Limits on waiting requests, and a shorter stop ([#829](https://github.com/Jianyu010/TeamUp/issues/829)).
-- The code of the health check; the contract above defines it ([#827](https://github.com/Jianyu010/TeamUp/issues/827)).

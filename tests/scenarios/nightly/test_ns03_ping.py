@@ -1,6 +1,8 @@
 import pytest
 from _stack import Server, new_secret
 
+from tests._same_account import answered_no
+
 KEY = new_secret()
 
 
@@ -61,6 +63,6 @@ def test_ping_and_restart(ws):
     # The same binding is recognised: enrollment returns the original member.
     again = api.enroll(KEY, "Backend", token=member.token)
     assert again.member_id == member.member_id
-    assert api.history(member, room) == [sent]
+    assert api.history(member, room) == answered_no(sent)
     assert api.send(member, room, "before restart", cid="c1") == sent
     api.close()
