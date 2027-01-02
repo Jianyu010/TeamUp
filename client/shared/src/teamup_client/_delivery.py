@@ -1928,8 +1928,11 @@ class DeliveryManager:
             prior = self._notices.batch_notices(target.scope, target.binding_epoch, sent)
             if tuple(notice["event_id"] for notice in prior) != sent:
                 return
-            batch, selected = await self._build_batch(target, session, prior + pending)
-            if batch.full and batch.event_ids == sent:
+            batch, selected = await self._build_batch(
+                target, session, prior + pending, orders_on=self._orders_on(session),
+                confirmed=slot.confirmed,
+            )
+            if batch.full and len(batch.event_ids) <= len(sent):
                 self._notices.seal_batch(dispatch_key, slot)
                 return
             if (
@@ -2110,7 +2113,7 @@ class DeliveryManager:
                         await self._grow_queued_batch(session, actor, pending)
                         pending = self._notices.undecided(scope, epoch=actor.binding_epoch)
                     blocked = busy
-                    dispatched: tuple[int, ...] = ()
+                    dispatched: set[int] = set()
                     for index, notice in enumerate(pending):
                         if notice["event_id"] in dispatched:
                             continue
@@ -2125,25 +2128,31 @@ class DeliveryManager:
                             state = "waiting"
                         else:
                             driver = self._drivers.get(target.lease.kind)
+                            selected_ids = None
                             if (getattr(driver, "batch_tracking_available", False) or
                                     getattr(driver, "one_shot_batch_available", False)):
                                 state, selected_ids = await self._hand_off(
                                     token, session, notice, following=pending[index + 1:]
                                 )
-                                if selected_ids:
-                                    dispatched = selected_ids
                             else:
                                 state, _ = await self._hand_off(token, session, notice)
                             if state == "in_flight":
                                 slot = self._notices.dispatch_slot(target.lease.dispatch_key)
                                 if slot is not None and slot.kind == "mention-batch":
                                     manifest = slot.confirmed or slot.candidate
-                                    dispatched = manifest[0] if manifest else ()
+                                    selected_ids = manifest[0] if manifest else ()
+                            if selected_ids:
+                                dispatched.update(selected_ids)
                             if state in ("submitted", "in_flight", "failed", "unknown"):
                                 self._bindings.record_wake_outcome(
                                     session.identity,
                                     "submitted" if state == "in_flight" else state,
                                 )
+                            # A later order can go first. Its manifest owns the
+                            # result, so leave this earlier information pending.
+                            if selected_ids and notice["event_id"] not in selected_ids:
+                                busy = state == "in_flight"
+                                break
                         if state in ("in_flight", "busy"):
                             busy = True
                             blocked = True
@@ -2182,6 +2191,17 @@ class DeliveryManager:
                         await session.harness_changed.wait()
             except (ClientError, OSError, sqlite3.Error):
                 await asyncio.sleep(1)
+
+    def _orders_on(self, session: DeliverySession) -> bool:
+        """Only the receiving account can opt in. Older stores have no setting."""
+        owner = getattr(session, "owner_id", None)
+        read = getattr(self._notices, "same_account_orders", None)
+        if not owner or read is None:
+            return False
+        try:
+            return read(owner) is True
+        except sqlite3.Error:
+            return False
 
     async def _hand_off(
         self, token: str, session: DeliverySession, notice: dict,
@@ -2224,14 +2244,15 @@ class DeliveryManager:
         state, mention = await self._prepare_mention(target, session, notice)
         if mention is None:
             return state, None
+        orders_on = self._orders_on(session)
         handling_supported = is_integer(profile.get("binding_epoch"), 1)
         if one_shot:
             assert following is not None
             batch, selected = await self._build_batch(
-                target, session, [notice, *following], first=mention,
+                target, session, [notice, *following], first=mention, orders_on=orders_on,
                 one_shot=cast(OneShotBatchWakeDriver, driver),
             )
-            if len(selected) > 1:
+            if len(selected) > 1 or (selected and selected[0]["event_id"] != notice["event_id"]):
                 result = await self._submit_one_shot_batch(
                     target, cast(OneShotBatchWakeDriver, driver), batch, selected,
                 )
@@ -2242,7 +2263,7 @@ class DeliveryManager:
             and getattr(driver, "batch_tracking_available", False)
         ):
             batch, selected = await self._build_batch(
-                target, session, [notice, *following], first=mention
+                target, session, [notice, *following], first=mention, orders_on=orders_on
             )
             state = await self._submit_new_batch(
                 target, cast(BatchWakeDriver, driver), batch, selected
@@ -2250,13 +2271,14 @@ class DeliveryManager:
             if state != "fallback":
                 return state, None
         prompt = wake_prompt(
-            notice,
+            {**notice, "same_account": mention.same_account},
             mention.sender_role,
             mention.room_name,
             {"text": mention.body},
             {"version": mention.board_version, "rules": mention.rules, "protocol": mention.protocol},
             redelivered=mention.redelivered,
             handling_supported=handling_supported,
+            orders_on=orders_on,
         )
         state = await self._submit(
             target,
@@ -2303,7 +2325,15 @@ class DeliveryManager:
                 and self._bindings.wake_allowed(target.identity, notice)
             )
 
-        reference = dm_prompt(notice, clean(role, 200))
+        same_account = (
+            message.get("same_account") is True
+            and target.member_id is not None
+            and message["sender_member_id"] != target.member_id
+        )
+        reference = dm_prompt(
+            {**notice, "same_account": same_account},
+            clean(role, 200), orders_on=self._orders_on(session),
+        )
         return await self._submit(
             target, driver, "dm", notice["event_id"], reference,
             permitted=permitted,
@@ -2313,9 +2343,11 @@ class DeliveryManager:
     async def _build_batch(
         self, target: WakeTarget, session: DeliverySession, notices: list[dict],
         *, first: WakeMention | None = None, one_shot: OneShotBatchWakeDriver | None = None,
+        orders_on: bool = False, confirmed: tuple[tuple[int, ...], str] | None = None,
     ) -> tuple[WakeBatch, list[dict]]:
         # Read small windows concurrently, then select in original event order.
-        builder = BatchBuilder(ordered=one_shot is not None)
+        builder = BatchBuilder(ordered=one_shot is not None, orders_on=orders_on)
+
         def append(mention: WakeMention) -> bool:
             nonlocal builder
             trial = copy.deepcopy(builder) if one_shot is not None else builder
@@ -2346,9 +2378,24 @@ class DeliveryManager:
                 if state == "waiting":
                     return builder.build(), selected
                 if mention is not None:
+                    if orders_on and confirmed is None and selected:
+                        # Select orders first, leaving the other kind in the journal.
+                        # Never reorder an already submitted batch.
+                        if builder.order and mention.same_account is not True:
+                            continue
+                        if not builder.order and mention.same_account is True:
+                            builder = BatchBuilder(ordered=one_shot is not None, orders_on=True)
+                            selected = []
                     if not append(mention):
                         return builder.build(), selected
                     selected.append(notice)
+                    if confirmed is not None and len(selected) == len(confirmed[0]):
+                        # Never replace a queued prefix with newly rendered authority,
+                        # even after restart, a setting change or a revoked mark.
+                        prefix = builder.build()
+                        if (prefix.event_ids, prefix.digest) != confirmed:
+                            builder.full = True
+                            return builder.build(), selected
                 elif state == "not_allowed":
                     self._notices.set_harness_state(
                         target.scope, notice["event_id"], state, epoch=target.binding_epoch
@@ -2433,6 +2480,12 @@ class DeliveryManager:
             event_id, notice["message_id"], notice["sender_member_id"], role, room,
             room_name, board["version"], board["rules"], board["protocol"],
             message["text"], int(notice.get("redeliver_count") or 0) > 0,
+            same_account=(
+                message.get("same_account") is True
+                and message.get("sender_member_id") == notice["sender_member_id"]
+                and message.get("room_id") == room
+                and target.member_id is not None and notice["sender_member_id"] != target.member_id
+            ),
         )
 
     async def _deliver_room_notices(self, token: str, session: DeliverySession) -> bool:

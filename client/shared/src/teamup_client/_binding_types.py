@@ -123,6 +123,9 @@ class DeliverySession(Protocol):
     """Session identity and worker wakeup signals shared with the delivery runtime."""
 
     @property
+    def owner_id(self) -> str | None: ...
+
+    @property
     def identity(self) -> tuple[str, str]: ...
 
     @property
