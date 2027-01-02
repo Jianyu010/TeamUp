@@ -1,0 +1,135 @@
+# Proof only. Derived from nightly.yml at 68c6307a80453dea5645f941413af262e74308ce.
+name: Proof · Nightly linux (#1143)
+on:
+  push:
+    branches: [proof/lane-c]
+concurrency:
+  group: proof-lane-c-linux
+  cancel-in-progress: true
+permissions: {}
+jobs:
+  suites:
+    name: Proof · Nightly
+    if: ${{ github.ref == 'refs/heads/proof/lane-c' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90 # leaves time to report and clean up after step timeouts
+    permissions:
+      contents: read
+    env:
+      TEAMUP_VERSION: 0.5.4.dev1 # proof commits have no main version
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: ubuntu-24.04
+      TEAMUP_RESULTS_DIR: results
+    steps:
+      - name: Fetch main (API tarball, no git)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          curl -sSfL --connect-timeout 10 --max-time 180 --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner
+          rm -f "$RUNNER_TEMP/tree.tar.gz"
+      - name: Prepare a disposable scenario directory
+        run: |
+          scenario_dir=$(mktemp -d /tmp/tu-ci-XXXXXX)
+          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(mktemp -d "$RUNNER_TEMP/teamup-browsers-XXXXXX")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
+      - name: Prepare Chromium for the browser scenarios
+        timeout-minutes: 5
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          uv pip install --python .venv/bin/python playwright==1.65.2
+          .venv/bin/python -m playwright install --with-deps --only-shell chromium
+      - name: Scenarios (NS)
+        id: scenarios
+        timeout-minutes: 35
+        continue-on-error: true # the report judges the scenario and step results
+        env:
+          TEAMUP_SCENARIOS: nightly
+          TEAMUP_REQUIRE_BROWSER: "1"
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: |
+          set -o pipefail
+          python3 -E -s -m scripts.ci.limited_step --limit 2040 --out results/nightly/step.json -- \
+            uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider > "$RUNNER_TEMP/scenarios.log" 2>&1
+      - name: Performance (NP)
+        id: perf
+        # True after verified cleanup, even on timeout or nonzero exit.
+        # A launch or cleanup failure leaves this output unset.
+        if: ${{ steps.scenarios.outputs.no_children_left == 'true' }}
+        timeout-minutes: 30
+        continue-on-error: true
+        run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json --budget 1680
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          python3 -E -s -m scripts.ci.results merge --suite nightly --out results/nightly/summary.json \
+            results/nightly/scenarios.json results/nightly/perf.json results/nightly/step.json
+          python3 -E -s -m scripts.ci.results status results/nightly/summary.json || true
+      - name: Clean up scenario databases and browser profiles
+        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
+        run: |
+          case "$TEAMUP_SCENARIO_TMPDIR" in
+            /tmp/tu-ci-??????) rm -rf -- "$TEAMUP_SCENARIO_TMPDIR" ;;
+            *) exit 1 ;;
+          esac
+      - name: Check results and omit diagnostics from the artifacts
+        if: ${{ always() }}
+        env:
+          SCENARIO_OUTCOME: ${{ steps.scenarios.outcome }}
+          CLEANED: ${{ steps.scenarios.outputs.no_children_left }}
+          PERF_OUTCOME: ${{ steps.perf.outcome }}
+        run: |
+          python -E -s - <<'PYTHON'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          root = Path(os.environ["TEAMUP_RESULTS_DIR"]) / "nightly"
+          kept = Path("kept")
+          kept.mkdir(exist_ok=True)
+          ok = os.environ["SCENARIO_OUTCOME"] == "success"
+          linux = os.environ["RUNNER_OS"] == "Linux"
+          if linux:
+              from scripts.ci import nightly, results
+              summary = nightly.judge(Path("results"), expected_sha=os.environ["TEAMUP_SHA"],
+                  deployment_enabled=False, conclusions={"base":"success"})
+              ok = ok and os.environ["CLEANED"] == "true" and not results.red(summary) and os.environ["PERF_OUTCOME"] == "success"
+          for name in (("scenarios","step","perf","summary") if linux else ("scenarios",)):
+              path = root / (name + ".json")
+              data = json.loads(path.read_text(encoding="utf-8"))
+              rows = data["scenarios"]
+              for row in rows:
+                  row["detail"] = ""
+                  if row["status"] != "pass" or row["id"].startswith("NS-15."):
+                      print(row["id"], row["status"])
+              if name == "scenarios":
+                  targets = {"NS-15.11","NS-15.13","NS-15.18"}
+                  ok = ok and targets <= {row["id"] for row in rows if row["status"] == "pass"}
+              ok = ok and data["sha"] == os.environ["TEAMUP_SHA"] and (name == "step" or bool(rows))
+              ok = ok and all(row["status"] in ("pass","skip") for row in rows)
+              print(name, {s: sum(r["status"] == s for r in rows) for s in ("pass","skip","fail","error")})
+              (kept / path.name).write_text(json.dumps(data, indent=1), encoding="utf-8")
+          sys.exit(0 if ok else 1)
+          PYTHON
+      - name: Keep the cleaned results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-linux-${{ github.run_attempt }}
+          path: kept/
+          retention-days: 14
+          if-no-files-found: error
