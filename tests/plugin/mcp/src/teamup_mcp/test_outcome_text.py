@@ -25,6 +25,9 @@ ACKNOWLEDGE = ("teamup_ack_board", {"room_id": ROOM, "version": 3})
 CLOSE = ("teamup_finish_task", {
     "room_id": ROOM, "task_id": TASK, "outcome": "stale", "outcome_reason": "Owner left", "expected_version": 2,
 })
+# The Client reports no action flag in these cases, and a missing flag counts as false
+# (mcp-client-v1.md, "Results").
+FLAGS = {"can_withdraw": False, "can_stop_trying": False}
 NOT_KNOWN = "The state of this call is not known here. Check before you repeat it."
 UNKNOWN = "The room command outcome is unknown. Do not post again."
 
@@ -143,8 +146,8 @@ def test_the_text_says_the_state_and_whether_to_repeat_without_json(case):
     call, code, message, disposition, told = CASES[case]
     text, meta = refuse(call, {"code": code, "message": message, "disposition": disposition})
     assert text == f"{code}: {message} {told}"
-    assert not [part for part in ("{", "}", "can_retry", "holds_slot") if part in text], text
-    assert meta == {"disposition": disposition}
+    assert not [part for part in ("{", "}", "can_retry", "holds_slot", *FLAGS) if part in text], text
+    assert meta == {"disposition": disposition | FLAGS}
 
 
 def test_a_request_to_send_the_same_again_is_not_contradicted():
@@ -168,7 +171,7 @@ def test_an_unsettled_close_goes_from_the_state_to_its_own_advice(code, message,
     text, meta = refuse(CLOSE, {"code": code, "message": message, "disposition": disposition})
     assert text.startswith(f"{code}: {message} {advice}"), text
     assert "{" not in text
-    assert meta == {"disposition": disposition}
+    assert meta == {"disposition": disposition | FLAGS}
 
 
 @pytest.mark.parametrize("disposition", [

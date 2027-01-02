@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from contextlib import suppress
 from typing import Any
 
@@ -16,6 +17,7 @@ from teamup_client.ipc import (
     attach,
     call,
     invalid_authorization,
+    message_control,
     profile_binding,
     refusal_reason,
 )
@@ -466,6 +468,12 @@ TOOLS = [
             },
         },
     ),
+    tool(
+        "message_status",
+        "Check this chat's stored room message without sending or retrying it. "
+        "A missing result does not prove non-delivery.",
+        ROOM | {"client_message_id": MESSAGE_KEY},
+    ),
     tool("read_messages", "Read room messages after a message ID.", ROOM, HISTORY),
     tool(
         "search_room",
@@ -736,6 +744,23 @@ def _check_per_call_environment():
         raise SystemExit("Remove conversation pins before starting Antigravity per-call mode.")
 
 
+def _room_uuid(value: str) -> bool:
+    try:
+        return str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _status_text(result):
+    if result["reason"] == "legacy_unclassified" or result["state"] == "unknown":
+        return "Delivery unknown. Do not post again."
+    if result["state"] == "confirmed":
+        return "Committed. Do not resend."
+    if result["state"] == "refused":
+        return "Refused. Review the draft before retrying." if result["can_retry"] else "Refused. Do not retry."
+    return "Not sent yet. Check status before retrying."
+
+
 async def _asks_for_features(socket_path, binding_key):
     """Whether this Client knows where a session ID came from.
 
@@ -897,6 +922,9 @@ def outcome_support_hint(name, arguments, code, disposition=None):
             state, reason = disposition.state, disposition.reason
             can_retry = disposition.can_retry
         if state == "confirmed":
+            if (name == "teamup_ack_board" and code == "command_result_unavailable"
+                    and reason != "confirmed"):
+                return ""
             return " The operation committed. Do not resend."
         if state == "unknown" and can_retry is True and reason == "board_changed":
             return " First read the Board, then acknowledge the Board and repeat the exact same call."
@@ -1175,6 +1203,15 @@ def create_mcp(
                     session = dsh or dsh_session()
                     shared_dsh = bool(session and os.getenv("TEAMUP_DSH_SESSION") == session["id"])
                 session = session or codex_session(server.request_context.meta)
+            if name == "teamup_message_status":
+                room, key = arguments.get("room_id"), arguments.get("client_message_id")
+                if (arguments.keys() != {"room_id", "client_message_id"}
+                        or not isinstance(room, str) or not _room_uuid(room)
+                        or not isinstance(key, str) or not key.strip() or len(key) > 128):
+                    raise ClientError("invalid_request", "Provide a room and the original message key.")
+                # This read must stay local, including when the Client is offline.
+                result = await message_control(call, socket_path, binding_key, "message_status", arguments, session)
+                return [TextContent(type="text", text=_status_text(result))], result
             call_session = session
             if session is not None and source is not None:
                 async with feature_lock:
@@ -1273,6 +1310,14 @@ def create_mcp(
                 detail += " " + disposition_sentence(
                     name, arguments, error.code, error.message, error.disposition
                 )
+                if (
+                    name == "teamup_send_message"
+                    and error.disposition.get("state") == "unknown"
+                    and "operation_ref" in error.disposition
+                ):
+                    # The reference itself never reaches the text (#1101); the chat is told where
+                    # to look. Only for `unknown`: another state already gives one advice.
+                    detail += " Check teamup_message_status before deciding whether to retry."
             elif error.disposition_reported:
                 # A newer Client sent a state or reason this version does not know.
                 detail += " " + DISPOSITION_UNKNOWN

@@ -7,8 +7,9 @@ from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from ._local import private_directory, private_file
 
@@ -69,6 +70,43 @@ class StoredCommand:
         return self.blocked and self.reason == "board_changed" and self.request is not None
 
 
+@dataclass(frozen=True)
+class MessageOrigin:
+    binding: str
+    epoch: int
+    incarnation: str
+
+
+def _current_message(rows: list[sqlite3.Row]) -> str | None:
+    """Older writers can leave unlinked refusals. Never guess their order."""
+    holders = [r["operation_id"] for r in rows if r["rejection"] is None]
+    if holders:
+        return holders[0] if len(holders) == 1 else None
+    links = {r["operation_id"]: r["predecessor"] for r in rows}
+    ends = links.keys() - set(links.values())
+    if len(ends) != 1:
+        return None
+    end = current = ends.pop()
+    while current in links:
+        current = links.pop(current)
+    return end if current is None and not links else None
+
+
+def _upgrade_message_details(db: sqlite3.Connection, columns: set[str]) -> None:
+    for name in ("origin_binding", "incarnation", "created_at", "operation_ref", "predecessor", "binding_epoch", "message_key_hash"):
+        if name not in columns:
+            sql_type = "INTEGER" if name == "binding_epoch" else "TEXT"
+            db.execute(f"ALTER TABLE room_commands ADD COLUMN {name} {sql_type}")
+    db.execute("""
+        UPDATE room_commands SET operation_ref = lower(hex(randomblob(16)))
+        WHERE kind = 'send_message' AND operation_ref IS NULL
+    """)
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS room_message_reference_index
+        ON room_commands(operation_ref) WHERE operation_ref IS NOT NULL
+    """)
+
+
 @contextmanager
 def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
     private_directory(socket_path.parent)
@@ -125,6 +163,7 @@ def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
             for column in ("state", "reason", "refusal_code"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE room_commands ADD COLUMN {column} TEXT")
+            _upgrade_message_details(db, columns)
             db.execute("""
                 UPDATE room_commands SET state = CASE
                     WHEN receipt IS NOT NULL THEN 'confirmed'
@@ -157,7 +196,7 @@ class RoomStore:
         self._db = db
 
     def find_command(
-        self, scope: CommandScope, kind: str, retry_key: str | None, intent: str
+        self, scope: CommandScope, kind: str, retry_key: str | None, intent: str, *, include_closed: bool = False,
     ) -> StoredCommand | None:
         selector = (
             ("retry_key = ?", (retry_key,))
@@ -168,9 +207,9 @@ class RoomStore:
             )
         )
         where = f"actor = ? AND kind = ? AND rejection IS NULL AND {selector[0]}"
-        if kind == "acknowledge_board" and retry_key is None:
-            # Only a closed unknown acknowledgement can give way to a fresh one.
-            where += " AND NOT (blocked = 1 AND attempts > 0 AND receipt IS NULL)"
+        if kind == "acknowledge_board" and retry_key is None and not include_closed:
+            # Keep a confirmed acknowledgement until its result is released or blocked.
+            where += " AND NOT (blocked = 1 AND attempts > 0)"
         return self._get_command(where, (scope.actor, kind, *selector[1]))
 
     def reviewable_draft(
@@ -227,6 +266,58 @@ class RoomStore:
             reason or ("legacy_unclassified" if blocked else None), refusal,
         )
 
+    def message_groups(
+        self, *, actor: str | None = None, room_id: str | None = None,
+        keys: tuple[str, ...] = (), reference: str | None = None,
+    ) -> Iterator[tuple[sqlite3.Row, bool]]:
+        """Read the whole matching history in one snapshot, without selecting text or receipts."""
+        where = ["kind = 'send_message'", "retry_key IS NOT NULL"]
+        args: list[str] = []
+        if actor is not None:
+            # A wake alias can match only part of a chain by public key.
+            # Include older rows under that internal key before choosing a winner.
+            where.append("""(actor, room_id, retry_key) IN (
+                SELECT actor, room_id, retry_key FROM room_commands
+                WHERE kind = 'send_message' AND actor = ? AND room_id = ?
+                AND (message_key_hash = ? OR retry_key IN (SELECT value FROM json_each(?)))
+            )""")
+            args.extend((actor, room_id or "", keys[0], json.dumps(keys)))
+        if reference is not None:
+            where.append("""(actor, room_id, retry_key) IN (
+                SELECT actor, room_id, retry_key FROM room_commands
+                WHERE kind = 'send_message' AND operation_ref = ?
+            )""")
+            args.append(UUID(reference).hex)
+        query = f"""
+            SELECT actor, room_id, retry_key, operation_id, predecessor, operation_ref,
+                   origin_binding, binding_epoch, incarnation, created_at,
+                   request IS NOT NULL AS retained, receipt IS NOT NULL AS confirmed,
+                   attempts, blocked, rejection, state, reason
+            FROM room_commands WHERE {" AND ".join(where)}
+            ORDER BY actor, room_id, retry_key
+        """
+        # A failed text decode can keep the cursor alive through its traceback.
+        # Release the snapshot even when the caller retains that exception.
+        with closing(self._db.cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            rows = cursor.execute(query, args).fetchall()
+            # Still-open older writers can insert after migration. Only take the
+            # writer lock if this snapshot needs repair, then read it again under
+            # that lock. Never yield to a caller while holding the transaction.
+            if actor is None and reference is None and any(row["operation_ref"] is None for row in rows):
+                with self._db:
+                    self._db.execute("""
+                        UPDATE room_commands SET operation_ref = lower(hex(randomblob(16)))
+                        WHERE kind = 'send_message' AND operation_ref IS NULL
+                    """)
+                    rows = cursor.execute(query, args).fetchall()
+        for _, history in groupby(rows, lambda row: row[:3]):
+            chain = list(history)
+            current = _current_message(chain)
+            for row in chain:
+                if current is None or row["operation_id"] == current:
+                    yield row, current is not None
+
     def stage_command(
         self,
         scope: CommandScope,
@@ -239,6 +330,7 @@ class RoomStore:
         blocked: bool = False,
         dispatching: bool = False,
         predecessor: str | None = None,
+        origin: MessageOrigin | None = None,
     ) -> StoredCommand | None:
         """Record a new command, with its first dispatch marker if ``dispatching``.
 
@@ -256,12 +348,19 @@ class RoomStore:
             if draft and (draft.room_id != scope.room_id or draft.generation != generation
                           or draft.membership_id != membership_id):
                 return None
+            # Wake replies can have a different internal key. Keep the public
+            # fingerprint for status after the original request is erased.
+            message = body["kind"] == "send_message"
+            key = body.get("parameters", {}).get("client_message_id") if message else None
             inserted = self._db.execute(
                 """
                 INSERT OR IGNORE INTO room_commands (
                     operation_id, actor, room_id, generation, membership_id, kind,
-                    retry_key, intent, request_fingerprint, request, blocked, attempts, state, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    retry_key, intent, request_fingerprint, request, blocked, attempts, state, reason,
+                    origin_binding, binding_epoch, incarnation, predecessor, message_key_hash,
+                    operation_ref, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)
                 """,
                 (
                     operation_id, scope.actor, scope.room_id, generation, membership_id,
@@ -270,8 +369,21 @@ class RoomStore:
                     blocked, int(dispatching),
                     "refused" if blocked else "unknown" if dispatching else "never_sent",
                     "membership_changed" if blocked else None,
+                    origin.binding if origin else None, origin.epoch if origin else None,
+                    origin.incarnation if origin else None, predecessor if message else None,
+                    sha256(json.dumps(key).encode()).hexdigest() if key else None,
+                    uuid4().hex if message else None, message,
                 ),
             )
+            if inserted.rowcount == 1 and body["kind"] == "acknowledge_board" and retry_key is None:
+                # Only the replacement can answer a later binding check. Preserve old receipts.
+                self._db.execute(
+                    """UPDATE room_commands SET released = 1
+                       WHERE actor = ? AND room_id = ? AND kind = 'acknowledge_board' AND intent = ?
+                       AND retry_key IS NULL AND released = 0 AND blocked = 1 AND attempts > 0
+                       AND rejection IS NULL AND operation_id != ?""",
+                    (scope.actor, scope.room_id, intent, operation_id),
+                )
             if inserted.rowcount == 1 and predecessor is not None:
                 self._db.execute(
                     """

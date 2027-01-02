@@ -616,7 +616,10 @@ def test_a_creation_whose_answer_was_lost_is_repeated_and_not_doubled(ws):
             lost.release.set()
             assert first.result(timeout=allow(30)) == (503, {
                 "state": "command_outcome_unknown",
-                "disposition": {"state": "unknown", "reason": "outcome_unknown", "holds_slot": True, "can_retry": True},
+                "disposition": {
+                    "state": "unknown", "reason": "outcome_unknown", "holds_slot": True, "can_retry": True,
+                    "can_withdraw": False, "can_stop_trying": False,
+                },
             })
         status, again = page.create(**entries)
         (room,) = stack.api.call("GET", "/v1/rooms", stack.reader.token)["rooms"]

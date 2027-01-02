@@ -211,6 +211,7 @@ def test_stdio_passes_approved_binding_and_surfaces_ipc_error():
                 "teamup_get_board",
                 "teamup_ack_board",
                 "teamup_publish_board",
+                "teamup_message_status",
                 "teamup_send_message",
                 "teamup_read_messages",
                 "teamup_search_room",

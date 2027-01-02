@@ -229,6 +229,8 @@ def test_client_board_publish_permissions_and_conflict(client_workspace):
             "reason": "access_lost",
             "holds_slot": False,
             "can_retry": False,
+            "can_withdraw": False,
+            "can_stop_trying": False,
         },
     }
 
@@ -258,6 +260,8 @@ def test_client_board_publish_permissions_and_conflict(client_workspace):
             "reason": "server_conflict",
             "holds_slot": False,
             "can_retry": False,
+            "can_withdraw": False,
+            "can_stop_trying": False,
         },
     }
     assert console_read(console, ROOM_BOARD, **params) == response.json()

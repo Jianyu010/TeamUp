@@ -130,6 +130,7 @@ class Session:
     withheld: bool = False
     # The member belongs to another account, which alone can record whether it is pinned.
     pin_refused: bool = False
+    message_approval: str | None = None
     # The Server's bare 401 for a credential that can still work elsewhere: since when, and
     # the last one's time and error, which other calls repeat for a while.
     refused_since: str | None = None
@@ -523,6 +524,9 @@ class BindingManager:
             and not self._signed_in_console
         ):
             session.identity_ready.set()
+        session.message_approval = self._static_record_profiles.get(session.identity)
+        if session.message_approval is None:
+            session.message_approval = self._notices.message_approval(session.identity, create=True)
         self.sessions[session.identity] = session
         if (
             self._watching
@@ -888,6 +892,13 @@ class BindingManager:
         if not session.identity_ready.is_set():
             session.notices_changed.set()
             session.harness_changed.set()
+        # Headless enrollment may initially know only the member scope.
+        # Carry its proof forward only for the very same verified member.
+        if session.owner_id and self.owner_key and (
+            self.account_owner == session.owner_id
+            or (member_id, session.scope) in self.message_owner_scopes()
+        ):
+            self._remember_message_owner(session)
         session.identity_ready.set()
         session.presence_ready.set()
         return profile
@@ -1302,7 +1313,9 @@ class BindingManager:
                 )
             # The account-only fields must never reach the session.
             public = {k: v for k, v in profile.items() if k not in {"origin", "cutoff_message_id"}}
-            return await self.confirm_member(session, public, owner_id)
+            result = await self.confirm_member(session, public, owner_id)
+            self._remember_message_owner(session)
+            return result
         try:
             profile = await self._offer(
                 binding.member_token,
@@ -1318,7 +1331,9 @@ class BindingManager:
             profile = await self._offer(
                 binding.member_token, "/members", self.registration_token, body
             )
-        return await self.confirm_member(session, profile, owner_id)
+        result = await self.confirm_member(session, profile, owner_id)
+        self._remember_message_owner(session)
+        return result
 
     async def _offer(self, token: str, path: str, account: str, body: dict) -> dict:
         """Ask the Server to accept a credential. From then on it may have done so."""
@@ -1644,7 +1659,7 @@ class BindingManager:
             session.harness_changed.set()
             session.reachability_changed.set()
 
-    def _managed(self, identity):
+    def managed_session(self, identity):
         return self._workers is not None and self._workers.owns(identity)
 
     async def resolve(
@@ -1671,7 +1686,7 @@ class BindingManager:
                 *identity, self._new_credential(), state, session_ref["kind"],
                 server_url=self.state_profile,
             )
-            if row["state"] == "pending" and not self._managed(identity):
+            if row["state"] == "pending" and not self.managed_session(identity):
                 await self._notifier.show(
                     "A new agent session asks to join TeamUp",
                     identity[0],
@@ -1684,7 +1699,7 @@ class BindingManager:
             row["harness"] = session_ref["kind"]
         if row["state"] == "rejected":
             raise ClientError("unauthorized", "The owner declined this session")
-        if self._managed(identity) or session_ref["kind"] in PERSISTED_LEASE_KINDS:
+        if self.managed_session(identity) or session_ref["kind"] in PERSISTED_LEASE_KINDS:
             self.set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
             raise ClientError(
@@ -1732,7 +1747,7 @@ class BindingManager:
 
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)
-        if self._managed(identity):
+        if self.managed_session(identity):
             # The supervisor owns the native session. Never persist a fallback
             # lease to a desktop or a different host for this installation.
             lease = Lease("managed-worker", identity[1])
@@ -1789,7 +1804,7 @@ class BindingManager:
     # BindingView Implementation (consumed by DeliveryManager) ---------------
 
     def wake_supported(self, session: Session) -> bool:
-        if self._managed(session.identity):
+        if self.managed_session(session.identity):
             return True
         return session.kind is not None and self._drivers.get(session.kind) is not None
 
@@ -3259,6 +3274,53 @@ class BindingManager:
             None,
         )
 
+    def local_message_binding(self, key, session_ref) -> ConfirmedBinding:
+        """No resolve, approval, attachment or network verification on a local read."""
+        identity, install = self.identity(key, session_ref)
+        if session_ref is None or (
+            session_ref["id"] != identity[1] and not (
+                session_ref["kind"] in {"codex", "antigravity", "dsh"}
+                and session_ref["id"].lower() == identity[1].lower()
+            )
+        ):
+            raise ClientError("not_found", "No matching local message.")
+        session = self.sessions.get(identity)
+        if install is not None:
+            row = self._notices.session(*identity)
+            if not row or row["state"] != "approved" or row["harness"] not in (None, session_ref["kind"]):
+                raise ClientError("unauthorized", "This session is not approved")
+        if session is None or identity in self.pending_retirements or identity in self.retired:
+            raise ClientError("unauthorized", "This session is not approved")
+        if self.managed_session(identity):
+            raise ClientError("unauthorized", "Worker controls require the supervisor")
+        if session.unbound or session.inconsistent or session.displaced_info or not session.member_id:
+            raise ClientError("not_found", "No matching local message.")
+        binding = self.binding_snapshot(session)
+        if binding.incarnation is None:
+            raise ClientError("unauthorized", "This session is not approved")
+        return replace(binding, chat_kind=session_ref["kind"])
+
+    def _remember_message_owner(self, session: Session) -> None:
+        # Only enrollment with this profile credential or verified account
+        # equality proves ownership. A member token by itself does not.
+        if self.owner_key and session.member_id:
+            self._notices.remember_message_owner(
+                self.server_profile, self.owner_key, session.member_id, session.owner_id or session.scope
+            )
+
+    def message_owner_scopes(self):
+        if self.owner_key is None:
+            return set()
+        return self._notices.message_owner_scopes(self.server_profile, self.owner_key)
+
+    def _message_incarnation(self, session: Session) -> str | None:
+        approval = session.message_approval
+        if not approval:
+            return None
+        if not self.is_static(session.identity) and self._notices.message_approval(session.identity) != approval:
+            return None
+        return binding_scope(approval, session.binding)
+
     def binding_snapshot(self, session: Session) -> ConfirmedBinding:
         assert session.member_id is not None
         return ConfirmedBinding(
@@ -3269,6 +3331,8 @@ class BindingManager:
             session.revision,
             self.server_profile,
             session.owner_id or session.scope,
+            session.binding_epoch,
+            self._message_incarnation(session),
         )
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:

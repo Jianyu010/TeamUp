@@ -23,6 +23,8 @@ const task={
 const reason='Nobody picked this up';
 const refused={state:'refused',reason:'stale_board_version',holds_slot:false,can_retry:true};
 const waiting={state:'unknown',reason:'board_changed',holds_slot:false,can_retry:true};
+// The peer sends neither action flag, like an older Client; each counts as false in the answer.
+const flags={can_withdraw:false,can_stop_trying:false};
 // None of these may reach the page or the bridge's answer.
 const secrets=['operation-5f3c','caller-key-81','a private message','extra-detail-9'];
 const excess={operation_ref:secrets[0],client_message_id:secrets[1],text:secrets[2],more:{detail:secrets[3]}};
@@ -210,7 +212,7 @@ test('a close that only needs a Board review asks for the review and the same re
       meta:{disposition:{...refused,...excess},...excess}},
   ],async bridge=>withTaskPage(bridge,async({answers,press})=>{
     const first=await press();
-    assert.deepEqual(answers[0].body,{state:'command_outcome_unknown',disposition:waiting});
+    assert.deepEqual(answers[0].body,{state:'command_outcome_unknown',disposition:{...waiting,...flags}});
     assert.match(first,/acknowledge the (?:current |room )?Board/i);
     assert.match(first,/\b(?:same|exact(?:ly)?)\b/i);
     assert.doesNotMatch(first,gone);
@@ -218,7 +220,7 @@ test('a close that only needs a Board review asks for the review and the same re
     // The person confirms the Board and presses again: the form still holds the same request.
     const second=await press();
     assert.equal(answers[1].status,409);
-    assert.deepEqual(answers[1].body,{state:'conflict',disposition:refused});
+    assert.deepEqual(answers[1].body,{state:'conflict',disposition:{...refused,...flags}});
     assert.match(second,/did not commit|was not (?:carried out|saved)/i);
     assert.match(second,/Board/);
     assert.match(second,/same request/i);
