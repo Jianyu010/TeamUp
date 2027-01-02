@@ -27,6 +27,7 @@ from ._local import (
     private_file,
     require_socket_path,
 )
+from ._private_paths import require_private_file_handle
 from ._protocol import decode_json, is_secret, is_string, is_uuid
 from ._server_address import WorkspaceScope, frozen_at, rooms_profile, transport_address
 from .wake_driver import HARNESS_KINDS
@@ -893,34 +894,54 @@ def _append_entry(path, section, snippet):
             row["harness_instance_id"] == snippet["harness_instance_id"] for row in data["bindings"]
         ):
             raise ConfigError("This profile already has a receiver binding")
-        updated = {**data, section: [*data.get(section, []), snippet]}
-        _parse(path, updated)
-        text = contents.decode("utf-8")
-        entry = json.dumps(snippet)
-        if section in data:
-            # Walk the validated top-level object, skipping complete JSON values.
-            # This also handles escaped field names and brackets inside strings.
-            decoder = json.JSONDecoder()
-            cursor = text.index("{") + 1
-            for _key in data:
-                key, end = decoder.raw_decode(text, text.index('"', cursor))
-                start = text.index(":", end) + 1
-                while text[start].isspace():
-                    start += 1
-                _, cursor = decoder.raw_decode(text, start)
-                if key == section:
-                    break
-            index = cursor - 1
-            addition = (", " if data[section] else "") + entry
-        else:
-            index = text.rindex("}")
-            addition = f', "{section}": [' + entry + ']'
-        result = (text[:index] + addition + text[index:]).encode("utf-8")
-        if len(result) > 128 * 1024:
-            raise ConfigError("Updated profile exceeds the desktop launcher limit of 128 KiB")
-        if decode_json(result) != updated:
-            raise ConfigError("Could not preserve existing Client configuration")
+        result = _with_entry(path, data, contents, section, snippet)
         _write_contents(path, result, previous=contents)
+
+
+def _with_entry(path, data, contents, section, snippet):
+    updated = {**data, section: [*data.get(section, []), snippet]}
+    _parse(path, updated)
+    text = contents.decode("utf-8")
+    entry = json.dumps(snippet)
+    if section in data:
+        # Walk the validated top-level object, skipping complete JSON values.
+        # This also handles escaped field names and brackets inside strings.
+        decoder = json.JSONDecoder()
+        cursor = text.index("{") + 1
+        for _key in data:
+            key, end = decoder.raw_decode(text, text.index('"', cursor))
+            start = text.index(":", end) + 1
+            while text[start].isspace():
+                start += 1
+            _, cursor = decoder.raw_decode(text, start)
+            if key == section:
+                break
+        index = cursor - 1
+        addition = (", " if data[section] else "") + entry
+    else:
+        index = text.rindex("}")
+        addition = f', "{section}": [' + entry + ']'
+    result = (text[:index] + addition + text[index:]).encode("utf-8")
+    if len(result) > 128 * 1024:
+        raise ConfigError("Updated profile exceeds the desktop launcher limit of 128 KiB")
+    if decode_json(result) != updated:
+        raise ConfigError("Could not preserve existing Client configuration")
+    return result
+
+
+@contextmanager
+def setup_install(path, data, contents, snippet):
+    """While holding locked_config, undo just our addition if a later step fails."""
+    if snippet is None:
+        yield
+        return
+    result = _with_entry(path, data, contents, "installs", snippet)
+    _write_contents(path, result, previous=contents, check_private=True)
+    try:
+        yield
+    except BaseException:
+        _write_contents(path, contents, previous=result, check_private=True)
+        raise
 
 
 def _write_config(path, data, *, previous=None, create=False):
@@ -928,7 +949,7 @@ def _write_config(path, data, *, previous=None, create=False):
     _write_contents(path, contents, previous=previous, create=create)
 
 
-def _write_contents(path, contents, *, previous=None, create=False):
+def _write_contents(path, contents, *, previous=None, create=False, check_private=False):
     temporary = None
     try:
         with NamedTemporaryFile(
@@ -940,6 +961,8 @@ def _write_contents(path, contents, *, previous=None, create=False):
             temporary = Path(target.name)
             if hasattr(os, "fchmod"):
                 os.fchmod(target.fileno(), 0o600)
+            if check_private and sys.platform == "win32":
+                require_private_file_handle(target.fileno(), temporary)
             target.write(contents)
             target.flush()
             os.fsync(target.fileno())

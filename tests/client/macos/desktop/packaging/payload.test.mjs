@@ -18,10 +18,11 @@ const resources = [
   "runtime/bin/teamup-mcp",
   "runtime/bin/teamup-server",
   "runtime/skills/teamup-collaboration/SKILL.md",
+  "runtime/lib/python3.12/site-packages/teamup_harnesses/dsh-wake-plugin/teamup-dsh-wake.tgz",
 ];
 const app = ["/main.cjs", "/settings.cjs", "/startup.cjs", "/views.cjs", "/console/console-settings.mjs", "/package.json", "/console/index.html", "/password.html", "/password-preload.cjs"];
 
-test("archives contain the app, launcher, local Client, MCP, personal Server and collaboration skill", () => {
+test("archives contain the app, launcher, local Client, MCP, personal Server, collaboration skill and DSH plugin", () => {
   assert.doesNotThrow(() => validatePayload(resources, app));
   for (const missing of resources) {
     assert.throws(() => validatePayload(resources.filter((name) => name !== missing), app), /missing/);

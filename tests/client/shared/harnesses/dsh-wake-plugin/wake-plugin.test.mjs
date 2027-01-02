@@ -4,11 +4,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { apply, inject, startWakeBridge } from '../../../../../client/shared/harnesses/dsh-wake-plugin/index.js';
+
+// The plugin looks for its connection file there, and must never find one of this computer.
+const HOME = mkdtempSync(join(tmpdir(), 'dsh-wake-home-'));
+process.env.DSH_HOME = HOME;
+after(() => rmSync(HOME, { recursive: true, force: true }));
 
 const bundleDirectory = new URL('../../../../../client/shared/harnesses/dsh-wake-plugin/', import.meta.url);
 

@@ -2,11 +2,33 @@
 
 [English](dsh-desktop-wake.md)
 
-`teamup-dsh-wake` 组合包可让本机 TeamUp Client 把房间里的 `@` 消息排入指定的 DeepSeek Harness Desktop 会话，并为每个 DSH 聊天提供各自的 TeamUp 工具和各自的成员。请在运行 DSH Desktop 的同一台 [Mac](macos-teammate-quickstart.zh-CN.md) 或[原生 Windows 电脑](windows-native-client.zh-CN.md)上配置 TeamUp。安装使用 Desktop 自带的 `dsh` 命令，打包需要 TeamUp 仓库和 npm。也可以在另一台电脑上打包，再把归档复制到运行 DSH 的电脑上。
+`teamup-dsh-wake` 组合包可让本机 TeamUp Client 把房间里的 `@` 消息排入指定的 DeepSeek Harness Desktop 会话，并为每个 DSH 聊天提供各自的 TeamUp 工具和各自的成员。请在运行 DSH Desktop 的同一台 [Mac](macos-teammate-quickstart.zh-CN.md) 或[原生 Windows 电脑](windows-native-client.zh-CN.md)上配置 TeamUp。
 
-如需合并唤醒消息，请同时更新唤醒组合包和 TeamUp Client。安装后重新打开 DSH Desktop，等状态文件出现后再重启 TeamUp Client。旧版组合包仍会逐条投递提及消息。
+## 连接 DSH Desktop
+
+先打开一次 DeepSeek Harness Desktop，让它创建桌面配置。如果使用自定义的 `DSH_HOME`，请在终端里也设置同一个目录。可以使用共享聊天给出的命令，或参考下方默认配置的示例。如果有多个配置，请选择原有聊天使用的那个。
+
+设置时会优先查找 Desktop 自带的 `dsh`。如果安装在其他位置，请在运行设置命令的终端里，把 Desktop 自带命令所在的目录放到 `PATH` 的最前面。通过 npm 单独安装的版本可能会拒绝更改桌面配置。如果第 4 步因此失败，设置命令会恢复原有连接和 Client 配置。请先检查 `PATH` 中的命令再重试。
+
+**在 macOS 上**，先在 TeamUp 中选中对应的连接，选择 **Settings → Prepare for Update**，等待应用退出。直接退出应用后，Client 仍会运行。如果是单独启动的 Client，请用原来的启动方式停止它。
+
+```sh
+/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-client dsh-setup --config "$HOME/.config/teamup/client.json"
+```
+
+**在原生 Windows 上**，关闭控制台后 Client 仍会运行。请在启动它的终端里按 Ctrl+C，或通过启动它的服务停止它。
+
+```powershell
+teamup-client.exe dsh-setup --config "$env:LOCALAPPDATA\TeamUp\client.json"
+```
+
+命令会沿用 DSH 聊天已有的安装，或配置 `dsh-local`，随后在 DSH 主目录中写入私密的 `teamup-connection.json`，并安装随附的插件。请妥善保管该文件。重复运行会沿用同一个安装。如果 TeamUp 还在运行，请先停止它，再执行同一条命令。
+
+**先重新启动 TeamUp**，再完全退出并重新打开 DeepSeek Harness Desktop。命令不会替你启停应用。接下来请看[注册第一批聊天](#注册第一批聊天)。
 
 ## 安装组合包
+
+如果从源码安装且没有随附的归档，请按以下步骤手动安装，需要 npm。如果 `dsh-setup` 已成功，请跳过手动安装步骤。
 
 先打开一次 DSH Desktop，让它初始化 `desktop` 配置，然后完全退出应用。在 TeamUp 仓库目录中运行对应系统的命令。如果 Desktop 安装在其他位置，请调整其内置命令的路径。[由 Desktop 管理的配置](../modules/mcp-client-v1.md#wake-delivery)会记录归档的绝对路径。只要组合包仍在使用，就把归档保留在该路径。
 
@@ -22,7 +44,7 @@ bundle_dir="$dsh_home/teamup-wake-bundles"
 mkdir -p "$bundle_dir"
 npm pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination "$bundle_dir"
 dsh="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.4.tgz"
+"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.5.tgz"
 ```
 
 ### Windows PowerShell
@@ -33,7 +55,7 @@ $bundleDir = Join-Path $dshHome 'teamup-wake-bundles'
 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 npm.cmd pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination $bundleDir
 $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd'
-& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.4.tgz')
+& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.5.tgz')
 ```
 
 ## 填写插件的连接
@@ -59,16 +81,16 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 - 也可以不填这两个值，改为把 `TEAMUP_PROFILE` 指向 Client 配置旁边一个私密的 JSON 文件（权限 `0600`），其中包含 `socket_path` 和 `binding_key`。
 - 如果这一行里还留着 `perChat`，无论它的值是什么都会被忽略，插件会在日志里说明一次。请删除这个键。
 
-如果这一行没有连接，它就只是用于唤醒，即使写了 `command` 也是如此：不会启动聊天进程，也不会拒绝任何调用，唤醒照常工作，插件日志会说明缺少连接。
+插件优先使用配置行中完整的连接。如果没有 `TEAMUP_PROFILE`，而 `TEAMUP_SOCKET` 和 `TEAMUP_BINDING_KEY` 只填了一个，插件会在日志中指出缺少的字段，并从 `teamup-connection.json` 读取两个值。它不会混用两个来源的值。
 
-如果没有 `TEAMUP_PROFILE`，而连接只写了一半（只有 `TEAMUP_SOCKET` 没有 `TEAMUP_BINDING_KEY`，或相反），这是配置错误：不会启动聊天进程，但插件会拒绝会到达共享条目的调用，并在日志里指出缺少的字段。
+如果文件损坏、无法读取，或者配置行不完整且没有可用的文件，请重新运行 `dsh-setup` 并按提示重启。连接不完整时，插件会阻止调用落到共享条目。如果既没有连接设置，也没有连接文件，插件就只负责唤醒聊天。
 
 修改这一行之后，请完全退出并重新打开 DSH Desktop。
 
 ## 注册第一批聊天
 
 1. 重新打开 DSH Desktop，检查 `DSH_HOME` 下是否出现 `teamup-wake.state.json`。未设置 `DSH_HOME` 时，macOS 的默认目录为 `~/.dsh`，Windows 的默认目录为 `%USERPROFILE%\.dsh`。请妥善保管状态文件，其中包含本机连接的鉴权令牌。
-2. 等状态文件出现后，启动或重启本机 TeamUp Client。如果 DSH 使用自定义目录，请为 Client 设置同一个 `DSH_HOME`，或将 `client.json` 中的 `dsh_state` 设为状态文件的绝对路径。
+2. 如果首次设置后无法唤醒，请等状态文件出现后再重启本机 TeamUp Client。如果 DSH 使用自定义目录，请为 Client 设置同一个 `DSH_HOME`，或将 `client.json` 中的 `dsh_state` 设为状态文件的绝对路径。
 3. 让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
 4. 调用 `teamup_binding_status` 确认绑定。
 5. 请智能体加入测试房间并确认看板。运行 `teamup-client sessions --config PATH` 确认该会话显示 `wake_capable: true`。在 TeamUp 中为该房间启用唤醒，请房间里的队友 `@` 对应的 DSH 成员，并确认消息出现在该 DSH 聊天中。
@@ -89,10 +111,9 @@ $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\
 
 本文较早的版本会让你把一个固定聊天写进共享的 TeamUp 条目（`TEAMUP_DSH_SESSION`）。所有使用该条目的聊天都会被当作那一个聊天来回答，而已退役的固定身份会拒绝每一次调用。
 
-1. 插件这一行配置好之后，任何会到达旧条目的 TeamUp 调用都会在离开 DSH 之前被插件拒绝：`TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` 在自己的 TeamUp 工具尚未启动的聊天里、在没有智能体的作用域里，以及旧条目的服务器名不是 `teamup` 时，你会看到这条消息。自己的工具已经就绪的聊天会用同名工具自行回答，旧条目收不到任何调用。这种拒绝依赖插件的工具守卫。如果守卫缺失或安装失败，插件会在日志里说明，并且无法保护另一个固定条目：请先移除旧条目，并在重启后确认，然后再依赖这种隔离。
-2. 移除该条目：在 `profiles/desktop/cordis.patch.yml` 中删除设置了 `TEAMUP_DSH_SESSION` 的 TeamUp MCP 条目。
-3. 完全退出并重新打开 DSH Desktop。
-4. 原来的固定聊天会保留它的成员，前提是同一个会话 ID 仍持有一个有效且没有被其他会话接管的成员；已退役的固定身份保持退役。其他聊天得到各自的成员。
+按上面的步骤运行 `dsh-setup`。它会保留 `profiles/desktop/cordis.patch.yml` 原样。连接后的插件会阻止调用落到共享条目。确认两个聊天都有自己的工具后，可以删除设置了 `TEAMUP_DSH_SESSION` 的旧条目。
+
+原来固定的聊天会保留所选安装中仍有效的成员，已退役的身份保持退役。如果使用的是固定绑定，聊天将获得新身份。命令会在更改前询问你。只有在终端中明确同意，设置才会继续。
 
 ## 回退
 

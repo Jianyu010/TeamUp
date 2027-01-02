@@ -23,6 +23,18 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/teamup_client", "harnesses/teamup_harnesses"]
 
+# TeamUp's DSH plugin ships inside the Client's own package, where an installed Client finds it.
+# Its files are named one by one: a directory would also take a local `node_modules` into the wheel.
+[tool.hatch.build.targets.wheel.force-include]
+"harnesses/dsh-wake-plugin/cordis.patch.yml" = "teamup_harnesses/dsh-wake-plugin/cordis.patch.yml"
+"harnesses/dsh-wake-plugin/index.js" = "teamup_harnesses/dsh-wake-plugin/index.js"
+"harnesses/dsh-wake-plugin/package.json" = "teamup_harnesses/dsh-wake-plugin/package.json"
+"harnesses/dsh-wake-plugin/queue.js" = "teamup_harnesses/dsh-wake-plugin/queue.js"
+
+# hatch_build.py packs the plugin into teamup_harnesses/dsh-wake-plugin/teamup-dsh-wake.tgz
+# while the wheel is built, also when it is built from a source distribution.
+[tool.hatch.build.targets.wheel.hooks.custom]
+
 [tool.hatch.version]
 source = "code"
 path = "../../scripts/package_version.py"

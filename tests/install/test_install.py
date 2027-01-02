@@ -5,10 +5,13 @@ interpreter imports.
 """
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -105,6 +108,49 @@ def imported_from(bin_dir, module):
     return Path(out.stdout.strip())
 
 
+DSH_PLUGIN = "teamup_harnesses/dsh-wake-plugin/teamup-dsh-wake.tgz"
+
+
+def assert_is_the_dsh_plugin(archive):
+    """The archive holds exactly the files that the plugin's package.json names, as they are here."""
+    source = ROOT / "client/shared/harnesses/dsh-wake-plugin"
+    names = {"package.json", *json.loads((source / "package.json").read_text("utf-8"))["files"]}
+    with tarfile.open(fileobj=archive, mode="r:gz") as tar:
+        members = tar.getmembers()
+        assert sorted(member.name for member in members) == sorted(f"package/{name}" for name in names)
+        for member in members:
+            assert member.isfile()
+            name = member.name.removeprefix("package/")
+            assert tar.extractfile(member).read() == (source / name).read_bytes(), name
+
+
+def test_an_installed_client_contains_the_packed_dsh_plugin(venvs):
+    """Where `dsh-setup` finds it: in the environment of the Client, on every system."""
+    archive = imported_from(venvs["client"], "teamup_harnesses").parents[1] / DSH_PLUGIN
+    assert venvs["client"].parent in archive.parents
+    assert archive.is_file(), f"The installed Client has no {DSH_PLUGIN}"
+    with archive.open("rb") as file:
+        assert_is_the_dsh_plugin(file)
+
+
+def test_a_client_wheel_from_the_source_distribution_contains_the_dsh_plugin(tmp_path):
+    def build(kind, source):
+        built = run_process(
+            [uv(), "build", "--out-dir", str(tmp_path), kind, str(source)],
+            capture_output=True, text=True, env=clean_env(real_home=True), timeout=600, cwd=ROOT,
+        )
+        assert built.returncode == 0, built.stderr[-1500:]
+
+    build("--sdist", ROOT / CLIENT_PACKAGE)
+    [sdist] = tmp_path.glob("teamup_client-*.tar.gz")
+    build("--wheel", sdist)
+    [wheel] = tmp_path.glob("teamup_client-*.whl")
+    with zipfile.ZipFile(wheel) as files:
+        assert [name for name in files.namelist() if name.endswith(".tgz")] == [DSH_PLUGIN]
+        with files.open(DSH_PLUGIN) as file:
+            assert_is_the_dsh_plugin(file)
+
+
 def test_wheels_are_built(wheels):
     assert {p.suffix for p in wheels.values()} == {".whl"}
     assert {p.name.split("-")[0] for p in wheels.values()} == {
@@ -124,6 +170,12 @@ def test_stamped_source_build_preserves_version_in_sdist_and_wheel(
     source = tmp_path / "source"
     package = source / package_path
     shutil.copytree(ROOT / package_path / "src", package / "src")
+    if project == "client":  # Its wheel holds the DSH plugin, so a build without it may fail.
+        shutil.copytree(
+            ROOT / package_path / "harnesses", package / "harnesses",
+            ignore=shutil.ignore_patterns("node_modules", "__pycache__"),
+        )
+        shutil.copyfile(ROOT / package_path / "hatch_build.py", package / "hatch_build.py")
     shutil.copyfile(ROOT / package_path / "pyproject.toml", package / "pyproject.toml")
     shutil.copytree(ROOT / "scripts", source / "scripts")
     (source / "TEAMUP-VERSION").write_text("0.3.5.dev4\n", encoding="utf-8")

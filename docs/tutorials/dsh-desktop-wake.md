@@ -2,11 +2,33 @@
 
 [简体中文](dsh-desktop-wake.zh-CN.md)
 
-The `teamup-dsh-wake` bundle lets a local TeamUp Client queue a room mention into a DeepSeek Harness Desktop session, and it gives every DSH chat its own TeamUp tools and its own member. Set up TeamUp on the [same Mac](macos-teammate-quickstart.md) or [native Windows PC](windows-native-client.md) as DSH Desktop. The installation uses the `dsh` command bundled with Desktop and requires a TeamUp checkout and npm to build the archive. You can build the archive on another machine and copy it to your DSH machine.
+The `teamup-dsh-wake` bundle lets a local TeamUp Client queue a room mention into a DeepSeek Harness Desktop session, and it gives every DSH chat its own TeamUp tools and its own member. Set up TeamUp on the [same Mac](macos-teammate-quickstart.md) or [native Windows PC](windows-native-client.md) as DSH Desktop.
 
-For tracked batching, update both the Wake bundle and TeamUp Client. Reopen DSH Desktop after installation and restart TeamUp Client once the state file is ready. Older bundles deliver one mention at a time.
+## Connect DSH Desktop
+
+Open DeepSeek Harness Desktop once to create the desktop profile. If you use a custom `DSH_HOME`, set it in the terminal too. Use the command your shared chat gives you, or the example for your original profile below. If you have several profiles, use the one your chats already use.
+
+Setup looks for Desktop’s bundled `dsh` first. If you installed Desktop elsewhere, put the folder containing its bundled command first on `PATH` in the terminal you use for setup. A standalone npm copy may refuse to change the desktop profile. If that happens at step 4, setup restores the previous connection and Client profile. Check which command is on `PATH` before retrying.
+
+**On macOS**, select the connection in TeamUp, choose **Settings → Prepare for Update** and wait for TeamUp to quit. Ordinary Quit leaves the Client running. If you started the Client separately, stop it with its original launcher.
+
+```sh
+/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-client dsh-setup --config "$HOME/.config/teamup/client.json"
+```
+
+**On native Windows**, closing the Console leaves the Client running. Stop it in the terminal that started it with Ctrl+C or use the service that started it.
+
+```powershell
+teamup-client.exe dsh-setup --config "$env:LOCALAPPDATA\TeamUp\client.json"
+```
+
+The command reuses the installation of your DSH chats or sets up `dsh-local`. It writes a private `teamup-connection.json` in the DSH home and installs the packaged plugin. Keep that file private. A repeat run reuses the installation. If TeamUp is still running, stop it and repeat the command.
+
+**Start TeamUp again first**, then fully quit and reopen DeepSeek Harness Desktop. The command leaves both apps under your control. Continue with [Register the first chats](#register-the-first-chats).
 
 ## Install the bundle
+
+For a source checkout without the packaged archive, use the manual steps below. They require npm. Skip these steps if `dsh-setup` succeeded.
 
 Open DSH Desktop once to initialize its `desktop` profile, then quit it fully. Run the commands for your operating system from the TeamUp checkout. If Desktop is installed elsewhere, adjust the path to its bundled command. The [Desktop-owned profile](../modules/mcp-client-v1.md#wake-delivery) records the archive's absolute path, so keep the archive in that location while the bundle is installed.
 
@@ -22,7 +44,7 @@ bundle_dir="$dsh_home/teamup-wake-bundles"
 mkdir -p "$bundle_dir"
 npm pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination "$bundle_dir"
 dsh="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.4.tgz"
+"$dsh" plugin --profile desktop add "$bundle_dir/teamup-dsh-wake-0.1.5.tgz"
 ```
 
 ### Windows PowerShell
@@ -33,7 +55,7 @@ $bundleDir = Join-Path $dshHome 'teamup-wake-bundles'
 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 npm.cmd pack ./client/shared/harnesses/dsh-wake-plugin --pack-destination $bundleDir
 $dsh = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd'
-& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.4.tgz')
+& $dsh plugin --profile desktop add (Join-Path $bundleDir 'teamup-dsh-wake-0.1.5.tgz')
 ```
 
 ## Give the plugin its connection
@@ -59,16 +81,16 @@ Add the row to `profiles/desktop/cordis.patch.yml` under `DSH_HOME` (`~/.dsh` on
 - Instead of the two values you can set `TEAMUP_PROFILE` to a private JSON file with `socket_path` and `binding_key`, mode `0600`, beside the Client configuration.
 - If the row still carries `perChat`, either value is ignored and the plugin says so once in its log. Remove the key.
 
-A row without a connection is set up only for waking, also when it names a `command`: no chat process starts, nothing is refused, wakes keep working, and the plugin's log says that the connection is missing.
+A complete connection in the plugin row takes priority. If the row has only one of `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` and no `TEAMUP_PROFILE`, the plugin logs which field is missing and takes both values from `teamup-connection.json`. It never combines values from the two sources.
 
-A row with half a connection and no `TEAMUP_PROFILE`, `TEAMUP_SOCKET` without `TEAMUP_BINDING_KEY` or the reverse, is a mistake: no chat process starts, but the plugin refuses calls that would reach a shared entry, and its log names the missing field.
+If the file is damaged or unreadable, or the row is incomplete and there is no usable file, run `dsh-setup` again and follow the restart instructions. The plugin guards the shared entry while it waits for a complete connection. With no connection settings and no file, the plugin only wakes chats.
 
 Fully quit and reopen DSH Desktop after you change the row.
 
 ## Register the first chats
 
 1. Reopen DSH Desktop. Check for `teamup-wake.state.json` under `DSH_HOME`, or under `~/.dsh` on macOS and `%USERPROFILE%\.dsh` on Windows when `DSH_HOME` is unset. Keep the state file private. It contains the loopback authentication token.
-2. Start or restart the local TeamUp Client after the state file appears. If DSH uses a custom home, give the Client the same `DSH_HOME` or set `dsh_state` in `client.json` to the absolute state file path.
+2. If wake is unavailable on first setup, restart the local TeamUp Client after the state file appears. If DSH uses a custom home, give the Client the same `DSH_HOME` or set `dsh_state` in `client.json` to the absolute state file path.
 3. Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member.
 4. Check the binding with `teamup_binding_status`.
 5. Ask the agent to join a test room and acknowledge its board. Confirm the session reports `wake_capable: true` in `teamup-client sessions --config PATH`. Enable wake for that room in TeamUp, then ask a teammate in the room to mention the DSH member. Confirm the mention appears in that DSH chat.
@@ -89,10 +111,9 @@ A chat that was connected through a helper before keeps its member: the helper a
 
 Earlier versions of this page told you to put one fixed chat into a shared TeamUp entry with `TEAMUP_DSH_SESSION`. Every chat that uses that entry is answered as that one chat, and a retired pin refuses every call.
 
-1. With the plugin's row set up, the plugin refuses any TeamUp call that would reach the old entry, before it leaves DSH: `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.` You see this in a chat whose own TeamUp tools have not started yet, in a scope without an agent, and for an old entry whose server name is not `teamup`. A chat whose own tools are ready answers the same tool names itself, and the old entry receives nothing. The refusal depends on the plugin's tool guard. If the guard is missing or failed to install, the plugin says so in its log and cannot protect a separate fixed entry: remove the old entry and check after the restart before you rely on the isolation.
-2. Remove that entry: in `profiles/desktop/cordis.patch.yml`, delete the TeamUp MCP entry that sets `TEAMUP_DSH_SESSION`.
-3. Fully quit and reopen DSH Desktop.
-4. The chat that was pinned keeps its member when the same session ID still holds a live member that no other session has taken over; a retired pinned identity stays retired. Other chats get their own members.
+Run `dsh-setup` as above. The command leaves `profiles/desktop/cordis.patch.yml` alone. The connected plugin guards the shared entry. Once you have checked that both chats have their own tools, you may delete the old entry that sets `TEAMUP_DSH_SESSION`.
+
+A pinned chat keeps its live member in the chosen installation. A retired identity stays retired. If the pin uses a fixed binding, the chat will get a new identity. Setup asks before changing anything. Without an affirmative answer in a terminal it stops.
 
 ## Going back
 

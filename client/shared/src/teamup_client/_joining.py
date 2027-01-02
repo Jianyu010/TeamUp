@@ -36,6 +36,21 @@ def _quote_command(command: list[str]) -> str:
     return shlex.join(command)
 
 
+def dsh_setup_hint(profile: Path | None, *, can_quit: bool) -> str:
+    if profile is None:
+        raise ClientError("unavailable", "No Client profile is available.")
+    stop = (
+        "choose Settings → Prepare for Update in TeamUp and wait for it to quit"
+        if can_quit else "stop the TeamUp Client on this computer"
+    )
+    start = "open TeamUp again" if can_quit else "start the Client again the way you started it before"
+    return (
+        'Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. '
+        f"To give each chat its own, please {stop}, then run this once: {_command(profile, 'dsh-setup')}. "
+        f'Then {start}, quit DeepSeek Harness completely and open it again."'
+    )
+
+
 def sign_in(profile: Path | None, app: bool) -> ClientError:
     if app or profile is None:
         instruction = "Please open TeamUp and sign in. Then tell me to go on."
