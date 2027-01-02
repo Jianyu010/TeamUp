@@ -7,6 +7,7 @@ test_worker_client_loss.py.
 """
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -97,6 +98,23 @@ def _requests(source):
             data = data[end:]
 
 
+def _listen(port, patience=5):
+    """A listening socket on the port of something that has just stopped there.
+
+    A free port of this range is also given to outgoing connections, so one that was let go can
+    be taken for a moment (#1085). A port that stays taken is still an error.
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            # A Client start opens many connections at once; a backlog of 5 loses the excess.
+            return socket.create_server(("127.0.0.1", port), backlog=128)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 class Relay:
     """Stands at the Server's address and passes everything on, except what a test takes away."""
 
@@ -121,7 +139,7 @@ class Relay:
 
     def up(self):
         with self.lock:
-            self.listener = socket.create_server(("127.0.0.1", self.port))
+            self.listener = _listen(self.port)
             threading.Thread(target=self._accept, args=(self.listener,), daemon=True).start()
 
     def down(self, keep=None):
@@ -244,17 +262,20 @@ class Relay:
 @pytest.fixture
 def relay(lab):  # noqa: F811
     """The Server moves to another port, so the Client's address leads to the relay."""
+    # The other port is picked while this one is still taken, and the relay takes this one as
+    # soon as the Server has let it go: a free port of this range is given to outgoing
+    # connections, and starting the Server on the other one takes long enough for that (#1085).
+    port = available_port()
     lab.server.terminate()
     lab.server.wait(timeout=5)
-    port = available_port()
-    with process("teamup_server.main", "server/src", ["--db", lab.db, "--port", port],
-                 lab.root / "moved.log") as server:
-        wait_for_start(lambda: tcp_is_ready(port), server)
-        relay = Relay(lab.port, port)
-        try:
+    relay = Relay(lab.port, port)
+    try:
+        with process("teamup_server.main", "server/src", ["--db", lab.db, "--port", port],
+                     lab.root / "moved.log") as server:
+            wait_for_start(lambda: tcp_is_ready(port), server)
             yield relay
-        finally:
-            relay.down()
+    finally:
+        relay.down()
 
 
 @pytest.fixture
@@ -342,8 +363,11 @@ def answered(lab, home, kind):  # noqa: F811
     """A task whose first answer is in the room."""
     (home / "hold").write_text("0")
     task = lab.create(kind)
-    wait_until(lambda: launched_state(lab, task) == "active")
-    assert "FIRST" in sent(lab, task)[f"worker-{task['task_id']}"]["text"]
+    key = f"worker-{task['task_id']}"
+    # The journal marks the worker active when it saves the finished answer, before anything
+    # is sent (docs/modules/managed-workers.md, "A finished answer is delivered").
+    wait_until(lambda: launched_state(lab, task) == "active" and key in sent(lab, task))
+    assert "FIRST" in sent(lab, task)[key]["text"]
     return task
 
 
@@ -691,7 +715,7 @@ def unsent(lab, relay, *, keep_streams=True):  # noqa: F811
 
 def assert_next_answer(lab, task):  # noqa: F811
     """The task is free again: a new question gets its answer."""
-    wait_until(lambda: launched(lab, task)["pid"] is None)
+    wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
     assert "running" not in marks(lab, task).values()
     following = ask(lab, task, f"two-{task['task_number']}")
     wait_until(lambda: marks(lab, task)[following] in ("sent", "blocked"))
@@ -910,7 +934,9 @@ def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noq
 
 @pytest.mark.parametrize("turn", ["first", "later"])
 def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay, turn):  # noqa: F811
-    """The answer never arrives, and the Client can't know that. It sends nothing in its place."""
+    """The answer never reached the Server, and the Client can't know that. After the restart the
+    Client sends the saved answer once and nothing in its place, and the other task is not harmed.
+    The name is from before #1003, when such an answer was given up."""
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
         other = answered(lab, codex, "codex")
@@ -928,16 +954,22 @@ def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay
         assert relay.swallowed.wait(15), "the answer was never sent"
         ran = turns(dsh)
         kill_client(proc, [dsh, codex])
+
+    def reported():
+        return [row[0] for row in said(lab, "after")
+                if row[1] == task["task_number"] and row[0].startswith("interrupted")]
+
     with client(lab, "after", impatient=True):
         wait_until(lambda: notices(lab, other) == [f"wake-{waiting_event}"])
-        wait_until(lambda: launched(lab, task)["pid"] is None)
-        assert "running" not in marks(lab, task).values()
+        wait_until(lambda: key in sent(lab, task) or reported())
+        assert key in sent(lab, task), "the Client reported an interruption instead of sending the answer"
+        assert ("FIRST" if turn == "first" else "SECOND") in sent(lab, task)[key]["text"]
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        wait_until(lambda: launched(lab, task)["pid"] is None and "running" not in marks(lab, task).values())
         time.sleep(2.5)  # Nothing more comes, neither a message nor a line.
-        assert key not in sent(lab, task) and notices(lab, task) == []
+        assert notices(lab, task) == []
         assert relay.notices == 1
-        lines = [row[0] for row in said(lab, "after")
-                 if row[1] == task["task_number"] and row[0].startswith("interrupted")]
-        assert lines == ["interrupted_conflict"]
+        assert reported() == []
         assert_redacted(lab, "after")
         assert_nothing_ran_again(lab, "after", {dsh: ran, codex: 3})
 
@@ -997,7 +1029,7 @@ def test_a_task_that_cannot_be_settled_waits_for_the_next_start(lab, two, table)
         # The answer that had to wait comes now, and the lead isn't told a second time.
         wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
-        wait_until(lambda: launched(lab, stuck)["pid"] is None)
+        wait_until(lambda: launched(lab, stuck)["pid"] is None and "running" not in marks(lab, stuck).values())
         assert "running" not in marks(lab, stuck).values()
         assert notices(lab, stuck) == [f"wake-{interrupted}"]
         assert notices(lab, other) == [f"wake-{others}"]
@@ -1041,7 +1073,7 @@ def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, t
         # The answer that had to wait comes now, and the lead isn't told a second time.
         wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
-        wait_until(lambda: launched(lab, stuck)["pid"] is None)
+        wait_until(lambda: launched(lab, stuck)["pid"] is None and "running" not in marks(lab, stuck).values())
         assert "running" not in marks(lab, stuck).values()
         assert notices(lab, stuck) == [f"wake-{interrupted}"]
         assert notices(lab, other) == keys
@@ -1361,6 +1393,49 @@ def test_a_direct_grant_tells_the_lead_whatever_an_older_consent_was(lab, scope)
             assert_redacted(lab, name, entry["pid"], "older-grant")
 
 
+# --- The relay's port is not given up (#1085) ----------------------------------------------------
+
+
+def taken(monkeypatch, seconds=None):
+    """Something else that takes the old port in the instant between the Server and the relay.
+
+    It keeps the port for that many seconds, or to the end of the test without a number.
+    """
+    real, takers = Relay, []
+
+    def taking_the_old_port(port, server):
+        taker = socket.socket()
+        taker.bind(("127.0.0.1", port))
+        takers.append(taker)
+        if seconds:
+            threading.Timer(seconds, taker.close).start()
+        return real(port, server)
+
+    monkeypatch.setattr(sys.modules[__name__], "Relay", taking_the_old_port)
+    return takers
+
+
+def test_the_relay_waits_for_a_port_that_is_taken_for_a_moment(lab, monkeypatch):  # noqa: F811
+    """The port of a Server that has just stopped is free, and a free port of this range is given
+    to outgoing connections. The relay takes it at once, and waits for one that is taken briefly."""
+    taken(monkeypatch, 1)
+    # The fixture itself, so that a failure in its setup is the result of this test.
+    setup = relay.__wrapped__(lab)
+    try:
+        next(setup)
+        assert tcp_is_ready(lab.port)
+    finally:
+        setup.close()
+
+
+def test_the_relay_reports_a_port_that_stays_taken(lab, monkeypatch):  # noqa: F811
+    takers = taken(monkeypatch)
+    try:
+        with pytest.raises(OSError, match="Address already in use"):
+            next(relay.__wrapped__(lab))
+    finally:
+        for taker in takers:
+            taker.close()
 # --- A group that can't be stopped (#1143, F44) --------------------------------------------------
 #
 # While a group that is proven to be the Client's own can't be stopped, its process record, its
@@ -1524,6 +1599,7 @@ def test_a_withdrawn_policy_does_not_clear_the_record(lab, turn):  # noqa: F811
         wait_until(lambda: any(row[0] == "revoked" for row in said(lab, "after")))
         time.sleep(1)
         assert_kept(lab, task, event, record)
+        before = {*sent(lab, task), f"wake-{event}"}
     assert_kept(lab, task, event, record)
     # The same permission is back: the next start still knows the group and stops it.
     lab.policy.touch(mode=0o600)
@@ -1531,4 +1607,12 @@ def test_a_withdrawn_policy_does_not_clear_the_record(lab, turn):  # noqa: F811
     with client(lab, "again"):
         wait_until(lambda: lines(lab, "again", task, "leftover_stopped"))
         assert_gone(dsh)
-        assert_one_notice(lab, task, event)
+        if not turn.endswith("waits"):
+            assert_one_notice(lab, task, event)
+            return
+        # The question that waited is answered now, in one new turn with a record of its own.
+        wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
+        wait_until(lambda: set(sent(lab, task)) - before, 30)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == 4
+        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
