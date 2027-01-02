@@ -104,6 +104,9 @@ class _Relay(BaseHTTPRequestHandler):
 
 
 class _RelayServer(ThreadingHTTPServer):
+    # The Client opens many connections at once. With the default of 5, macOS refuses the rest
+    # while the accepting thread gets no turn (#1178).
+    request_queue_size = 128
     daemon_threads = True
     block_on_close = False
 
