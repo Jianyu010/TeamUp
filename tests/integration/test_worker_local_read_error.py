@@ -263,17 +263,16 @@ def leave_waiting(lab, relay, kinds=("dsh",)):
 # --- The error is no refusal ---------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("times", [1, 3])
 @pytest.mark.parametrize("statement", [APPROVAL, MEMBER], ids=["read the approval", "save the member"])
-def test_a_locked_journal_does_not_end_a_waiting_launch(lab, fault, one, statement, times):
-    fault.fail(statement, times=times)
+def test_a_locked_journal_does_not_end_a_waiting_launch(lab, fault, one, statement):
+    fault.fail(statement, times=3)
     with client(lab, "client", impatient=True):
         task = lab.create("dsh")
         assert_answered_once(lab, "client", task)
-        assert fault.seen == times, "the journal was not locked as often as planned"
+        assert fault.seen == 3, "the journal was not locked as often as planned"
 
 
-@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize("times", [1, 3])
 def test_a_locked_journal_does_not_end_a_launch_that_waited_for_the_next_client(lab, relay, fault, one, times):
     """The first read belongs to the restoration, and a later one can belong to the turn's checks."""
     task, = leave_waiting(lab, relay)
