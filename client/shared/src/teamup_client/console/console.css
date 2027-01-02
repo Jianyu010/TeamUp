@@ -158,6 +158,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   display: flex; flex-direction: column; justify-content: safe center;
   min-height: 100%; gap: 6px; padding: 4px 3px;
 }
+#sessions {
+  /* A full-width review can come before Remove in the tab order.
+     Fill the gap beside its card without moving the next card up. */
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-auto-flow: dense;
+  align-content: safe center; align-items: center; padding: 4px;
+}
+#sessions :is(.review-wake, .empty) { grid-column: 1 / -1; }
 .node {
   display: flex; align-items: center; justify-content: space-between; gap: 7px;
   min-height: 54px; width: 100%; flex: 0 0 auto; min-width: 0;
@@ -173,6 +180,12 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .node small, .muted, #chat-status, #team-status { color: var(--muted); font-size: 12px; }
 #sessions .node:not(:hover,:focus-visible) .member-owner,
 #sessions .session-ready:not(:hover,:focus-visible,[aria-expanded="true"]) > span > small:not(.wake-unconfirmed) { display: none; }
+#sessions .node.session-ready > span > small.join-detail { display: block; }
+#sessions .node.session-ready > span > small.new-mark { display: inline-block; }
+.new-count, #sessions .node small.new-mark {
+  padding: 0 6px; border-radius: 9px; background: var(--accent); color: #12201c;
+  font-size: 11px; font-weight: 600; line-height: 18px;
+}
 #sessions .session-ready > span > small, .member-owner { color: var(--muted); font-size: 11px; }
 #sessions .session-ready > span > .wake-unconfirmed { color: #ebc487; }
 .empty { color: var(--muted); padding: 12px; text-align: center; }
@@ -920,7 +933,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 
 #release-option { font-size: 13px; }
 .review-wake, #release-refresh { color: var(--accent); border-color: var(--edge); }
-.review-wake { align-self: start; margin-bottom: 8px; }
+.review-wake { justify-self: start; margin-bottom: 8px; }
+.remove-session { color: var(--muted); border-color: var(--edge); }
 #release-review { width: min(510px, calc(100vw - 24px)); padding: 22px; }
 #release-title { font-size: 19px; }
 #release-chat-name { color: var(--accent); overflow-wrap: anywhere; }

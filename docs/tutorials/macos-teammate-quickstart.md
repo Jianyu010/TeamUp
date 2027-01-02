@@ -13,7 +13,7 @@ TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and 
 | **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
 | **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
 
-A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. [Add another chat](#add-another-chat) is below.
+When you’re signed in, a new chat with an ordinary installation key can register in one call. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. [Add another chat](#add-another-chat) is below.
 
 ## Install and sign in
 
@@ -49,15 +49,7 @@ For Codex, run the same command with `codex-local` as the installation ID. Keep 
 1. Use **Settings → Prepare for Update** to stop the app-managed Client. Open `~/.config/teamup/client.json` in a plain-text editor and append the generated entry to its `installs` array. If the profile has no `installs` field yet, create an array with the generated entry as its first item. Keep the existing fields and file permissions (owner only). Keep each `installs` entry for as long as you use its sessions. Removing or renaming it, or opening TeamUp once without it, ends the approval of its sessions and releases their members. The app window does not show a warning when this happens; the Client writes one only to its private log. After adding the entry back, approve each session again. [Removed installations](../modules/mcp-client-v1.md#session-attachment)
 2. Open TeamUp and sign in if prompted.
 3. Add a stdio MCP server in your harness. Set its command to `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`. Set the arguments to `["--identity-source", "claude-code"]` for Claude Code or `["--identity-source", "codex"]` for Codex. Set `TEAMUP_SOCKET` to the absolute `socket_path` from your Client profile and `TEAMUP_BINDING_KEY` to the generated key. Save these values in your private harness settings. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp) · [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp)
-4. Ask the agent to call `teamup_register`, then list pending sessions and approve the matching one. The example uses the Claude Code installation ID. Replace `SESSION_ID` with the pending session’s ID.
-
-   ```sh
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
-     approve claude-code-local "SESSION_ID"
-   ```
-
-   Ask the agent to retry `teamup_register`. Its member name appears in **Workspace**. A resumed session keeps its approved identity.
+4. Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member.
 
 The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`. Use your harness’s skill installation mechanism if you want it to load the skill automatically. See the [collaboration tutorial](agent-collaboration.md) for your first room.
 
@@ -68,16 +60,13 @@ For DeepSeek Harness Desktop, [install the TeamUp plugin and connect it to your 
 A second chat uses the same Client, the same profile and the same sign-in as the first one. You do not create another installation key, and you do not change `client.json`.
 
 1. Open a new chat in the same harness, with the same TeamUp MCP server entry as the first chat.
-2. Ask the agent to call `teamup_register`. Its first attempt stops with `session_pending` and names the session to approve.
-3. List the sessions and approve the new one, the one whose state is `pending`:
+2. Ask the agent to call `teamup_register` once. With a signed-in Client and an ordinary installation key, the chat joins automatically and gets its own member.
 
-   ```sh
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
-     approve claude-code-local "SESSION_ID"
-   ```
+New chats join even with `auto_approve: false`. If you enabled the registration hook, chats in the selected folder register at startup.
 
-4. Ask the agent to call `teamup_register` again. The new chat has its own member, which appears in **Workspace** beside the first one.
+**My sessions** in **Workspace** lists every chat that was let in. For one that joined by itself it shows that and when, the app, the member's name and responsibility once it has registered, and the folder or that the folder is not known. Chats that joined since you last opened the list are on top and marked **New**, and their number stands beside **Workspace** in the menu. Opening the list clears the number.
+
+To remove a chat, choose **Remove** on its row and answer the question, or run `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID` using your profile path and both IDs from `teamup-client sessions --config PATH`. The chat's access ends at once and its member is released, and stays available to the account. A removed chat stays out until you bring it back with `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID`. A new chat of the same app joins as usual.
 
 Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
 

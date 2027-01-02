@@ -80,7 +80,11 @@ LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`�
 
 在 Claude Code 中配置一个本机 **stdio MCP Server**。命令使用 TeamUp workspace 的绝对路径 `/path/to/TeamUp/.venv/bin/teamup-mcp`，参数设为 `["--identity-source", "claude-code"]`。设置 `TEAMUP_SOCKET` 为 Client 的 socket 路径，`TEAMUP_BINDING_KEY` 为 `installs` 中生成的安装秘密。该安装下的所有会话可共用这一份 MCP 配置。私有配置中保留这些值，项目共享配置只写模板。
 
-每条新会话首次调用 `teamup_register` 会得到 `session_pending`。主人运行 `teamup-client sessions --config /private/path/client.json` 查看会话 ID，再用 `teamup-client sessions --config /private/path/client.json approve claude-code-local <session-id>` 批准该会话。重试登记即可取得它的独立 `member_id`。继续已有 Claude Code 会话时仍使用原成员。在同一个 Claude 进程里用 `/clear` 新开会话时，通过 `/mcp` 重新连接 TeamUp，使其读取新会话 ID。
+让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
+
+即使设置了 `auto_approve: false`，新聊天也会自动加入。启用注册钩子后，指定文件夹中的聊天会在启动时注册。用 `teamup-client sessions --config PATH` 查看会话。如需移除某个聊天，请用实际配置路径和列表中的两个标识替换占位符，运行 `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID`。
+
+恢复 Claude Code 会话时会沿用原成员。在同一进程中用 `/clear` 新开会话后，通过 `/mcp` 重新连接 TeamUp，让它读取新会话 ID。
 
 已有共享静态 Claude 绑定的用户可以保留旧条目，用不同的 `harness_instance_id` 新建安装条目，改用安装秘密并重启 Client 和 MCP。新成员需自行加入房间。原成员的成员资格、收件箱和私聊仍归原身份。专用静态 Claude 绑定的 `session_key` 必须匹配 Claude Code 会话 ID。
 

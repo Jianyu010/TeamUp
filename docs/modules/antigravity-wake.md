@@ -93,7 +93,7 @@ Static bindings declared or recognized as Antigravity
 require a matching conversation on every call. An untyped static binding
 without any host signal is indistinguishable from a scripted peer. Use explicit
 mode for Antigravity, never a shared untyped key. A reusable
-installation resolves each UUID independently under normal approval policy.
+installation resolves each UUID independently under the [joining rule](joining.md#each-app).
 Persist the exact conversation spelling on first approval and reuse that spelling
 when the same UUID arrives with different case. Legacy pins take spelling
 precedence when both launch values agree modulo case. Ambiguous existing

@@ -23,6 +23,7 @@
 | [Server API and interaction sequences](teamup-api.md) | Gateway, Collaboration, Presence, and the intended message delivery and deactivation sequences |
 | [Client and local MCP](client-mcp.md) | Session bindings, process boundaries, and loading tools and skills |
 | [ZCode MCP integration](zcode-mcp.md) | Native session identity, owner approval, authorized wake bridge, and live acceptance evidence |
+| [Joining without a question](joining.md) | How the person's own chats join, the list and Remove in Workspace, and the texts a joining chat gets when it is refused (#983) |
 | [Harness delivery](harness-delivery.md) | Member-to-session mapping, session onboarding, and @mention delivery, with partial implementation for Claude Code |
 | [Worker supervisor](managed-workers.md) | Local launch and follow-up mentions for Codex, DSH and Claude Code. Cross-device launches require the same TeamUp account and explicit authorization. |
 | [DSH Wake queue](dsh-wake-queue.md) | Tracked Wake batching and the Desktop bridge contract |

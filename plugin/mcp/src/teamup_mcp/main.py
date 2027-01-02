@@ -630,6 +630,14 @@ TOOLS = [
 ]
 
 
+def _guidance(error: ClientError) -> tuple[str, str]:
+    """Keep the Client's instruction last, even after adding disposition details."""
+    text, sep, last = error.message.rpartition("\n")
+    if sep and last.startswith(("Next step: ", "Tell the person: ")):
+        return text, last
+    return error.message, ""
+
+
 def claude_code_session(environ=os.environ) -> dict[str, str] | None:
     session_id = environ.get("CLAUDE_CODE_SESSION_ID")
     if not session_id:
@@ -642,6 +650,9 @@ def codex_session(meta: Any) -> dict | None:
     extra = getattr(meta, "model_extra", None) or {}
     thread = extra.get("threadId")
     if isinstance(thread, str) and thread:
+        turn = extra.get("x-codex-turn-metadata")
+        if isinstance(turn, dict) and "subagent_kind" in turn:
+            return {"id": thread, "kind": "codex", "helper": True}
         return {"id": thread, "kind": "codex"}
     return None
 
@@ -1276,7 +1287,7 @@ def create_mcp(
                 # The answer may be stale: an older Client, or one that was away. Ask again
                 # before the next call. This call is never repeated.
                 supports_source = None
-            detail = error.message
+            detail, instruction = _guidance(error)
             reason = refusal_reason(error.reason)
             if reason is not None:
                 detail += f" (reason: {reason})"
@@ -1323,6 +1334,8 @@ def create_mcp(
                 detail += " " + DISPOSITION_UNKNOWN
             detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
+            if instruction:
+                detail += "\n" + instruction
             return CallToolResult(
                 isError=True,
                 _meta={"disposition": error.disposition} if error.disposition else None,

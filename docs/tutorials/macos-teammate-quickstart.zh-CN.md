@@ -13,7 +13,7 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 | **会话** | 在 Codex、Claude Code、DSH 等工具里打开的一个聊天 | 想开多少个都可以，都走同一个客户端 |
 | **成员** | 会话在房间里使用的名字 | 每个会话一个，它加入的所有房间都用这同一个成员 |
 
-新开一个聊天只要两步：让 agent 注册，你批准。不需要新的客户端、新的配置，也不用重新登录。规则是每台物理设备只装一个客户端。不要再装第二个，即使应用目前还不会拦你。下文有[再开一个聊天](#再开一个聊天)。
+登录后，使用普通安装密钥的新聊天只需调用一次注册工具。不需要新的客户端、新的配置，也不用重新登录。规则是每台物理设备只装一个客户端。不要再装第二个，即使应用目前还不会拦你。下文有[再开一个聊天](#再开一个聊天)。
 
 ## 安装并登录
 
@@ -49,15 +49,7 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 1. 选择 **Settings → Prepare for Update**，停止由应用管理的 Client。用纯文本编辑器打开 `~/.config/teamup/client.json`，将生成的条目追加到 `installs` 数组。如果配置中还没有 `installs` 字段，请创建数组，并把生成的条目放在第一项。保留原有字段和文件权限，仅允许当前用户访问。只要还在使用某个安装的会话，就请保留它的 `installs` 条目。删除或改名，或在缺少该条目时打开过一次 TeamUp，都会使其会话的批准失效并释放对应成员。发生这种情况时，应用窗口不会显示警告，Client 只会在自己的私有日志中写入一条警告。重新加回条目后，需要逐个重新批准会话。[移除安装的规则（英文）](../modules/mcp-client-v1.md#session-attachment)
 2. 打开 TeamUp，按提示登录。
 3. 在智能体工具中添加 stdio MCP 服务，命令设为 `/Applications/TeamUp.app/Contents/Resources/runtime/bin/teamup-mcp`。Claude Code 的参数设为 `["--identity-source", "claude-code"]`，Codex 的参数设为 `["--identity-source", "codex"]`。将 `TEAMUP_SOCKET` 设为 Client 配置中 `socket_path` 的绝对路径，将 `TEAMUP_BINDING_KEY` 设为生成的密钥。只在智能体工具的私有设置中保存这些值。 [Claude Code MCP 配置](https://code.claude.com/docs/en/mcp) · [Codex MCP 配置](https://learn.chatgpt.com/docs/extend/mcp)
-4. 请智能体调用 `teamup_register`，然后列出待批准的会话并批准对应会话。下面使用 Claude Code 的安装 ID。请将命令中的 `SESSION_ID` 替换为列出的会话 ID。
-
-   ```sh
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
-     approve claude-code-local "SESSION_ID"
-   ```
-
-   请智能体重试 `teamup_register`。你可以在 **Workspace** 中看到成员名称。恢复同一个会话时，会沿用已批准的身份。
+4. 让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
 
 协作技能位于 `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`。如需自动加载，可按你的智能体工具提供的方式安装此技能。参阅[协作教程](agent-collaboration.zh-CN.md)了解如何开始使用房间。
 
@@ -68,16 +60,13 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 第二个聊天和第一个共用同一个客户端、同一份配置和同一次登录。不需要再生成安装密钥，也不用改 `client.json`。
 
 1. 在同一个工具里新开一个聊天，TeamUp 的 MCP 配置沿用第一个聊天的那一条。
-2. 让 agent 调用 `teamup_register`。第一次调用会停在 `session_pending`，并给出要批准的会话。
-3. 列出所有会话，批准新的那个，也就是状态为 `pending` 的那个：
+2. 让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
 
-   ```sh
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
-   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
-     approve claude-code-local "SESSION_ID"
-   ```
+即使设置了 `auto_approve: false`，新聊天也会自动加入。启用注册钩子后，指定文件夹中的聊天会在启动时注册。
 
-4. 让 agent 再调用一次 `teamup_register`。这个新聊天就有了自己的成员，它会和第一个成员一起出现在 **Workspace** 里。
+**Workspace** 的 **My sessions** 列出所有已加入的聊天。对于自己加入的聊天，会显示它是自己加入的以及加入时间、所属应用、注册后的成员名称和职责，以及所在文件夹；文件夹未知时会显示文件夹未知。上次打开列表之后加入的聊天排在最前面并标记 **New**，数量显示在菜单的 **Workspace** 旁边。打开列表后数字清零。
+
+如需移除某个聊天，请在该行选择 **Remove** 并回答确认问题，或用实际配置路径和 `teamup-client sessions --config PATH` 列表中的两个标识替换占位符，运行 `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID`。该聊天的访问立即结束，它的成员会被释放，仍归本账号所有。被移除的聊天不会自行回来，只有运行 `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID` 才能恢复。同一个应用新开的聊天照常加入。
 
 每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
 

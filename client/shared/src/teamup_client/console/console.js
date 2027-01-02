@@ -45,6 +45,11 @@ const state = {
   teamNumber: 0,
   connected: false,
 };
+// New chats (joining.md). The list counts as opened when the Workspace page comes up in a
+// visible window; a refresh of the open page is not a new opening.
+const markedNew = new Set();  // What an opening marked. The marks go when the person leaves the page.
+const seenHere = new Set();   // What this page told the Client about. The number leaves these out.
+let listOpening = true;
 const refreshInterval = 5000;
 const slowDesktopReads = new Set([
   "/api/room", "/api/room-members", "/api/room-board", "/api/tasks",
@@ -519,10 +524,7 @@ const tasks = taskPanel({
   active: () => state.page === "room" && Boolean(state.reader) && state.roomView === "tasks",
 });
 
-function membershipEnded(session, room, result, membershipId) {
-  if (room?.id === state.room) members.reset({preserveNames: true});
-  const snapshot = state.workspace;
-  const retired = snapshot.retired_sessions ?? [];
+function withoutSession(snapshot, session, room, membershipId) {
   const sessions = room ? snapshot.sessions : snapshot.sessions.filter((item) => item.id !== session.id);
   const directory = snapshot.directory_available && sessions.some((item) => item.state === "ready");
   const rooms = snapshot.rooms.flatMap((item) => {
@@ -533,19 +535,29 @@ function membershipEnded(session, room, result, membershipId) {
     if (directory && item.history_policy) return [{...item, memberships, latest_message_id: null}];
     return [];
   });
+  return {sessions, rooms, directory_available: directory};
+}
+
+function membershipEnded(session, room, result, membershipId) {
+  if (room?.id === state.room) members.reset({preserveNames: true});
+  const snapshot = state.workspace;
+  const retired = snapshot.retired_sessions ?? [];
   applyWorkspace({
     ...snapshot,
-    sessions,
-    rooms,
-    directory_available: directory,
+    ...withoutSession(snapshot, session, room, membershipId),
     retired_sessions: room || retired.some((item) => item.id === session.id) ? retired
       : [...retired, {...session, role_description: result.role_description}],
   });
   return refresh();
 }
 
+function sessionRemoved(session) {
+  applyWorkspace({...state.workspace, ...withoutSession(state.workspace, session)});
+  return refresh();
+}
+
 const lifecycle = sessionControls({
-  request: read, changed: membershipEnded, roomCommandError, sessionFor, restoreSessionFocus,
+  request: read, changed: membershipEnded, removed: sessionRemoved, roomCommandError, sessionFor, restoreSessionFocus,
 });
 const sessionMenu = get("session-menu");
 const retireIdentity = get("retire-identity");
@@ -1061,6 +1073,36 @@ function renderWorkspaceSelection() {
   }
 }
 
+function openList() {
+  if (!listOpening || state.page !== "workspace" || document.hidden || stage.hidden ||
+      readOnly() || currentAuthority !== "authorized") return;
+  listOpening = false;
+  // Only what the list really showed: a search or the filter can leave a new chat out.
+  const shown = sessionPage(state.workspace, state.sessionView).sessions
+    .filter((session) => session.new === true && !seenHere.has(session.id))
+    .map((session) => session.id);
+  if (!shown.length) return;
+  read("/api/sessions/seen", null, {body: {sessions: shown}}).then((result) => {
+    if (result.state !== "ready") return;
+    for (const id of shown) {
+      seenHere.add(id);
+      markedNew.add(id);
+    }
+    renderWorkspace();
+  }).catch(() => {});
+}
+
+function renderNewCount() {
+  const fresh = new Set(state.workspace.sessions
+    .filter((session) => session.new === true).map((session) => session.id));
+  // A chat that was removed and joined again is new once more.
+  for (const id of seenHere) if (!fresh.has(id)) seenHere.delete(id);
+  const count = [...fresh].filter((id) => !seenHere.has(id)).length;
+  const number = get("new-sessions");
+  number.textContent = count ? String(count) : "";
+  number.hidden = count === 0;
+}
+
 function renderWorkspace() {
   const selected = sessionMenuTarget?.trigger ?? document.activeElement;
   closeSessionMenu();
@@ -1078,7 +1120,7 @@ function renderWorkspace() {
   const positions = animate ? new Map(Array.from(get("rooms").querySelectorAll("button"), (button) =>
     [button.dataset.room, button.getBoundingClientRect().top])) : new Map();
   const sessions = state.workspace.sessions;
-  const view = sessionPage(state.workspace, state.sessionView);
+  const view = sessionPage(state.workspace, {...state.sessionView, marked: markedNew});
   if (!view.sessions.some((session) => session.id === state.focused)) state.focused = null;
   // A session search or filter that drops the focus clears the private view at once.
   if (state.page === "dms") dms.revalidate();
@@ -1104,6 +1146,9 @@ function renderWorkspace() {
     const name = namesBySession.get(session.id);
     name.view.title = name.label;
     const button = card(name.view, label);
+    if (session.new === true || markedNew.has(session.id)) {
+      button.firstElementChild.append(node("small", "New", "new-mark"));
+    }
     if (session.state === "ready" && supports("retirement")) {
       button.classList.add("session-ready");
       button.dataset.label = name.label;
@@ -1136,6 +1181,16 @@ function renderWorkspace() {
       warning.title = "TeamUp is waiting for confirmation of a previous wake.";
       button.firstElementChild.append(warning);
     }
+    if (session.joined_by_itself) {
+      // How it joined, and what is known about it (joining.md).
+      const details = button.firstElementChild;
+      details.append(node("small", "Joined by itself" +
+        (session.joined_at ? " · " + new Date(session.joined_at).toLocaleString() : ""), "join-detail"));
+      if (session.member_description) details.append(node("small", session.member_description, "join-detail"));
+      const folder = node("small", session.folder ? "Folder: " + session.folder : "Folder not known", "join-detail");
+      if (session.folder) folder.title = session.folder;
+      details.append(folder);
+    }
     button.dataset.session = session.id;
     return button;
   });
@@ -1164,13 +1219,19 @@ function renderWorkspace() {
   const rows = sessionButtons.flatMap((button, index) => {
     const session = view.sessions[index];
     const reason = session.wake_delivery?.reason;
+    const name = namesBySession.get(session.id);
+    const remove = node("button", "Remove", "remove-session");
+    remove.type = "button";
+    remove.setAttribute("aria-haspopup", "dialog");
+    remove.setAttribute("aria-label", "Remove " + name.label);
+    remove.addEventListener("click", () => lifecycle.confirmRemoval(session, name.label));
     if (!releaseOption.checked || readOnly() || !["turn_uncertain", "handling_pending"].includes(reason)) {
-      return [button];
+      return [button, remove];
     }
     const review = node("button", "Review blocked mentions", "review-wake");
     review.setAttribute("aria-haspopup", "dialog");
     review.addEventListener("click", () => reviewWake(session));
-    return [button, review];
+    return [button, review, remove];
   });
   get("sessions").replaceChildren(...(rows.length ? rows : [node("p", empty, "empty")]));
   sessionScroller.scrollTop = sessionScrollTop;
@@ -1211,6 +1272,8 @@ function renderWorkspace() {
     };
     requestAnimationFrame(paint);
   } else drawWires();
+  renderNewCount();
+  openList();
 }
 
 function drawWires() {
@@ -1255,6 +1318,9 @@ function drawWires() {
 }
 
 function show(page) {
+  // The New marks go when the person leaves the page; coming back opens the list again.
+  if (page !== "workspace") markedNew.clear();
+  else if (state.page !== "workspace") listOpening = true;
   if (page !== "workspace") {
     roomShare.reset();
     hiddenRooms.reset();
@@ -2836,6 +2902,12 @@ window.addEventListener("focus", () => {
   // A profile may have been created elsewhere while the setup screen is shown (#831).
   if (managedConnection?.state === "setup_required" ||
       shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  // The page comes up in a visible window again: that opens the list.
+  listOpening = true;
+  openList();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;

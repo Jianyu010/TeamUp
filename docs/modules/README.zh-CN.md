@@ -23,6 +23,7 @@
 | [Server API 与时序](teamup-api.md) | Gateway、Collaboration、Presence，消息投递与停用的目标时序 |
 | [Client 和本地 MCP](client-mcp.zh-CN.md) | 会话绑定、进程边界、工具和 skill 的装载 |
 | [ZCode MCP 接入](zcode-mcp.md) | 原生会话身份、所有者审批、授权唤醒桥接与实机验收记录（英文技术文档） |
+| [免确认加入](joining.md) | 本人的新聊天如何加入、Workspace 中的列表与移除，以及加入被拒时聊天得到的提示（#983）（英文技术文档） |
 | [Harness 投递设计](harness-delivery.md) | 成员到会话的映射、会话接入与 @ 投递，Claude Code 部分已实现 |
 | [工作会话](managed-workers.md) | Codex、DSH 和 Claude Code 的本机启动与后续 @ 追问。跨设备启动需要同一 TeamUp 账号和明确授权。 |
 | [Codex 桌面唤醒验证](codex-wake.md) | Harness Driver 的独立验证步骤与通过条件 |

@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from functools import partial
 from time import monotonic
 
+from . import _joining
 from ._binding_types import (
     BindingTransition,
     ConfirmedBinding,
@@ -87,7 +88,8 @@ def valid_session(value):
     return (
         value is None
         or isinstance(value, dict)
-        and set(value) in ({"id", "kind"}, {"id", "kind", "id_source"})
+        and {"id", "kind"} <= value.keys() <= {"id", "kind", "id_source", "helper"}
+        and ("helper" not in value or value["helper"] is True and value["kind"] == "codex")
         and SESSION_KEY(value["id"])
         and isinstance(value["kind"], str) and value["kind"] in HARNESS_KINDS
         and ("id_source" not in value or isinstance(value["id_source"], str) and value["id_source"] in ID_SOURCES)
@@ -214,6 +216,7 @@ class BindingManager:
         drivers,
         *,
         signed_in_console: bool = False,
+        console_mode: bool = False,
         dsh_connect=None,
         dsh_state_reader=None,
         worker_history: Callable[[], set[tuple[str, str]] | None] | None = None,
@@ -224,6 +227,8 @@ class BindingManager:
         self.secure_private = getattr(config, "secure_private", True) is True
         self._signed_in_console = signed_in_console and config.account_token is not None
         self.account_token = config.account_token
+        self._profile_path = getattr(config, "profile_path", None)
+        self._has_app = console_mode or signed_in_console
         self._account_verification = asyncio.Lock()
         self._account_verified = False
         self.account_owner: str | None = None
@@ -311,6 +316,15 @@ class BindingManager:
         if self._workers is not None:
             notices.reserve_worker_installation(self._workers.install_id)
 
+        if any(
+            getattr(item, "explicit_false", False)
+            and self._admission_reservation(item.harness_instance_id) is False
+            for item in config.installs
+        ):
+            logging.getLogger(__name__).warning(
+                "auto_approve: false no longer holds back new chats. Signed-in chats join automatically. "
+                "To remove one, run teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID"
+            )
         saved_bindings = notices.session_member_bindings(self.state_profile)
         for binding in config.bindings:
             identity = (binding.harness_instance_id, binding.session_key)
@@ -621,6 +635,8 @@ class BindingManager:
 
     def held_error(self, session: Session) -> ClientError:
         """The Server holds this session's place under a credential that is not in use here."""
+        if self._profile_path and self.account_token:
+            return _joining.held(self._profile_path, session.identity)
         return ClientError(
             "conflict",
             "This Server already holds a binding for this session under another credential. Stop "
@@ -675,19 +691,7 @@ class BindingManager:
     def unbound_error(session: Session) -> ClientError:
         if session.withheld:
             # Only a static binding has a key of its own, and it cannot register anew.
-            join = (
-                "a static binding needs its owner to join this Server"
-                if session.binding.binding_key
-                else "to join this Server as a new member, call teamup_register"
-            )
-            return ClientError(
-                "binding_unbound",
-                "This session's TeamUp credential belongs to another Server address, so the "
-                f"Client did not send it to this one; {join}. If this is the same Server at a "
-                "new address, stop and ask the owner to run teamup-client sessions release for "
-                "this session, or teamup-client server-moved for all of them with the Client "
-                "stopped.",
-            )
+            return _joining.withheld(static=bool(session.binding.binding_key))
         return ClientError(
             "binding_unbound",
             "This session has no active TeamUp member binding. Call "
@@ -872,6 +876,7 @@ class BindingManager:
             ):
                 self.suspend_binding(session, inconsistent=True)
                 raise self.member_changed_error()
+        self._notices.remember_label(session.scope, member_id, profile)
         self._notices.sync_member_wake_permission(
             self.state_profile, member_id, *session.identity
         )
@@ -1346,6 +1351,8 @@ class BindingManager:
         except ClientError as exc:
             if new and exc.code != "unavailable":  # An error is an answer: it did not.
                 self._never_sent.add(token)
+            if self.account_token and exc.code in {"unauthorized", "session_expired", "session_revoked"}:
+                raise _joining.sign_in(self._profile_path, self._has_app) from None
             raise
 
     async def _member_of(self, token: str) -> str | None:
@@ -1610,16 +1617,9 @@ class BindingManager:
             now = monotonic()
             if self._launcher_warning_until is None or now >= self._launcher_warning_until:
                 self._launcher_warning_until = now + 300
-            raise ClientError(
-                "unauthorized",
-                "Unknown local binding. Check that TEAMUP_SOCKET and TEAMUP_BINDING_KEY "
-                "match the same Client profile. If the install key changed, update the "
-                "private MCP launcher entry and restart the MCP process.",
-            )
+            raise _joining.unknown_key()
         if session_ref is None:
-            raise ClientError(
-                "invalid_request", "This install needs a session ID from its harness"
-            )
+            raise _joining.missing_chat()
         identity = (install.harness_instance_id, session_ref["id"])
         if session_ref["kind"] == "antigravity":
             # Never create a new approval or credential for a case variant.
@@ -1661,7 +1661,7 @@ class BindingManager:
         return self._workers is not None and self._workers.owns(identity)
 
     async def resolve(
-        self, identity: tuple[str, str], install, session_ref: dict | None
+        self, identity: tuple[str, str], install, session_ref: dict | None, *, folder: str | None = None
     ) -> Session:
         if install is None:
             if identity not in self.sessions:
@@ -1678,10 +1678,22 @@ class BindingManager:
         row = self._notices.session(*identity)
         if row is not None and row["harness"] not in (None, session_ref["kind"]):
             raise ClientError("unauthorized", "The session harness kind has changed")
+        if row is None or row["state"] == "pending":
+            if session_ref.get("helper"):
+                raise _joining.helper()
+            if not self.registration_token:
+                raise _joining.sign_in(self._profile_path, self._has_app)
+            if self.account_token and self._admission_reservation(identity[0]) is False:
+                row = self._notices.admit_session(
+                    identity, row["member_token"] if row else self._new_credential(),
+                    session_ref["kind"], self.state_profile,
+                    folder,
+                )
+        elif row["state"] == "approved" and folder is not None and not session_ref.get("helper"):
+            self._notices.fill_admission_folder(identity, folder)
         if row is None:
-            state = "approved" if install.auto_approve else "pending"
             row = self._notices.add_session(
-                *identity, self._new_credential(), state, session_ref["kind"],
+                *identity, self._new_credential(), "pending", session_ref["kind"],
                 server_url=self.state_profile,
             )
             if row["state"] == "pending" and not self.managed_session(identity):
@@ -1696,15 +1708,13 @@ class BindingManager:
             self._notices.set_session_harness(*identity, session_ref["kind"])
             row["harness"] = session_ref["kind"]
         if row["state"] == "rejected":
-            raise ClientError("unauthorized", "The owner declined this session")
+            raise _joining.approval(self._profile_path, identity, removed=True)
         if self.managed_session(identity) or session_ref["kind"] in PERSISTED_LEASE_KINDS:
             self.set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
-            raise ClientError(
-                "session_pending",
-                "Ask the owner to run: teamup-client sessions --config <path> "
-                f"approve {identity[0]} {identity[1]}",
-            )
+            if self._admission_reservation(identity[0]) is True:
+                raise _joining.worker_install()
+            raise _joining.approval(self._profile_path, identity, removed=False)
         return self.sessions.get(identity) or self._add_session(
             self._session_binding(row),
             self._notices.session_member_binding(self.state_profile, identity),
@@ -2857,6 +2867,15 @@ class BindingManager:
         ``none`` when nothing is.
         """
         row = self._notices.session(*identity)
+        if row is not None and row["state"] == "rejected":
+            # Rejecting a rejected session again is no new decision (joining.md): nothing
+            # is written and no decision is counted, so a release that is under way goes
+            # on. While one is still owed, the watch for a late enrollment starts again.
+            if not self._owes_release(identity):
+                return "none"
+            self._refused_since.pop(identity, None)
+            self._release_owed.set()
+            return "pending"
         approved = row is not None and row["state"] == "approved"
         if not self._notices.decide_session(*identity, "rejected"):
             raise ClientError("not_found", "Unknown session")
@@ -3288,21 +3307,33 @@ class BindingManager:
         )
 
     def console_sessions(self) -> tuple[ConsoleSession, ...]:
-        return tuple(
-            ConsoleSession(
+        admitted = self._notices.admissions()
+        listed = []
+        for identity, session in sorted(self.sessions.items()):
+            if self.suspended(session) or session.unbound or session.displaced_info is not None:
+                continue
+            # A chat that joined by itself has no member yet, so its identity isn't ready
+            # in a signed-in Console. It is listed as joined, without a member (joining.md).
+            if not (session.identity_ready.is_set() or identity in admitted and session.member_id is None):
+                continue
+            listed.append(ConsoleSession(
                 self.console_id(identity),
                 self.leases[identity].kind if identity in self.leases else identity[0],
                 identity[1],
                 session.binding.member_token,
                 session.revision,
                 session.member_id,
-            )
-            for identity, session in sorted(self.sessions.items())
-            if session.identity_ready.is_set()
-            and not self.suspended(session)
-            and not session.unbound
-            and session.displaced_info is None
-        )
+                # Read when the row is described: this list is built for every read.
+                partial(self._workspace_admission, identity, session),
+            ))
+        return tuple(listed)
+
+    def _workspace_admission(self, identity, session) -> dict:
+        """What a Workspace row says about how the chat joined: the five fields and `new`."""
+        report = self._notices.admission_report(identity, session)
+        report["new"] = report["joined_by_itself"] and not self._notices.admission_seen(identity)
+        return report
+
     def _history_warning(self, filename: str) -> None:
         if not self._history_warned:
             logging.getLogger(__name__).warning(
@@ -3327,11 +3358,21 @@ class BindingManager:
             return False
         return True
 
-    def _worker_reserved(self, install: str) -> bool:
+    def _admission_reservation(self, install: str) -> bool | None:
+        """Unknown permits waiting for approval only. Proof checks stay strict."""
+        if self._workers is not None and self._workers.install_id == install:
+            return True
         try:
             return self._notices.worker_installation(install)
         except sqlite3.Error:
-            raise unavailable() from None
+            self._history_warning(self._journal_basename + ".notices.sqlite3 (worker_installations)")
+            return None
+
+    def _worker_reserved(self, install: str) -> bool:
+        reserved = self._admission_reservation(install)
+        if reserved is None:
+            raise unavailable()
+        return reserved
 
     def _enrollment_origin(self, session: Session) -> dict:
         identity = session.identity

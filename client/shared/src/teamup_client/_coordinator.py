@@ -8,9 +8,10 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from random import uniform
 
-from . import _hidden_rooms
+from . import _hidden_rooms, _joining
 from ._antigravity_tickets import Tickets
 from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession, expected_actor, require_expected_actor
@@ -24,7 +25,7 @@ from ._ipc_operations import (
     valid_params,
 )
 from ._local import LocalError
-from ._protocol import is_integer
+from ._protocol import is_integer, is_string
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
 
@@ -315,6 +316,15 @@ class Coordinator:
     # Calls ------------------------------------------------------------------
 
     async def execute(self, key, method, params, session_ref=None):
+        try:
+            return await self._execute(key, method, params, session_ref)
+        except ClientError as exc:
+            answer = _joining.answer(method, exc)
+            if answer is exc:
+                raise
+            raise answer from None
+
+    async def _execute(self, key, method, params, session_ref=None):
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
@@ -322,7 +332,7 @@ class Coordinator:
             # Answered by the Client alone: no Server, no approved session and nothing
             # about the session in it (member-origin.md#the-value-between-adapter-and-client).
             if not self.bindings.knows_key(key):
-                raise ClientError("unauthorized", "Unknown local binding")
+                raise _joining.unknown_key()
             return {"id_source": True}
         if method in {"message_controls", "messages", "message_status"}:
             try:
@@ -364,6 +374,13 @@ class Coordinator:
             if self._review_worker is None or session_ref is None:
                 raise ClientError("unauthorized", "Interactive worker approval is unavailable")
             return await self._review_worker(identity, session_ref, method, params)
+        folder = None
+        if method == "register_session" and "folder" in params:
+            # A hook reports a local folder. Never put it in the enrollment request.
+            params = dict(params)
+            folder = params.pop("folder")
+            if not is_string(folder, 4096) or not Path(folder).is_absolute():
+                raise ClientError("invalid_request", "Invalid registration folder")
         operation = OPERATIONS.get(method)
         if (
             operation is not None and "visible_to" in operation.optional
@@ -395,7 +412,7 @@ class Coordinator:
                 return await self.lifecycle.retire(session)
             await self.lifecycle.sync_retirement(session)
             raise self.bindings.retired_error()
-        session = await self.bindings.resolve(identity, install, session_ref)
+        session = await self.bindings.resolve(identity, install, session_ref, folder=folder)
         if method == "retire_identity":
             return await self.lifecycle.retire(session)
 
@@ -780,7 +797,7 @@ class Coordinator:
             raise ClientError("invalid_request", "Owner requests cannot select a chat session")
         if not is_owner and session_ref is None:
             if not self.bindings.knows_key(key):
-                raise ClientError("unauthorized", "Unknown local binding")
+                raise _joining.unknown_key()
             if method == "message_controls" and not params:
                 return {"methods": []}
             raise ClientError("not_found", "No matching local message.")
@@ -942,6 +959,14 @@ class Coordinator:
     def _console_id(self, identity):
         return self.bindings.console_id(identity)
 
+    def _console_identity(self, session_id: str) -> tuple[str, str] | None:
+        """The identity behind a Console session ID, among the sessions this Client knows."""
+        known = {*self._sessions, *self.bindings.retired, *self.bindings.pending_retirements}
+        known.update(
+            (row["harness_instance_id"], row["session_key"]) for row in self._notices.sessions()
+        )
+        return next((identity for identity in known if self._console_id(identity) == session_id), None)
+
     def console_retired_sessions(self) -> list[dict]:
         return self.lifecycle.console_retired_sessions() if self.secure_private else []
 
@@ -985,6 +1010,29 @@ class Coordinator:
                 result = await self._session_action(identity, room_id, membership_id)
                 return {"state": "ready", **result}
         raise ClientError("not_found", "Unknown or unapproved session")
+
+    async def console_remove_session(self, session_id: str) -> dict:
+        """The owner's rejection of one chat: what `teamup-client sessions reject` decides.
+
+        Only this decision: the Console cannot approve a session (joining.md).
+        """
+        identity = self._console_identity(session_id)
+        if identity is None:
+            raise ClientError("not_found", "Unknown session")
+        return await self._owner("decide_session", {
+            "harness_instance_id": identity[0], "session_key": identity[1], "state": "rejected",
+        })
+
+    async def console_sessions_seen(self, session_ids: list[str]) -> dict:
+        """What the page showed in My sessions is marked as seen (joining.md).
+
+        An ID this Client doesn't know is skipped; a chat that joins later is not marked.
+        """
+        identities = [
+            identity for identity in map(self._console_identity, session_ids) if identity is not None
+        ]
+        self._notices.mark_admissions_seen(identities)
+        return {"state": "ready"}
 
     async def console_retired_history(
         self,

@@ -21,7 +21,7 @@
 | **会话** | 在 Codex、Claude Code、DSH 等工具里打开的一个聊天 | 想开多少个都可以，都走同一个客户端 |
 | **成员** | 会话在房间里使用的名字 | 每个会话一个，它加入的所有房间都用这同一个成员 |
 
-新开一个聊天只要两步：让 agent 注册，你批准。不需要新的客户端、新的配置，也不用重新登录。规则是每台物理设备只装一个客户端。不要再装第二个，即使应用目前还不会拦你。下文有[再开一个聊天](#再开一个聊天)。
+登录后，使用普通安装密钥的新聊天只需调用一次注册工具。不需要新的客户端、新的配置，也不用重新登录。规则是每台物理设备只装一个客户端。不要再装第二个，即使应用目前还不会拦你。下文有[再开一个聊天](#再开一个聊天)。
 
 ## 1. 准备工作（仅首次）
 
@@ -60,7 +60,7 @@
 
 ## 3. 创建本机配置文件 `client.json`
 
-**同一个账号、同一个本机 `teamup-client` 进程**下可以同时挂载**任意多个会话**，不同会话可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。通常的做法是给聊天能自己提供会话 ID 的工具配一个安装密钥：这类工具的每个聊天自己注册，你来批准。为每个会话单独生成静态绑定属于例外，见 3.2。
+**同一个账号、同一个本机 `teamup-client` 进程**下可以同时挂载**任意多个会话**，不同会话可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。通常的做法是给聊天能自己提供会话 ID 的工具配一个安装密钥：这类工具的每个聊天自行注册。为每个会话单独生成静态绑定属于例外，见 3.2。
 
 ### 3.1 通常的做法：每种工具一个安装密钥
 
@@ -72,7 +72,7 @@ python -m teamup_client.main init-install win-codex
 
 命令会输出一段 JSON，包含 `binding_key` 和 `harness_instance_id`。在 Windows 上它不会自己写配置文件：请先停掉 Client，把这段内容加进 `%LOCALAPPDATA%\TeamUp\client.json` 的 `installs` 数组（文件里还没有这个数组就新建一个），配置文件保持仅自己可访问，并且只要还在用这个安装下的会话，就保留这个条目。然后按 [5.1 节](#51-codex-desktop) 把该工具的 MCP 配置指向本机 `teamup-mcp.exe`，参数用 `--identity-source codex`，`TEAMUP_BINDING_KEY` 填这个密钥。
 
-之后这类工具的每个聊天都会自己注册：agent 调用 `teamup_register`，你批准待批准的会话，agent 再调用一次 `teamup_register`。参见[再开一个聊天](#再开一个聊天)。
+让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
 
 使用 DSH Desktop 时，请把上面的 `init-install win-codex` 换成 `init-install win-dsh`，再按 [5.3 节](#53-deepseek-harness-desktopdsh)的说明把安装密钥填入 TeamUp 当前的 DSH 插件配置。Antigravity Desktop 需要使用 [5.2 节](#52-antigravity-desktop)里的专用启动方式。
 
@@ -158,7 +158,7 @@ npm start
 
 默认配置目录为 `%LOCALAPPDATA%/TeamUp`，支持根目录和每个直接子目录里的 `client.json`。每个 Client 应使用独立的 IPC socket。窗口会重新发现新增配置，并在下一次成功刷新时显示新批准的会话。刷新间隔为五秒，切回窗口也会触发刷新。
 
-连接同一服务端的会话显示在同一个窗口中，身份和权限各自保留。新增配置后仍需通过该 Client 的正常流程登录、批准并注册会话。WSL 中的会话不会自动成为原生 Windows 会话。
+连接同一服务端的会话显示在同一个窗口中，身份和权限各自保留。新增配置后仍需通过该 Client 的正常流程登录并注册会话。WSL 中的会话不会自动成为原生 Windows 会话。
 
 ---
 
@@ -167,15 +167,13 @@ npm start
 第二个聊天和第一个共用同一个客户端、同一份 `client.json` 和同一次登录。不需要再装一个客户端，也不用重新登录。
 
 1. 在同一个工具里新开一个聊天，TeamUp 的 MCP 配置沿用第一个聊天的那一条。用通常的做法（[3.1](#31-通常的做法每种工具一个安装密钥)）时，工具会带上这个新聊天自己的会话 ID。
-2. 让 agent 调用 `teamup_register`。第一次调用会停在 `session_pending`，并给出要批准的会话。
-3. 列出所有会话，批准新的那个，也就是状态为 `pending` 的那个：
+2. 让智能体调用一次 `teamup_register`。登录后，使用普通安装密钥的聊天会自动加入，并获得自己的成员身份。
 
-   ```powershell
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" approve win-codex "<SESSION_ID>"
-   ```
+即使设置了 `auto_approve: false`，新聊天也会自动加入。启用注册钩子后，指定文件夹中的聊天会在启动时注册。
 
-4. 让 agent 再调用一次 `teamup_register`。这个新聊天就有了自己的成员。
+**Workspace** 的 **My sessions** 列出所有已加入的聊天。对于自己加入的聊天，会显示它是自己加入的以及加入时间、所属应用、注册后的成员名称和职责，以及所在文件夹；文件夹未知时会显示文件夹未知。上次打开列表之后加入的聊天排在最前面并标记 **New**，数量显示在菜单的 **Workspace** 旁边。打开列表后数字清零。
+
+如需移除某个聊天，请在该行选择 **Remove** 并回答确认问题，或用实际配置路径和 `teamup-client sessions --config PATH` 列表中的两个标识替换占位符，运行 `teamup-client sessions --config PATH reject HARNESS_INSTANCE_ID SESSION_ID`。该聊天的访问立即结束，它的成员会被释放，仍归本账号所有。被移除的聊天不会自行回来，只有运行 `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID` 才能恢复。同一个应用新开的聊天照常加入。
 
 每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
 
@@ -199,7 +197,7 @@ npm start
    TEAMUP_BINDING_KEY = "<win-codex 对应的 binding_key>"
    ```
 3. 重启 Codex 或重载 MCP，在对话中调用 `teamup_register` 完成成员登记。
-   通常的做法请用 [3.1](#31-通常的做法每种工具一个安装密钥) 生成的安装密钥；只有选了静态绑定，才用 [3.2](#32-静态绑定为每个会话生成独立凭证) 的密钥。聊天的第一次 `teamup_register` 会停在 `session_pending`，直到你批准这个会话（[再开一个聊天](#再开一个聊天)）。
+   通常的做法请用 [3.1](#31-通常的做法每种工具一个安装密钥) 生成的安装密钥；只有选了静态绑定，才用 [3.2](#32-静态绑定为每个会话生成独立凭证) 的密钥。让新聊天调用一次 `teamup_register` 即可（[再开一个聊天](#再开一个聊天)）。
 
 ---
 

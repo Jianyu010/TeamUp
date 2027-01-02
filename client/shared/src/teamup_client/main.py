@@ -89,11 +89,12 @@ def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
     dsh_connect=None, dsh_state_reader=None, workers=None, read_worker_history=None,
+    console_mode=False,
 ):
     if workers is not None:
         drivers = {**drivers, "managed-worker": workers}
     bindings = BindingManager(
-        config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
+        config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console, console_mode=console_mode,
         dsh_connect=dsh_connect,
         dsh_state_reader=dsh_state_reader,
         worker_history=read_worker_history,
@@ -168,7 +169,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, profile_path=None,
-    personal=None, worker_policy=None,
+    personal=None, worker_policy=None, console_mode=False,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(
@@ -217,7 +218,7 @@ async def _activate_client(
             ),
             workers=workers,
             read_worker_history=partial(worker_history, config.socket_path),
-            signed_in_console=signed_in_console,
+            signed_in_console=signed_in_console, console_mode=console_mode,
             open_console=open_console,
             transport_ready=transport_ready,
             dsh_connect=(
@@ -454,7 +455,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     return reader, updated.remember_scope
 
                 reader = None if needs_login else await _activate_client(
-                    activation, config, open_desktop, transport_ready=transport_ready,
+                    activation, config, open_desktop, transport_ready=transport_ready, console_mode=console,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
                     profile_path=path, personal=personal,
                     **({"worker_policy": worker_policy} if worker_policy else {}),

@@ -291,6 +291,53 @@ class Workspaces {
     });
   }
 
+  // What the page showed in My sessions (joining.md). The IDs are the page's own and belong
+  // to several Clients, so each Client is told only its own, under its own IDs. A Client
+  // that doesn't answer keeps nobody else from being marked.
+  async seen(request, target) {
+    let body;
+    try { body = await request.json(); } catch { return failure(400, 'invalid_request'); }
+    const shown = body && typeof body === 'object' && !Array.isArray(body) &&
+      Object.keys(body).length === 1 && Array.isArray(body.sessions) &&
+      body.sessions.every((id) => typeof id === 'string') ? body.sessions : null;
+    if (!shown) return failure(400, 'invalid_request');
+    const current = new Set((await this.profiles()).map(attachmentKey));
+    const byClient = new Map();
+    for (const id of shown) {
+      const route = this.routes.get(id);
+      if (!route || route.retired) continue;
+      const key = attachmentKey(route.profile);
+      if (!current.has(key)) continue;
+      if (!byClient.has(key)) byClient.set(key, {profile: route.profile, sessions: []});
+      byClient.get(key).sessions.push(route.local);
+    }
+    const local = new URL(target);
+    await Promise.allSettled([...byClient.values()].map(async ({profile, sessions}) => {
+      discard(await this.call(profile, new Request(local, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({sessions}), signal: request.signal,
+      }), local, null));
+    }));
+    return reply({state: 'ready'});
+  }
+
+  // Remove reaches the Client of that chat under its own ID (joining.md). The member that
+  // the page was shown is named; a chat without one is removed without naming a member.
+  // A chat that is gone from the list was removed already, and the Client answers that.
+  async remove(request, target, session, route, signal) {
+    const latest = await this.read(route.profile, '/api/workspace', signal);
+    const current = uniqueById(latest.sessions, route.local);
+    if (current && (current.member_id ?? null) !== route.member) {
+      // Not the chat the page was shown: it registered, or lost its member, since.
+      if (this.routes.get(session) === route) this.routes.delete(session);
+      return failure(409, 'membership_changed');
+    }
+    const local = new URL(target);
+    local.searchParams.set('session', route.local);
+    return bounded(this.call(route.profile, request, local, current ? route.member : null,
+      latest[inventoryAttachment]), signal, discard);
+  }
+
   async handle(request, target) {
     if (target.pathname === '/api/workspace' && request.method === 'GET') return reply(await this.workspace());
     // The owner union is sessionless and has no expected-actor guard.
@@ -307,6 +354,8 @@ class Workspaces {
     // The DM view has no composer, no conversation creation and no send.
     const dmRead = request.method === 'GET' && dmReads.has(target.pathname);
     if (dmReads.has(target.pathname) && !dmRead) return failure(404,'not_found');
+    // Seen has no session of its own: the body names the rows that the page showed.
+    if (target.pathname === '/api/sessions/seen') return this.seen(request, target);
     const scopedRequest = request.method === 'GET' ? new Request(request, {signal}) : request;
     const session = target.searchParams.get('session');
     if (invitationActions.has(target.pathname) &&
@@ -333,6 +382,7 @@ class Workspaces {
       return failure(404,'not_found');
     }
     if (route.retired && (request.method !== 'GET' || target.pathname !== '/api/retired')) return failure(404,'not_found');
+    if (target.pathname === '/api/sessions/remove') return this.remove(request, target, session, route, signal);
     const latest = await this.read(route.profile, '/api/workspace', signal);
     if (latest.expected_actor_supported !== true || typeof latest.room_history_epoch !== 'string' || !latest.room_history_epoch || typeof route.member !== 'string' || !route.member) {
       return failure(503,'unavailable');

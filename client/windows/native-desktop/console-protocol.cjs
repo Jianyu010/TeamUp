@@ -45,7 +45,7 @@ const reads = new Set([
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
 const actions = new Set([
   "/api/room-share-tokens", "/api/room-share-tokens/revoke", "/api/room-share-tokens/redeem",
-  "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
+  "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/sessions/remove", "/api/sessions/seen", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
   "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/accept", "/api/room-invitations/revoke",
   "/api/room-trusted-pool/proposals", "/api/room-lease", "/api/room-deputy", "/api/hidden-rooms",
 ]);

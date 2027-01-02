@@ -72,6 +72,7 @@ GATE_LABELS = {
     "3 · Windows UT": "gate/windows-ut-failed",
     "3 · Windows ST": "gate/windows-st-failed",
     "3 · Windows ST · Identity": "gate/windows-st-identity-failed",
+    "3 · Windows ST · Joining": "gate/windows-st-joining-failed",
     "3 · Windows ST · Console": "gate/windows-st-console-failed",
     "3 · Windows ST · 跨组件": "gate/windows-st-cross-failed",
     "3 · Windows Contract": "gate/windows-contract-failed",
