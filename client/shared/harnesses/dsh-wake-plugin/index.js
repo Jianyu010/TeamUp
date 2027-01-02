@@ -20,8 +20,12 @@ function validText(text) {
 }
 
 export function defaultStatePath(env = process.env) {
-  const base = env.DSH_HOME || join(homedir(), '.dsh');
-  return join(base, 'teamup-wake.state.json');
+  return join(defaultHome(env), 'teamup-wake.state.json');
+}
+
+/** DSH's profile folder: `DSH_HOME` if set, otherwise the usual place. */
+function defaultHome(env = process.env) {
+  return env.DSH_HOME || join(homedir(), '.dsh');
 }
 
 function sendJson(res, status, data) {
@@ -206,26 +210,37 @@ export async function startWakeBridge(
 
 export function apply(ctx, config = {}) {
   // Wake follows the agent, even if its tools are disabled or failed to start.
-  const connection = connectionOf(config);
-  const isLive = connection.state === 'none' ? undefined : id => ctx.get('agents')?.get(id)?.id === id;
+  // A connection in the row wins, and half a connection stays a mistake: only a row that names
+  // no connection at all looks for the connection file.
+  const row = connectionOf(config);
+  const file = row.state === 'none' ? connectionFile() : { state: 'not read' };
+  const complete = row.state === 'complete' || file.state === 'complete';
+  const isLive = row.state === 'none' && file.state === 'missing'
+    ? undefined : id => ctx.get('agents')?.get(id)?.id === id;
   if (config.perChat !== undefined) {
     ctx.logger?.warn?.('TeamUp: perChat no longer counts. Every chat gets its own TeamUp process when the row '
-      + 'carries the connection; remove perChat from the plugin row.');
+      + 'or the connection file carries the connection; remove perChat from the plugin row.');
   }
-  if (connection.state === 'complete') {
-    const mount = scope => installPerChat(scope, config);
+  if (complete) {
+    const mount = scope => installPerChat(scope, config, file.state === 'complete' ? file : null);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
-  } else if (connection.state === 'half') {
+  } else if (row.state === 'half') {
     // Said here, once, so that it does not depend on the tools scope arriving.
     ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has '
-      + (connection.missing === 'TEAMUP_SOCKET' ? 'TEAMUP_BINDING_KEY without TEAMUP_SOCKET' : 'TEAMUP_SOCKET without TEAMUP_BINDING_KEY') + '.');
+      + (row.missing === 'TEAMUP_SOCKET' ? 'TEAMUP_BINDING_KEY without TEAMUP_SOCKET' : 'TEAMUP_SOCKET without TEAMUP_BINDING_KEY') + '.');
+    const mount = scope => installGuardOnly(scope, config);
+    if (ctx.inject) ctx.inject(['tools'], mount);
+    else mount(ctx);
+  } else if (file.state === 'unusable') {
+    // Not a missing file: say what is wrong with it instead of waking as if there were none.
+    ctx.logger?.warn?.('TeamUp: no chat process starts: teamup-connection.json in DSH\'s profile folder ' + file.reason + '.');
     const mount = scope => installGuardOnly(scope, config);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
   } else {
     ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has no connection '
-      + '(TEAMUP_PROFILE, or TEAMUP_SOCKET with TEAMUP_BINDING_KEY).'
+      + '(TEAMUP_PROFILE, or TEAMUP_SOCKET with TEAMUP_BINDING_KEY) and DSH\'s profile folder has no teamup-connection.json.'
       + (pinnedSharedEntry(ctx) ? ' A shared entry that pins a chat still answers every chat as that chat.' : ''));
   }
   let mounted = false;
@@ -306,6 +321,35 @@ function connectionOf(config) {
   return { state: 'none' };
 }
 
+/**
+ * The connection file that the setup command writes into DSH_HOME (docs/modules/joining.md,
+ * "Setting up DSH, and moving an old setup"): `socket_path` and `binding_key`. A file that cannot
+ * be read, or that is damaged or incomplete, is not a missing one. The two values reach the
+ * environment of the chat's own process and nothing else: never a log, an answer or a refusal.
+ */
+function connectionFile(env = process.env) {
+  let text;
+  try {
+    text = readFileSync(join(defaultHome(env), 'teamup-connection.json'), 'utf8');
+  } catch (error) {
+    return error?.code === 'ENOENT'
+      ? { state: 'missing' }
+      : { state: 'unusable', reason: 'cannot be read (' + (error?.code ?? 'unknown error') + ')' };
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { state: 'unusable', reason: 'is damaged (not valid JSON)' };
+  }
+  const named = (value) => typeof value === 'string' && value.trim().length > 0;
+  if (!named(data?.socket_path) || !named(data?.binding_key)) {
+    const missing = named(data?.socket_path) ? 'binding_key' : 'socket_path';
+    return { state: 'unusable', reason: 'is incomplete (' + missing + ' is missing)' };
+  }
+  return { state: 'complete', socket: data.socket_path, key: data.binding_key };
+}
+
 function guardMissing(ctx) {
   const reason = typeof ctx.tools?.guard === 'function' ? 'failed to install' : 'is missing';
   ctx.logger?.warn?.('TeamUp: DSH ' + hostVersion(ctx) + ' global tools.guard ' + reason
@@ -352,7 +396,7 @@ async function stopTree(child, windows) {
 
 // The SDK handles MCP framing and requests. Own the spawn so that closing a
 // chat also stops descendants of its launcher, even during initialization.
-function transportFor(sdk, config, id, cleanup) {
+function transportFor(sdk, config, id, cleanup, file) {
   const input = new sdk.ReadBuffer();
   const env = {};
   for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR', 'LANG']) {
@@ -361,6 +405,11 @@ function transportFor(sdk, config, id, cleanup) {
   const settings = config.env ?? config;
   for (const key of ['TEAMUP_PROFILE', 'TEAMUP_SOCKET', 'TEAMUP_BINDING_KEY']) {
     if (settings[key]) env[key] = settings[key];
+  }
+  // Only a row without any connection gets here with a file, so nothing in the row is replaced.
+  if (file) {
+    env.TEAMUP_SOCKET = file.socket;
+    env.TEAMUP_BINDING_KEY = file.key;
   }
   env.TEAMUP_DSH_SESSION = id;
   const windows = process.platform === 'win32';
@@ -414,7 +463,7 @@ function bounded(work, signal) {
   return Promise.race([work, cancelled]).finally(() => signal.removeEventListener('abort', abort));
 }
 
-function chatProcess(ctx, config, limits, id, cleanup) {
+function chatProcess(ctx, config, limits, id, cleanup, file) {
   let client;
   let transport;
   let starting;
@@ -434,7 +483,7 @@ function chatProcess(ctx, config, limits, id, cleanup) {
       const connection = new sdk.Client({ name: 'teamup-dsh-wake', version: '0.1.4' }, {
         capabilities: {}, versionNegotiation: { mode: 'auto' },
       });
-      const wire = transportFor(sdk, config, id, cleanup);
+      const wire = transportFor(sdk, config, id, cleanup, file);
       transport = wire;
       connection.onclose = () => {
         if (transport === wire) client = transport = undefined;
@@ -531,7 +580,7 @@ function hostVersion(ctx) {
   return ctx.dshVersion ?? ctx.version ?? process.env.DSH_VERSION ?? 'version unavailable';
 }
 
-function installPerChat(ctx, config) {
+function installPerChat(ctx, config, file) {
   const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
   const entries = new Map();
   const failed = new Set();
@@ -608,7 +657,7 @@ function installPerChat(ctx, config) {
     const header = agent.session?.header;
     const child = header?.parentSession || header?.isSeeded || ['subagent', 'fork'].includes(header?.origin);
     if (config.childAgentTools !== true && child) return;
-    const chat = chatProcess(ctx, config, limits, agent.id, cleanup);
+    const chat = chatProcess(ctx, config, limits, agent.id, cleanup, file);
     const entry = { agent, chat, definitions: new Map() };
     entries.set(agent.id, entry);
     failed.delete(agent.id);

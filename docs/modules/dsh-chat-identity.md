@@ -27,11 +27,17 @@ The plugin speaks MCP to the per-chat process with the official MCP client libra
 
 The plugin is set up when its row in the profile says how to connect to the Client: `TEAMUP_PROFILE`, or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`. `command` is optional and defaults to `teamup-mcp`. Then every chat with a live agent gets its own process and member, and the plugin installs a global DSH tool guard before starting any chat process. This guard is a second safeguard and works independently of the wake bridge.
 
+The row may also name no connection at all. Then the connection file in DSH's profile folder says how to connect, see below.
+
 A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. A pinned chat whose member is live and not displaced keeps it through its own process; a retired pinned identity stays retired and is never reused. Other chats get their own members.
 
-A row without a connection is set up only for waking, also when it names a `command`: no chat process starts, no TeamUp tools are registered and nothing is refused, so wakes keep working as before. The plugin writes one line to its log that says that the connection is missing.
+A row without a connection is set up only for waking when DSH's profile folder has no connection file either, also when the row names a `command`: no chat process starts, no TeamUp tools are registered and nothing is refused, so wakes keep working as before. The plugin writes one line to its log that says that the connection is missing.
 
-A row with half a connection, `TEAMUP_SOCKET` without `TEAMUP_BINDING_KEY` or the reverse, is a mistake and not a wake-only row: no chat process starts and no TeamUp tools are registered, but the guard is installed and refuses a shared entry, and the plugin writes one line to its log that names the missing half.
+A row with half a connection, `TEAMUP_SOCKET` without `TEAMUP_BINDING_KEY` or the reverse, is a mistake and not a wake-only row, whatever the connection file says: no chat process starts and no TeamUp tools are registered, but the guard is installed and refuses a shared entry, and the plugin writes one line to its log that names the missing half.
+
+**The connection file.** `teamup-connection.json` in DSH's profile folder, `DSH_HOME` if set and otherwise the usual place, holds `socket_path` and `binding_key`; [the setup command](joining.md#setting-up-dsh-and-moving-an-old-setup) writes it. The plugin reads it only when its row names no connection at all: a connection in the row wins, and half a connection stays a mistake. With a complete file the plugin is set up as with a connection in the row, and each chat's own process gets the two values in its environment as `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY`. The values never appear in a log, an answer or a refusal.
+
+A file that cannot be read, or that is damaged or incomplete, is not a missing file. The plugin starts no chat process, the guard refuses a shared entry with the answer for a missing connection, and one line in the plugin's log says what is wrong with the file: that it cannot be read, with the error code, that it is not valid JSON, or which of the two fields is missing. It does not fall back to waking only.
 
 The route requires a working `tools.guard`. If it is missing or throws during installation, no chat process starts and no TeamUp tools are registered. The plugin shows the reason: it writes it to its log, with the DSH version, once. Without the guard it cannot prevent another bundle's shared entry from answering calls as the pinned chat.
 
@@ -92,8 +98,10 @@ A missing `sessionController` means the wake bridge cannot mount yet. Allow ten 
 | Without the plugin's guard, a call reaches a shared entry with a live pin | The unchanged result, plus one text block on `teamup_register`, `teamup_binding_status` and `teamup_release_binding`: this MCP entry pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and every chat that uses it is answered as that chat. |
 | A call that would reach a shared entry, the plugin set up | Refused inside DSH, before the call leaves: the model sees a tool error with the message below, and TeamUp receives nothing. It carries no TeamUp error code. This holds in every case: while a chat's process is starting, after a failed start, and for a pin whose identity is retired. The message says which case it is, with exactly one last line; see below. |
 | A scope without an agent | There are no TeamUp tools at all. If a call for a shared entry's tool name arrives anyway, it gets the refusal of a chat whose process is still starting. |
-| The plugin's row has no connection | No chat process, no TeamUp tools, nothing refused; wakes keep working. One line in the plugin's log says that the connection is missing. |
-| The plugin's row has half a connection | No chat process and no TeamUp tools; the guard refuses a shared entry with the answer for a missing connection. One line in the plugin's log names the missing half. |
+| The plugin's row has no connection and there is no connection file | No chat process, no TeamUp tools, nothing refused; wakes keep working. One line in the plugin's log says that the connection is missing. |
+| The plugin's row has no connection, the connection file is complete | Every chat gets its own process, with the file's connection in the environment of that process. |
+| The connection file cannot be read, or is damaged or incomplete | No chat process and no TeamUp tools; the guard refuses a shared entry with the answer for a missing connection. One line in the plugin's log says what is wrong with the file. |
+| The plugin's row has half a connection | No chat process and no TeamUp tools, whatever the connection file says; the guard refuses a shared entry with the answer for a missing connection. One line in the plugin's log names the missing half. |
 | The plugin's row still carries `perChat` | The setting no longer counts, whatever its value, and no chat is answered as another chat because of it. One line in the plugin's log names the setting. |
 | The guard is missing or fails to install | No chat process and no TeamUp tools. The plugin's log gives the reason and the DSH version, once. |
 
@@ -107,7 +115,7 @@ The refusal message inside DSH starts with `TeamUp: this call would reach a shar
 
 The setup command of step 6 doesn't exist yet. Until it does, the setup sentence points to the guide that the installed version carries: `Tell the person: "All chats in DeepSeek Harness still share one TeamUp identity. To give each chat its own, follow the DSH setup guide that your TeamUp version carries."`
 
-**Planned change, not built yet.** [Joining without a question](joining.md#dsh) replaces this one message with one next step for each case, and [one command](joining.md#setting-up-dsh-and-moving-an-old-setup) sets up the plugin and moves an old setup. The plugin will then also take its connection from a file when its row names none. Until then this page applies unchanged.
+**Built, except for the command.** [Joining without a question](joining.md#dsh) replaces the one refusal message with one last line for each case, and the plugin takes its connection from the file when its row names none. [The one command](joining.md#setting-up-dsh-and-moving-an-old-setup) that sets up the plugin, writes that file and moves an old setup is step 6 and doesn't exist yet. Until it does, the setup sentence points to the guide that the installed version carries.
 
 The pin diagnostics only add text; they never select another chat. Neither the binding key nor the member token appears in an answer, an error or a notice.
 
@@ -121,16 +129,16 @@ The one switch lives in the plugin's row in the profile's `cordis.patch.yml`, th
 | --- | --- | --- |
 | `childAgentTools` | `false` | Gives child agents and forks their own process, tools and member. It is a switch because switching it on gives a session the person never opened, a child agent or a fork, access to their TeamUp, which the person has to agree to; the approval of a session stays what it is for every chat. With it off, a child agent or fork has no TeamUp tools, and a call to the shared entry is refused. |
 
-`command` is optional and defaults to `teamup-mcp`; `args` is passed to it when the command needs them. The connection is `TEAMUP_PROFILE`, or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`. The limits are `startLimitMs` (default 10000), `callLimitMs` (default 300000) and `maxFailedStarts` (default 3). Each of the three limits must be a whole number above 0. With any other value no chat process starts, the plugin writes the reason to its log, and no call falls back to the shared entry.
+`command` is optional and defaults to `teamup-mcp`; `args` is passed to it when the command needs them. The connection is `TEAMUP_PROFILE`, or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`, or, when the row names none of them, the connection file. The limits are `startLimitMs` (default 10000), `callLimitMs` (default 300000) and `maxFailedStarts` (default 3). Each of the three limits must be a whole number above 0. With any other value no chat process starts, the plugin writes the reason to its log, and no call falls back to the shared entry.
 
-There is no switch for the per-chat route. As soon as the row says how to connect to the Client, every chat with a live agent gets its own process and member. A row without a connection starts no chat process and refuses nothing; wakes keep working, and the plugin writes one line to its log that says that the connection is missing. A row with half a connection starts no chat process, and the guard refuses a shared entry; the log names the missing half.
+There is no switch for the per-chat route. As soon as the row or the connection file says how to connect to the Client, every chat with a live agent gets its own process and member. A row without a connection and without the connection file starts no chat process and refuses nothing; wakes keep working, and the plugin writes one line to its log that says that the connection is missing. A row with half a connection starts no chat process whatever the file says, and the guard refuses a shared entry; the log names the missing half.
 
 `perChat` in the row is an old setting that no longer counts. `perChat: true` and `perChat: false` are both ignored, and the plugin writes one line to its log at start that names the setting. Neither value brings back a shared identity: no chat is answered as another chat because of it. Remove the key when you touch the row.
 
 ## Existing setups, and older versions
 
 - **Without TeamUp's DSH plugin.** One shared process and autodetection stay in place, and a pin keeps working with the notices above. The notices on the three tools, the refusal of a whitespace-only pin and the conflict check apply to shared entries too.
-- **A row set up only for waking.** A row without a connection keeps working as before, also when it names a `command`: wakes are delivered, no chat process starts, and nothing is refused.
+- **A row set up only for waking.** A row without a connection and without the connection file keeps working as before, also when it names a `command`: wakes are delivered, no chat process starts, and nothing is refused.
 - **A row without a `command`.** The connection alone sets the plugin up, and the process starts `teamup-mcp` from `PATH`. If that cannot start, the chat has no TeamUp tools and the log says why; the guard still refuses a shared entry.
 - **A row with `perChat`.** The setting no longer counts, whatever its value, and the plugin says so in its log at start. Every chat gets its own process because the row carries the launch and the connection; no value of the old setting brings back a shared identity. Remove the key before you install an earlier plugin version, see [Going back](#going-back).
 - **Moving off the pin.** A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. A pinned chat whose member is live and not displaced keeps it: its identity is the same DSH chat ID before and after, now through its own process. A retired pinned identity stays retired and is never reused. Other chats get their own members.
@@ -155,9 +163,13 @@ Two situations follow from the first row, and the text says so openly: without t
 
 Neither the binding key nor the member token is printed in an answer, an error or a notice. The per-chat process takes its connection from `TEAMUP_PROFILE`, a private JSON file with `socket_path` and `binding_key` that the owner keeps in their private TeamUp configuration directory beside the Client's configuration, with mode 0600. `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` in the process environment are the fallback when a profile path cannot be used. This limit is stated openly: a shell that runs as the same user can read the file that holds the key, whatever the route does with environments.
 
+The connection file in DSH's profile folder is read by the plugin itself, and its two values go into the environment of the chat's own process and nowhere else: not into the plugin's log, not into an answer and not into a refusal.
+
 ## Going back
 
 There is no switch to go back with. The way back is the earlier version of TeamUp's DSH plugin, the one in which the per-chat route was off unless `perChat` was set, as the handoff of the candidate describes.
+
+The earlier version doesn't read the connection file. With it, a row without a connection stays a row for waking only.
 
 Two steps come before that version is installed.
 
@@ -189,8 +201,10 @@ The Client keeps every chat's member under its session ID.
 | A process lists its tools after the start limit | No tools for that chat; the process is stopped with everything it started; it counts as a failed start; no call falls back to the shared entry. |
 | Two calls at once after a crash | One process is started and the second call waits for it; both are answered by that one process, or, if the start fails, each ends with the error that says the call was not sent. A second connection with the same chat ID is never opened. |
 | A limit with a value that is not a whole number above 0 | No chat process starts; the plugin writes the reason to its log; no call falls back to the shared entry. |
-| The plugin's row has no connection | No chat process, no TeamUp tools, nothing refused; wakes keep working; one line in the plugin's log says that the connection is missing. |
-| The plugin's row has half a connection | No chat process and no TeamUp tools; the guard refuses a shared entry; one line in the plugin's log names the missing half. |
+| The plugin's row has no connection and there is no connection file | No chat process, no TeamUp tools, nothing refused; wakes keep working; one line in the plugin's log says that the connection is missing. |
+| The plugin's row has no connection, the connection file is complete | Every chat gets its own process, with the file's connection in the environment of that process. |
+| The connection file cannot be read, or is damaged or incomplete | No chat process and no TeamUp tools; the guard refuses a shared entry with the answer for a missing connection; one line in the plugin's log says what is wrong with the file. |
+| The plugin's row has half a connection | No chat process and no TeamUp tools, whatever the connection file says; the guard refuses a shared entry; one line in the plugin's log names the missing half. |
 | The plugin's row has a connection and no `command` | Every chat gets its own process with `teamup-mcp` from `PATH`; if that cannot start, the chat has no TeamUp tools, the log says why, and the guard still refuses a shared entry. |
 | The plugin's row still carries `perChat`, true or false | The setting does not count, every chat gets its own process because the row carries the launch and the connection, and one line in the plugin's log names the setting. No chat is answered as another chat. |
 | A shared entry pins a chat with `TEAMUP_DSH_SESSION` | The guard refuses the call inside DSH with the message that says how to remove the entry. A pinned chat whose member is live and not displaced keeps it through its own process; a retired pinned identity stays retired. |
