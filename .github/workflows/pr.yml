@@ -892,6 +892,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
+          # pytest makes these --ignore-glob paths absolute from the repository root before matching.
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server.jsonl \
             --ignore-glob='tests/server/src/teamup_server/test_member_*' \
