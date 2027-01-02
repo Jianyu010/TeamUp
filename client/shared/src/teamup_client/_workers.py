@@ -21,7 +21,8 @@ from ._worker_sharing import Sharing
 from .ipc import ClientError, call, require_worker_account
 
 _FAILURES = (ClientError, LocalError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError)
-# A failed read or write of the Client's own journal or files is no answer and no refusal.
+# A failed read or write of the Client's own journal, or an I/O error that keeps the turn's own
+# process from starting, is no answer and no refusal.
 _LOCAL_ERRORS = (sqlite3.Error, OSError)
 
 # How long a mention may wait for its worker, and how long the first restore call of a start
@@ -664,8 +665,8 @@ class Supervisor:
                     # A Server that does not answer must not hold up another worker.
                     temporary = temporary or exc
                     continue
-                if isinstance(exc, _LOCAL_ERRORS):
-                    # A failed local read is no refusal: the journal keeps the launch as it is,
+                if isinstance(exc, sqlite3.Error):
+                    # A failed read of the journal is no refusal: it keeps the launch as it is,
                     # and this pass is repeated, as for a Server that does not answer.
                     temporary = temporary or exc
                     continue
@@ -1155,8 +1156,8 @@ class Supervisor:
                 if not worker.admitted:
                     return
         except _FAILURES as exc:
-            if queued and not worker.recorded and isinstance(exc, _LOCAL_ERRORS):
-                # A failed local read or write is no refusal: the journal still holds the launch
+            if queued and not worker.recorded and isinstance(exc, sqlite3.Error):
+                # A failed read or write of the journal is no refusal: it still holds the launch
                 # as queued, and a new Client resumes it.
                 if self.active.get(worker.session) is worker:
                     self.active.pop(worker.session)
@@ -1590,6 +1591,7 @@ class Supervisor:
                 # A failed local read is no refusal: a queued first turn waits and is tried again.
                 if event is not None or worker.recorded:
                     raise
+                self.policy.check()  # A policy that cannot be read is a withdrawn permission.
                 _log("launch_waiting", worker.number, exc)
             else:
                 try:
@@ -1598,6 +1600,7 @@ class Supervisor:
                     # The same for the turn's own start, as long as nothing was recorded for it.
                     if event is not None or worker.recorded:
                         raise
+                    self.policy.check()  # A policy that cannot be read is a withdrawn permission.
                     _log("launch_waiting", worker.number, exc)
             connected = await self._confirmed(worker)
             # Before the first grant answers, missing permission can be the reason to retry.
@@ -1607,6 +1610,7 @@ class Supervisor:
             except _LOCAL_ERRORS as exc:
                 if event is not None or worker.recorded:
                     raise
+                self.policy.check()  # A policy that cannot be read is a withdrawn permission.
                 _log("launch_waiting", worker.number, exc)
             await asyncio.sleep(min(2, MENTION_WAIT_SECONDS - waited))
             if connected:

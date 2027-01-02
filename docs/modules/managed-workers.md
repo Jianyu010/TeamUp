@@ -1559,18 +1559,20 @@ authorized invitation path after a confirmed `forbidden` on room join.
 Its reason goes only to stderr.
 Silence cannot trigger an invitation.
 
-**A local read or write error is no refusal.** While the launch is `queued`, an
-I/O or database error of the Client's own journal or files, such as a locked,
-closed or unreadable database, leaves it `queued`: no turn starts, nothing is
-recorded as `blocked` and nobody is told. The Client tries the turn again
-under the same checks and the same 30-minute clock, as when the Server is
-away. A retry does not reset the clock, and time behind another turn doesn't
-count. Other workers continue. A new Client resumes the same queued launch
-under the restart rule above, and the worker starts once the journal can be
-read again. If the journal cannot be written when the limit ends, the launch
-stays `queued` and a new Client resumes it. From the commit named in *When
-retries stop* onward nothing changes: the turn can never start again, and a
-failed save or a broken "go" pipe follows the launch failure rules.
+**A local read or write error is no refusal.** While the launch is `queued`, a
+database error of the Client's own journal, such as a locked, closed or
+unreadable database, or an I/O error that keeps the turn's own process from
+starting, leaves it `queued`: no turn starts, nothing is recorded as `blocked`
+and nobody is told. The Client tries the turn again under the same checks and
+the same 30-minute clock, as when the Server is away. A retry does not reset
+the clock, and time behind another turn doesn't count. Other workers continue.
+A new Client resumes the same queued launch under the restart rule above, and
+the worker starts once the journal can be read again. If the journal cannot be
+written when the limit ends, the launch stays `queued` and a new Client resumes
+it. A policy that cannot be read or has changed ends the launch at once, as
+before. From the commit named in *When retries stop* onward nothing changes:
+the turn can never start again, and a failed save or a broken "go" pipe follows
+the launch failure rules.
 
 At the limit a worker is admitted only if every one of these calls has been
 answered: it has a member identity, belongs to the room, has acknowledged
