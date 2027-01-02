@@ -1554,6 +1554,8 @@ class BindingManager:
                 and self._start_session is not None
             ):
                 self._start_session(session)
+            # A register or enroll writes the DSH path again, as the contract says.
+            self._refresh_session_dsh_state(session)
             session.registered.set()
             return {k: v for k, v in profile.items() if k not in BINDING_FIELDS}
 
@@ -1721,12 +1723,55 @@ class BindingManager:
         )
 
     def _refresh_dsh_state(self, kind) -> None:
-        """Re-read the DSH state configuration the connect writer owns."""
+        """Re-read the DSH state configuration the connect writer owns.
+
+        A path that cannot be saved never fails the call that asked for it:
+        the last known path stays, and the next connect or register tries again.
+        """
         if kind != "dsh" or self._dsh_connect is None:
             return
-        read, value = self._dsh_connect()
+        try:
+            read, value = self._dsh_connect()
+        except (ConfigError, OSError) as error:
+            logging.getLogger(__name__).warning(
+                "The DSH wake state path could not be saved (%s); the last known path "
+                "stays and the next connect or register tries again.",
+                type(error).__name__,
+            )
+            return
         if read:
             self._dsh_state = value
+
+    def claim_worker_leases(self, install_id: str) -> None:
+        """Replace loaded fallback leases and wake delivery for the whole installation."""
+        # The native kind was identified when the fallback was installed.
+        # Only its delivery route changes. Publish none if any deletion fails.
+        replacements = {
+            identity: Lease("managed-worker", identity[1])
+            for identity, lease in self.leases.items()
+            if identity[0] == install_id and self.managed_session(identity) and lease.kind != "managed-worker"
+        }
+        if replacements:
+            self._notices.delete_session_leases(replacements)
+            self.leases.update(replacements)
+        # Even a session the supervisor did not claim can now resume delivery.
+        for identity, session in self.sessions.items():
+            if identity[0] == install_id:
+                session.harness_changed.set()
+                session.reachability_changed.set()
+
+    def _refresh_session_dsh_state(self, session: Session) -> None:
+        """A connect or register with the same key: write the DSH path again,
+        and drop what the DSH app last refused for this chat."""
+        lease = self.leases.get(session.identity)
+        self._refresh_dsh_state(
+            lease.kind if lease is not None else getattr(session, "kind", None)
+        )
+        if lease is None:
+            return
+        forget = getattr(self._drivers.get(lease.kind), "forget_refusal", None)
+        if forget is not None:
+            forget(lease.address)
 
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)
@@ -1807,6 +1852,13 @@ class BindingManager:
         senders = self._notices.dm_wake_senders(session.scope)
         return _dm_wake_policy(senders) == "all" or sender.lower() in senders
 
+    def worker_actor(self, identity, member):
+        session = self.sessions.get(identity)
+        if session is None or session.member_id != member:
+            raise ClientError("not_found", "Worker binding unavailable")
+        binding = self.binding_snapshot(session)
+        return binding.server_profile, binding.account_id
+
     def wake_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
         session = self.sessions.get(identity)
         if (
@@ -1880,6 +1932,9 @@ class BindingManager:
         session = self.sessions.get(identity)
         if session is None or self.suspended(session):
             return None
+        # Delivery must see neither a standalone driver nor a final refusal
+        # while the worker journal is still deciding who owns this session.
+        pending = self._workers is not None and self._workers.ownership_pending(identity)
         return WakeTarget(
             identity=identity,
             member_id=session.member_id,
@@ -1887,10 +1942,10 @@ class BindingManager:
             scope=session.scope,
             revision=session.revision,
             binding_epoch=session.binding_epoch,
-            wake_connected=session.wake_connected
+            wake_connected=not pending and session.wake_connected
             and not session.unbound
             and session.displaced_info is None,
-            lease=self.leases.get(identity),
+            lease=None if pending else self.leases.get(identity),
             session_kind=session.kind,
         )
 
@@ -1954,7 +2009,24 @@ class BindingManager:
         if self.reachability(session) != before:
             session.reachability_changed.set()
 
-    def _base_reachability(self, session: Session) -> dict:
+    def _driver_usable(self, lease) -> tuple[bool, str | None]:
+        """Whether the lease's driver can wake it now, and why not.
+
+        A driver may publish ``unusable_reason(address)``, which reads its own
+        state and never the network. A driver without it is always usable.
+        """
+        if lease is None:
+            return False, None
+        driver = self._drivers.get(lease.kind)
+        if driver is None:
+            return False, None
+        reason = getattr(driver, "unusable_reason", None)
+        if reason is None:
+            return True, None
+        why = reason(lease.address)
+        return why is None, why
+
+    def _base_reachability(self, session: Session, driver_attached: bool | None = None) -> dict:
         if (
             not session.wake_connected
             or session.unbound
@@ -1962,6 +2034,8 @@ class BindingManager:
         ):
             return {"state": "disabled", "rooms": []}
         lease = self.leases.get(session.identity)
+        if driver_attached is None:
+            driver_attached, _ = self._driver_usable(lease)
         return reachability_report(
             permission=self._notices.wake(
                 *session.identity,
@@ -1969,16 +2043,18 @@ class BindingManager:
                 member_id=session.member_id,
             ),
             default_enabled=self._notices.console_wake_enabled(),
-            driver_attached=lease is not None
-            and self._drivers.get(lease.kind) is not None,
+            driver_attached=driver_attached,
             failing=self._failing(session),
             held=lease is not None and self._notices.dispatch_held(lease.dispatch_key),
         )
 
     def wake_readiness(self, session: Session) -> dict:
         """The heartbeat report plus the blocker an Agent can act on (mcp-client-v1.md#wake-readiness)."""
+        lease = self.leases.get(session.identity)
+        kind = lease.kind if lease is not None else getattr(session, "kind", None)
+        attached, unusable = self._driver_usable(lease)
         readiness = wake_readiness(
-            self._base_reachability(session),
+            self._base_reachability(session, attached),
             wake_connected=session.wake_connected,
             polling=self.polling(session),
             permission=self._notices.wake(
@@ -1987,8 +2063,6 @@ class BindingManager:
                 member_id=session.member_id,
             ),
         )
-        lease = self.leases.get(session.identity)
-        kind = lease.kind if lease is not None else getattr(session, "kind", None)
         dsh_state = self._dsh_state
         if self._dsh_state_reader is not None:
             try:
@@ -1997,7 +2071,7 @@ class BindingManager:
             except (ConfigError, OSError, ValueError):
                 dsh_state = self._dsh_state
         override = dsh_driver_blocker(
-            kind, self._drivers.get("dsh") is not None, dsh_state
+            kind, self._drivers.get("dsh") is not None, dsh_state, unusable=unusable
         )
         if override is not None and readiness["blocker"] == "no_driver":
             # A DSH binding without a usable path names the reason and the fix.
@@ -2679,6 +2753,8 @@ class BindingManager:
                     await self._sync_displacement(incumbent, sync_retirement)
             if await self._recover_bind(session, epoch) is None:
                 raise unavailable()
+            # A reconnect writes the DSH path again, as the contract says.
+            self._refresh_session_dsh_state(session)
             return {**result, "wake_readiness": self.wake_readiness(session)}
 
     async def set_wake_connected(

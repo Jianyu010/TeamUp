@@ -2635,10 +2635,13 @@ class NoticeStore:
             )
 
     def delete_session_lease(self, harness_instance_id, session_key):
+        self.delete_session_leases([(harness_instance_id, session_key)])
+
+    def delete_session_leases(self, identities):
         with self._db:
-            self._db.execute(
+            self._db.executemany(
                 "DELETE FROM session_leases WHERE harness_instance_id = ? AND session_key = ?",
-                (harness_instance_id, session_key),
+                identities,
             )
 
     def session_leases(self):

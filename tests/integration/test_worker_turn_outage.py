@@ -492,14 +492,27 @@ def test_a_finished_task_ends_a_waiting_first_turn_in_silence(lab, relay):
 
 
 def test_a_first_turn_that_may_have_started_is_never_resumed(lab, relay):
-    """Only the state that says it is waiting permits that."""
+    """Only the state that says it is waiting permits that. Nobody can know here whether the first answer
+    went out, so the lead hears once that the worker has ended (#1095), and a further start adds nothing.
+    """
     with client(lab, "client", impatient=True):
         dsh, task, reads = first_turn_waits(lab, relay)
     reads.on = False
     with journal(lab) as db:
         db.execute("UPDATE launches SET state='starting' WHERE task=?", (task["task_id"],))
     with client(lab, "again", impatient=True):
-        assert_nothing_more(lab, "again", dsh, [], 1)
+        wait_until(lambda: from_workers(lab))
+        everything = from_workers(lab)
+        message, = everything
+        assert message["client_message_id"] == f"ended-{task['task_id']}"
+        assert (message["sender_member_id"], message["mention_member_id"]) == (launched(lab, task)["member"], lab.leader)
+        assert message["text"] == (
+            f"TeamUp · the worker for task #{task['task_number']} ended when its Client stopped. If its answer isn't "
+            "above, it will not come. It can't answer further messages. Please create a new task.")
+        assert_nothing_more(lab, "again", dsh, everything, 1)
+        assert launched_state(lab, task) == "ended"
+    with client(lab, "once more", impatient=True):
+        assert_nothing_more(lab, "once more", dsh, everything, 1)
 
 
 # --- a mention that waited behind a turn -------------------------------------------------------

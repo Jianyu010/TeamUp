@@ -79,6 +79,15 @@ If TeamUp returns `wake_unsupported`, check that the binding identifies `dsh` an
 
 While the plugin is unavailable, use `teamup_notifications` and `teamup_mention_status` over the same MCP connection to check for mentions manually.
 
+## Check whether a chat can wake
+
+Ask the agent in that chat to call `teamup_binding_status` and read `wake_readiness`. The Client checks the state file and remembers refusals from wake attempts. Checking status sends nothing to DSH.
+
+- If the blocker is `driver_unavailable`, check the state file. A waiting mention can arrive as soon as the file is usable again. If an older app no longer advertises `tracked-queue-v1`, restore the newer plugin or restart TeamUp Client to select the older driver. If the path is wrong, reconnect the binding and restart the Client.
+- If the blocker is `no_driver` after DSH refused a connection, restart DSH Desktop. If DSH could not find the chat, reopen it in that app and reconnect or register the same chat again.
+
+Follow any `poll` instruction while waiting. Check the status again before sending another mention.
+
 ## Check that two chats are two members
 
 Open a second chat, register it the same way, and ask both agents for `teamup_binding_status`. Each answer shows its own `session.session_key` and a different `bound_member.member_id`. `teamup-client sessions --config PATH` lists one session per chat with `harness: dsh`. A mention for a chat's member wakes that chat.

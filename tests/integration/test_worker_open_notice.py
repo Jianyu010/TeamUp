@@ -278,9 +278,9 @@ def may_wake(lab, task, allowed):
 
 @pytest.mark.parametrize("lost", ["answer", "request"])
 def test_an_open_answer_stays_an_answer(lab, relay, lost):
-    """It has the same key as the notice would have. Nobody may put a notice in its place.
+    """It has the same key as the notice would have, and still goes out as the answer (#1003).
 
-    Whether it holds back later answers is the "Delivery limit" of the contract, and not decided here."""
+    Contract: docs/modules/managed-workers.md, "A finished answer is delivered"."""
     answer = LostMessage(relay, b"SECOND", lost)
     with client(lab, "before", impatient=True) as proc:
         dsh, task = ready_worker(lab)
@@ -293,13 +293,11 @@ def test_an_open_answer_stays_an_answer(lab, relay, lost):
     assert left["client_message_id"] == key and "SECOND" in left["text"]
     answer.on = False
     with client(lab, "after", impatient=True):
-        settled(lab, "after")
-        ask(lab, task, "later")
-        time.sleep(3)  # A retry comes after a second here.
-        assert ended(lab, task) == {}, "the answer became a notice"
-        assert [row["text"] for row in answers(lab, task)] == ([left["text"]] if lost == "answer" else [])
-        assert no_open_message(lab) or open_message(lab) == left, "the answer was changed"
-        assert turns(dsh) <= before + 2, "the answered turn ran again"
+        later = assert_next_mention_is_answered(lab, task, before + 1)
+        rows = answers(lab, task)
+        assert [row["client_message_id"] for row in rows] == [key, later]
+        assert rows[0]["text"] == left["text"] and ended(lab, task) == {}, "the answer was changed"
+        assert no_open_message(lab)
 
 
 # --- without a record, and the other two notices -------------------------------------------------

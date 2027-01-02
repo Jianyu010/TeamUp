@@ -222,6 +222,32 @@ class RoomStore:
             (scope.actor, kind, retry_key, scope.room_id, intent),
         )
 
+    def worker_answer(self, scope: CommandScope, retry_key: str, *, give_up: bool) -> str:
+        """Leave a receipt intact, or retain the key without the message body."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("""
+                SELECT operation_id, receipt IS NOT NULL, blocked, request IS NULL
+                FROM room_commands WHERE actor=? AND room_id=? AND kind='send_message'
+                  AND retry_key=? AND (rejection IS NULL OR request IS NOT NULL)
+            """, (scope.actor, scope.room_id, retry_key)).fetchone()
+            if row is None:
+                return "missing"
+            operation, confirmed, blocked, erased = row
+            if confirmed:
+                return "confirmed"
+            if blocked and erased:
+                return "closed"
+            if give_up:
+                self._db.execute("""
+                    UPDATE room_commands SET blocked=1, request=NULL, rejection=NULL,
+                        state=CASE WHEN attempts>0 AND rejection IS NULL THEN 'unknown' ELSE 'refused' END,
+                        attempts=attempts+(attempts>0 AND blocked=0),
+                        reason=COALESCE(reason, 'legacy_unclassified')
+                    WHERE operation_id=? AND receipt IS NULL
+                """, (operation,))
+            return "closed" if give_up else "pending"
+
     def pending_command(self, scope: CommandScope) -> StoredCommand | None:
         return self._get_command(
             "actor = ? AND room_id = ? AND blocked = 0 AND rejection IS NULL AND receipt IS NULL",

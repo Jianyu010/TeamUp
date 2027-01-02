@@ -481,6 +481,14 @@ class RoomCommands[ActiveBinding: Binding]:
             lock = self._queues[scope] = asyncio.Lock()
         return lock
 
+    async def worker_answer(self, profile, account, member, room, key, *, give_up=False):
+        """Inspect or retire one worker message, serialized with submission and reconnect."""
+        scope = CommandScope(profile, account, member, room)
+        event = wake_event_from_key(key)
+        retry_key = _fingerprint(["wake_event_id", event] if event else key)
+        async with self._queue_lock(scope):
+            return self._store.worker_answer(scope, retry_key, give_up=give_up)
+
     async def execute(self, binding: ActiveBinding, method: str, params: dict) -> dict | None:
         try:
             return await self._execute(binding, method, params)
