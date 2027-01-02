@@ -78,7 +78,7 @@ from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
-from ._workers import Supervisor, worker_history
+from ._workers import Supervisor, clean_answers, worker_history
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -257,6 +257,7 @@ async def _activate_client(
         await startup.enter_async_context(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
         )
+        deferred = await clean_answers(config.socket_path, room_commands, defer_locked=workers is not None)
         await startup.enter_async_context(coordinator.watching_inboxes())
         if workers is not None:
             bindings = coordinator.bindings
@@ -268,7 +269,10 @@ async def _activate_client(
                     return None
                 return room_commands.pending_message(binding, room)
 
-            await startup.enter_async_context(workers.running(bindings.wake_allowed, pending_message))
+            await startup.enter_async_context(workers.running(
+                bindings.wake_allowed, bindings.worker_actor, room_commands, pending_message,
+                claim_leases=bindings.claim_worker_leases, deferred=deferred,
+            ))
         runtime.push_async_exit(startup.pop_all())
         return reader
 
