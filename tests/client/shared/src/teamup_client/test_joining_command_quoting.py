@@ -6,7 +6,6 @@ is written for: sh on macOS and Linux, PowerShell on Windows.
 """
 
 import os
-import re
 import shlex
 import sys
 from pathlib import Path
@@ -42,9 +41,31 @@ def client_words():
 def read_back(command):
     """The words as the shell of the system reads them."""
     if os.name == "nt":
+        # PowerShell reads ‘ ’ ‚ ‛ as its single quote too. A quoted word ends at the first
+        # quote mark that is not doubled, and a doubled one reads back as one mark, so a mark
+        # the command failed to double ends the word early.
         words = []
-        for quoted, bare in re.findall(r"'((?:[^']|'')*)'|(\S+)", command):
-            words.append(quoted.replace("''", "'") if quoted or not bare else bare)
+        at = 0
+        while at < len(command):
+            if command[at].isspace():
+                at += 1
+            elif command[at] in "‘’‚‛'":
+                at, word = at + 1, ""
+                while True:
+                    if command[at] in "‘’‚‛'":
+                        if command[at + 1:at + 2] in tuple("‘’‚‛'"):
+                            word, at = word + command[at], at + 2
+                            continue
+                        at += 1
+                        break
+                    word, at = word + command[at], at + 1
+                words.append(word)
+            else:
+                end = at
+                while end < len(command) and not command[end].isspace():
+                    end += 1
+                words.append(command[at:end])
+                at = end
         return words[1:] if words[:1] == ["&"] else words
     return shlex.split(command)
 

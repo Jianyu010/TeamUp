@@ -289,31 +289,58 @@ def server_unreachable_on_register():
 def no_attempt_can_succeed():
     """The Client's own parts over a real upstream that can never open: a managed profile whose
     ``server_socket`` is too long. It runs in process because a running Client can't have that
-    profile: it exits at the start."""
+    profile: it exits at the start. Native Windows has no limit for a socket path, so there the
+    cause is the Server's identity: the Workspace was moved to a Server, and this address answers
+    as another one."""
+    return _no_attempt_can_succeed("identity" if sys.platform == "win32" else "socket")
+
+
+def _no_attempt_can_succeed(cause):
+    """The row's answer, produced for real with this cause."""
     with short_socket_dir() as root:
         port = available_port()
         dev = Developer(root, "alice", port)
         seed_accounts(private_data_dir(root) / "server.db", dev)
         config = json.loads(dev.config_path.read_text())
         config["installs"] = [install("ordinary")]
-        config["server_socket"] = str(root / ("x" * 140))
-        config["managed_ssh"] = {"host": "team", "remote_port": 1}
+        if cause == "identity":
+            config["workspace_scope"] = {
+                "address": f"http://127.0.0.1:{port}/", "state": "state", "rooms": "rooms",
+                "server": "server", "spellings": [],
+            }
+            config["expected_server"] = {
+                "server_id": secrets.token_hex(32), "owner_id": "owner", "confirmed": False,
+            }
+            config["previous_transport"] = {"server_url": f"http://127.0.0.1:{port}"}
+        else:
+            config["server_socket"] = str(root / ("x" * 140))
+            config["managed_ssh"] = {"host": "team", "remote_port": 1}
         dev.config_path.write_text(json.dumps(config))
         chat = str(uuid4())
-        with open_store(dev.socket_path) as notices:
-            async def exercise():
-                profile = read_config(dev.config_path)
-                async with connect(profile, transport_ready=lambda: False) as upstream:
-                    coordinator = build_coordinator(profile, upstream, notices, None, None, {})
-                    try:
-                        await coordinator.execute(config["installs"][0]["binding_key"], "register",
-                                                  dict(PROFILE), {"kind": "codex", "id": chat})
-                    except ClientError as error:
-                        return error.code, error.message
-                raise AssertionError("the call was not refused")
 
-            code, message = asyncio.run(exercise())
-        return code, message, Run(Desk(dev, None, port))
+        async def exercise():
+            profile = read_config(dev.config_path)
+            # The identity cause needs the address to answer; the socket one can never open.
+            async with connect(profile, transport_ready=(lambda: cause == "identity")) as upstream:
+                coordinator = build_coordinator(profile, upstream, notices, None, None, {})
+                try:
+                    await coordinator.execute(config["installs"][0]["binding_key"], "register",
+                                              dict(PROFILE), {"kind": "codex", "id": chat})
+                except ClientError as error:
+                    return error.code, error.message
+            raise AssertionError("the call was not refused")
+
+        with open_store(dev.socket_path) as notices:
+            if cause == "identity":
+                # The address has to answer, as another Server than the one the profile expects.
+                with process("teamup_server.main", "server/src",
+                             ["--db", private_data_dir(root) / "server.db", "--port", port],
+                             root / "server.log") as server:
+                    wait_for_start(lambda: tcp_is_ready(port), server)
+                    code, message = asyncio.run(exercise())
+            else:
+                code, message = asyncio.run(exercise())
+        return code, message, Run(Desk(dev, None, port), cause=cause)
 
 
 def unknown_key():
@@ -488,7 +515,10 @@ def command(prefix, suffix):
 def server_refusal():
     def check(line, run):
         assert line.startswith('Tell the person: "TeamUp can\'t reach its Server. '), line
-        assert "Restart the TeamUp Client after correcting the profile" in line, line
+        if run.values.get("cause") == "identity":
+            assert "another TeamUp Server" in line and "No sign-in data was sent" in line, line
+        else:
+            assert "Restart the TeamUp Client after correcting the profile" in line, line
         assert str(run.profile) not in line and str(run.desk.dev.socket_path) not in line, line
         for secret in run.secrets:
             assert secret not in line, "a key or a token is in the line"
