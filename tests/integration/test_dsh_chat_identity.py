@@ -17,6 +17,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from contextlib import asynccontextmanager, closing, contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
@@ -179,6 +180,29 @@ def has_notice(text, chat):
     return f"pins DSH chat {chat} with {PIN}" in text and "every chat" in text.lower()
 
 
+def member_tokens(path):
+    """The member tokens in a stopped Client's notices database.
+
+    A hard stop in the middle of a write leaves a rollback journal that the next program to open
+    the file has to roll back, and a read-only connection may not do that (#1152). A copy of the
+    database together with its journal is opened normally: the copy is recovered, and the stopped
+    Client's own files stay as they are.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        copy = os.path.join(directory, path.name)
+        shutil.copyfile(path, copy)
+        journal = path.with_name(path.name + "-journal")
+        if journal.exists():
+            shutil.copyfile(journal, copy + "-journal")
+        with closing(sqlite3.connect(copy)) as db:
+            tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            return {
+                token for table in tables
+                if "member_token" in {row[1] for row in db.execute(f"PRAGMA table_info('{table}')")}
+                for (token,) in db.execute(f"SELECT member_token FROM '{table}'") if token
+            }
+
+
 class World:
     """A Server, a sender with their own Client, and the Client of the DSH chats."""
 
@@ -281,13 +305,7 @@ class World:
 
     def assert_no_secret_was_printed(self):
         path = self.dsh.socket_path.with_name(f"{self.dsh.socket_path.name}.notices.sqlite3")
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
-            tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-            tokens = {
-                token for table in tables
-                if "member_token" in {row[1] for row in db.execute(f"PRAGMA table_info('{table}')")}
-                for (token,) in db.execute(f"SELECT member_token FROM '{table}'") if token
-            }
+        tokens = member_tokens(path)
         assert tokens, "This test found no member token to look for"
         logs = [(self.directory / "dsh.log").read_text("utf-8", "replace"), self.dsh.log.read_text("utf-8", "replace")]
         for text in (*self.printed, *logs):
