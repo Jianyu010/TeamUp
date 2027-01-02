@@ -61,7 +61,7 @@ from ._daemon import handle
 from ._delivery import DeliveryManager
 from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
-from ._ipc_operations import OWNER_OPERATIONS
+from ._ipc_operations import OWNER_OPERATIONS, valid_params
 from ._local import (
     EndpointInUse,
     LocalError,
@@ -687,6 +687,8 @@ async def _owner(args):
                 if not ordinary:
                     params["owner_decision"] = True
     try:
+        if method == "decide_session" and params["state"] == "approved" and params.get("owner_decision") is True:
+            return await _approve_own_session(socket_path, key, params)
         result = await call(socket_path, key, method, params)
     except ClientError as error:
         if method == "decide_session" and params["state"] == "approved" and error.code == "unavailable":
@@ -720,6 +722,22 @@ async def _worker_status(args):
                 "command: update it.",
             ) from None
         raise
+
+
+async def _approve_own_session(socket_path, key, params):
+    try:
+        return await call(socket_path, key, "decide_session", params)
+    except ClientError as error:
+        # An older Client refuses the extra field before writing. Never
+        # offer a second send for a malformed request or an uncertain outcome.
+        if error.code != "invalid_request" or not valid_params(OWNER_OPERATIONS["decide_session"], params):
+            raise
+    print("The running TeamUp Client is older and cannot record proof of an owner decision.", file=sys.stderr)
+    who = f"{params['harness_instance_id']} {params['session_key']}"
+    if not _can_prompt() or not _asks(f"Approve {who} without proof?"):
+        return {"approved": False}
+    ordinary = {name: value for name, value in params.items() if name != "owner_decision"}
+    return await call(socket_path, key, "decide_session", ordinary)
 
 
 ORIGIN_REFUSALS = {
