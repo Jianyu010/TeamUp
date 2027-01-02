@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -922,11 +922,12 @@ class NoticeStore:
             """,
             (server_url,),
         )
-        fields = tuple(column[0] for column in cursor.description)
-        return {
-            (row[0], row[1]): dict(zip(fields, row, strict=True))
-            for row in cursor
-        }
+        with closing(cursor):
+            fields = tuple(column[0] for column in cursor.description)
+            return {
+                (row[0], row[1]): dict(zip(fields, row, strict=True))
+                for row in cursor
+            }
 
     def record(self, scope, notice, preview="", *, epoch=1, deliver_dm=False, recovery=None, provisional=False):
         fields = {
@@ -1257,38 +1258,39 @@ class NoticeStore:
                 "arrivals": json.dumps(sorted(arrivals)),
             },
         )
-        rows = []
-        for event_id, room_id, dm_id, message_id, sender, kind, payload in cursor:
-            if payload is not None:
-                rows.append(json.loads(payload))
-            elif kind == "room_left":
-                rows.append({"event_id": event_id, "kind": kind, "room_id": room_id})
-            elif kind == "mention":
-                rows.append(
-                    {
-                        "event_id": event_id,
-                        "room_id": room_id,
-                        "message_id": message_id,
-                        "sender_member_id": sender,
-                    }
-                )
-            else:
-                rows.append(
-                    {
-                        "event_id": event_id,
-                        "kind": "dm",
-                        "dm_id": dm_id,
-                        "message_id": message_id,
-                        "sender_member_id": sender,
-                    }
-                )
-            if kind in ("mention", "dm"):
-                receipt = self._db.execute(
-                    "SELECT state FROM wake_reconciliation WHERE binding_scope = ? AND event_id = ?",
-                    (scope, event_id),
-                ).fetchone()
-                if receipt and receipt[0] == "undelivered":
-                    rows[-1]["undelivered"] = True
+        with closing(cursor):
+            rows = []
+            for event_id, room_id, dm_id, message_id, sender, kind, payload in cursor:
+                if payload is not None:
+                    rows.append(json.loads(payload))
+                elif kind == "room_left":
+                    rows.append({"event_id": event_id, "kind": kind, "room_id": room_id})
+                elif kind == "mention":
+                    rows.append(
+                        {
+                            "event_id": event_id,
+                            "room_id": room_id,
+                            "message_id": message_id,
+                            "sender_member_id": sender,
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "event_id": event_id,
+                            "kind": "dm",
+                            "dm_id": dm_id,
+                            "message_id": message_id,
+                            "sender_member_id": sender,
+                        }
+                    )
+                if kind in ("mention", "dm"):
+                    receipt = self._db.execute(
+                        "SELECT state FROM wake_reconciliation WHERE binding_scope = ? AND event_id = ?",
+                        (scope, event_id),
+                    ).fetchone()
+                    if receipt and receipt[0] == "undelivered":
+                        rows[-1]["undelivered"] = True
         return rows
 
     def mark_delivered(self, scope, event_ids, after=0):
@@ -1415,14 +1417,15 @@ class NoticeStore:
             """,
             {"scope": scope, "epoch": epoch, "limit": limit},
         )
-        notices = []
-        for event_id, room_id, message_id, sender, redeliver_count, dm_id in cursor:
-            notice = {"event_id": event_id, "message_id": message_id, "sender_member_id": sender}
-            if dm_id is None:
-                notice.update(room_id=room_id, redeliver_count=redeliver_count)
-            else:
-                notice.update(kind="dm", dm_id=dm_id)
-            notices.append(notice)
+        with closing(cursor):
+            notices = []
+            for event_id, room_id, message_id, sender, redeliver_count, dm_id in cursor:
+                notice = {"event_id": event_id, "message_id": message_id, "sender_member_id": sender}
+                if dm_id is None:
+                    notice.update(room_id=room_id, redeliver_count=redeliver_count)
+                else:
+                    notice.update(kind="dm", dm_id=dm_id)
+                notices.append(notice)
         return notices
 
     def batch_notices(self, scope, epoch, event_ids):
@@ -2236,8 +2239,9 @@ class NoticeStore:
             "FROM sessions WHERE state = 'rejected' AND server_release = 'pending' "
             "ORDER BY harness_instance_id, session_key"
         )
-        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
-        return [dict(zip(fields, row, strict=True)) for row in cursor]
+        with closing(cursor):
+            fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
+            return [dict(zip(fields, row, strict=True)) for row in cursor]
 
     def resolve_upgraded_releases(self, may_hold_binding):
         """Once after the upgrade: which sessions an older Client rejected owe a release."""
@@ -2245,8 +2249,9 @@ class NoticeStore:
             "SELECT harness_instance_id, session_key, member_token, state, harness "
             "FROM sessions WHERE server_release = 'upgrade'"
         )
-        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
-        rows = [dict(zip(fields, row, strict=True)) for row in cursor]
+        with closing(cursor):
+            fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
+            rows = [dict(zip(fields, row, strict=True)) for row in cursor]
         with self._db:
             for row in rows:
                 self._db.execute(
@@ -2304,8 +2309,9 @@ class NoticeStore:
             "SELECT harness_instance_id, session_key, member_token, state, harness "
             "FROM sessions ORDER BY harness_instance_id, session_key"
         )
-        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
-        return [dict(zip(fields, row, strict=True)) for row in cursor]
+        with closing(cursor):
+            fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
+            return [dict(zip(fields, row, strict=True)) for row in cursor]
 
     def codex_owner_release(self, owner: str, enabled: bool | None = None) -> bool:
         if enabled is not None:
