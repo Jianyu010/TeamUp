@@ -180,6 +180,9 @@ In the table, `{client}`, `{profile}`, `{installation}` and `{chat}` stand for t
 | A room was joined, but its Board isn't confirmed yet | `board_read_required`, `board_ack_required` | `Next step: call teamup_get_board for this room, then teamup_ack_board with its version.` |
 | The room to join can't be found | `not_found` on `teamup_join_room` | `Tell the person: "I can't find this room. It may be private. Please ask its leader to invite me."` |
 
+When the Client withholds a credential, `binding_unbound` explains that the credential belongs to another Server address and was never sent to this one, gives the move advice below, and ends with the registration line unless the binding is static, in which case it asks the owner to join this Server instead.
+If another credential holds the session's place, the Client gives the same advice before the release line: if only the Server address changed, the owner can run `teamup-client server-moved` with the Client stopped.
+
 Three cases keep their existing app-specific wording. The component that knows how the chat was identified gives the one applicable action. When `teamup-mcp` knows the launcher is pinned, it replaces the Client’s general retirement advice instead of appending another instruction. The general rows apply everywhere else, including a request to take over a different, retired member.
 
 | Case | Code | Answer |
