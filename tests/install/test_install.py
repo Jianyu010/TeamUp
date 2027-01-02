@@ -175,6 +175,7 @@ def test_stamped_source_build_preserves_version_in_sdist_and_wheel(
             ROOT / package_path / "harnesses", package / "harnesses",
             ignore=shutil.ignore_patterns("node_modules", "__pycache__"),
         )
+        shutil.copyfile(ROOT / package_path / "hatch_build.py", package / "hatch_build.py")
     shutil.copyfile(ROOT / package_path / "pyproject.toml", package / "pyproject.toml")
     shutil.copytree(ROOT / "scripts", source / "scripts")
     (source / "TEAMUP-VERSION").write_text("0.3.5.dev4\n", encoding="utf-8")
