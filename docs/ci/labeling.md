@@ -174,6 +174,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-failed` | `3 · Linux ST` |
 | `gate/linux-st-identity-failed` | `3 · Linux ST · Identity` |
 | `gate/linux-st-chats-failed` | `3 · Linux ST · Chats` |
+| `gate/linux-st-messages-joining-failed` | `3 · Linux ST · Messages and Joining` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
 | `gate/linux-st-workers-mentions-failed` | `3 · Linux ST · Workers · Mentions` |
 | `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
@@ -197,6 +198,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-st-identity-failed` | `3 · Windows ST · Identity` |
 | `gate/windows-st-chats-failed` | `3 · Windows ST · Chats` |
 | `gate/windows-st-joining-failed` | `3 · Windows ST · Joining` |
+| `gate/windows-st-next-step-failed` | `3 · Windows ST · Next Step` |
 | `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
@@ -272,6 +274,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-failed | E99695 | Linux system tests failed |
 | gate/linux-st-identity-failed | E99695 | Linux chat identity, wake and remote worker integration tests failed |
 | gate/linux-st-chats-failed | E99695 | Linux chat mark integration tests failed |
+| gate/linux-st-messages-joining-failed | E99695 | Linux messages and joining integration tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
 | gate/linux-st-workers-mentions-failed | E99695 | Linux worker early mention integration tests failed |
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
@@ -295,6 +298,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-st-identity-failed | E99695 | Windows identity system tests failed |
 | gate/windows-st-chats-failed | E99695 | Windows chat mark integration tests failed |
 | gate/windows-st-joining-failed | E99695 | Windows joining and worker integration tests failed |
+| gate/windows-st-next-step-failed | E99695 | Windows next step integration tests failed |
 | gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
