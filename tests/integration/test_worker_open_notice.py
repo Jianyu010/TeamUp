@@ -95,6 +95,7 @@ def open_message(lab):
 
 
 def no_open_message(lab):
+    """A message is in the room before its sender has stored the receipt, so wait for this."""
     with closing(sqlite3.connect(f"{lab.dev.socket_path}.rooms.sqlite3")) as db:
         return not db.execute("SELECT 1 FROM room_commands WHERE kind='send_message' "
                               "AND blocked=0 AND rejection IS NULL AND receipt IS NULL").fetchall()
@@ -162,7 +163,7 @@ def test_the_next_client_settles_the_open_notice_and_answers_the_next_mention(la
         later = assert_next_mention_is_answered(lab, task, before)
         assert [row["client_message_id"] for row in answers(lab, task)] == [key, later]
         assert ended(lab, task)[key]["text"] == the_end(task)
-        assert no_open_message(lab)
+        wait_until(lambda: no_open_message(lab))
         assert_redacted(lab, "after")
         everything = from_workers(lab)
     tried = notice.count
@@ -239,7 +240,8 @@ def test_a_notice_stays_refused_when_the_same_policy_comes_back(lab, relay, limi
         later = assert_next_mention_is_answered(lab, task, before)
         keys = [key, later] if lost == "answer" else [later]
         assert [row["client_message_id"] for row in answers(lab, task)] == keys, "a refused message went out later"
-        assert notice.count == tried and no_open_message(lab)
+        wait_until(lambda: no_open_message(lab))
+        assert notice.count == tried
 
 
 @pytest.mark.parametrize("unread", ["no answer", "incomplete"])
@@ -262,7 +264,8 @@ def test_an_open_notice_outlasts_a_check_that_cannot_be_read(lab, relay, limits,
         wait_until(lambda: key in sent(lab, task), 30)
         later = assert_next_mention_is_answered(lab, task, before)
         assert [row["client_message_id"] for row in answers(lab, task)] == [key, later]
-        assert notice.count == tried + 1 and no_open_message(lab)
+        wait_until(lambda: no_open_message(lab))
+        assert notice.count == tried + 1
 
 
 def may_wake(lab, task, allowed):
@@ -297,7 +300,7 @@ def test_an_open_answer_stays_an_answer(lab, relay, lost):
         rows = answers(lab, task)
         assert [row["client_message_id"] for row in rows] == [key, later]
         assert rows[0]["text"] == left["text"] and ended(lab, task) == {}, "the answer was changed"
-        assert no_open_message(lab)
+        wait_until(lambda: no_open_message(lab))
 
 
 # --- without a record, and the other two notices -------------------------------------------------
@@ -320,7 +323,8 @@ def test_an_open_notice_about_a_mention_that_was_never_taken(lab, reads, relay, 
     with client(lab, "after", impatient=True):
         later = assert_next_mention_is_answered(lab, task, before)
         assert [row["client_message_id"] for row in answers(lab, task)] == [key, later]
-        assert list(ended(lab, task)) == [key] and no_open_message(lab)
+        wait_until(lambda: no_open_message(lab))
+        assert list(ended(lab, task)) == [key]
 
 
 def test_an_open_notice_from_a_worker_the_client_gave_up(lab, relay):
@@ -342,7 +346,8 @@ def test_an_open_notice_from_a_worker_the_client_gave_up(lab, relay):
     with client(lab, "after", impatient=True):
         later, = ask(lab, task, "later")
         wait_until(lambda: key_of(lab, later) in sent(lab, task), 30)
-        assert list(ended(lab, task)) == [key, key_of(lab, later)] and no_open_message(lab)
+        wait_until(lambda: no_open_message(lab))
+        assert list(ended(lab, task)) == [key, key_of(lab, later)]
         assert len(answers(lab, task)) == 2 and turns(dsh) == before
 
 

@@ -347,6 +347,8 @@ def test_the_lead_is_told_once_when_the_answer_is_given_up(lab, relay, why):  # 
             make_older(lab, "FIRST", WEEK)
         assert_given_up_once(lab, relay, task, f"answer-{task['task_id']}", absent=(key(task),))
         assert held_in(lab, text) == [] and turns(home) == 2
+        # The message is in the room before the Client has its receipt. Without it, the next start asks again.
+        wait_until(lambda: open_answers(lab) == [])
         everything = spoken(lab)
     again = relay.now()
     with worker_client(lab, "again", impatient=True):
