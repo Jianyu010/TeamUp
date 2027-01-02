@@ -41,6 +41,8 @@ A file that cannot be read, or that is damaged or incomplete, is not a missing f
 
 The route requires a working `tools.guard`. If it is missing or throws during installation, no chat process starts and no TeamUp tools are registered. The plugin shows the reason: it writes it to its log, with the DSH version, once. Without the guard it cannot prevent another bundle's shared entry from answering calls as the pinned chat.
 
+**Where the plugin is.** The source is `client/shared/harnesses/dsh-wake-plugin`, and the Client's wheel carries it inside its own package at `teamup_harnesses/dsh-wake-plugin`, so the plugin that comes with a TeamUp version is the one in that version's Client. An installed Client finds it at `<site-packages>/teamup_harnesses/dsh-wake-plugin`; in the macOS app, which installs the first-party wheels into its bundled runtime, at `TeamUp.app/Contents/Resources/runtime/lib/python3.12/site-packages/teamup_harnesses/dsh-wake-plugin`; on Windows, where the native app runs an installed Python Client, at `<the environment of teamup-client.exe>\Lib\site-packages\teamup_harnesses\dsh-wake-plugin`. The wheel takes exactly the four files of the plugin, named one by one in `client/shared/pyproject.toml`, so that a local `node_modules` in the plugin directory never ends up in a wheel; a new file of the plugin has to be named there too.
+
 ## The process of a chat
 
 | Situation | Rule |
