@@ -1064,7 +1064,10 @@ function renderWorkspaceSelection() {
 function renderWorkspace() {
   const selected = sessionMenuTarget?.trigger ?? document.activeElement;
   closeSessionMenu();
-  const oldSession = selected?.dataset.session;
+  // A control beside a card is named by its card so a rebuild can find it again (#1158).
+  const oldControl = selected?.dataset.control;
+  const oldControlSession = selected?.dataset.controlSession;
+  const oldSession = selected?.dataset.session ?? oldControlSession;
   const oldRoom = selected?.dataset.room;
   const sessionScroller = get("session-scroll");
   const sessionScrollTop = sessionScroller.scrollTop;
@@ -1168,6 +1171,8 @@ function renderWorkspace() {
       return [button];
     }
     const review = node("button", "Review blocked mentions", "review-wake");
+    review.dataset.control = "review-wake";
+    review.dataset.controlSession = session.id;
     review.setAttribute("aria-haspopup", "dialog");
     review.addEventListener("click", () => reviewWake(session));
     return [button, review];
@@ -1193,7 +1198,9 @@ function renderWorkspace() {
   lifecycle.workspace(state.workspace.retired_sessions ?? [], !personalServerDown);
   const focus = sessionButtons.find((button) => button.dataset.session === oldSession) ||
     roomButtons.find((button) => button.dataset.room === oldRoom);
-  focus?.focus({preventScroll:true});
+  const control = oldControl && Array.from(get("sessions").querySelectorAll("button[data-control]"))
+    .find((button) => button.dataset.control === oldControl && button.dataset.controlSession === oldControlSession);
+  (control ?? focus)?.focus({preventScroll:true});
   const moved = roomButtons.filter((button) => {
     const before = positions.get(button.dataset.room);
     if (before === undefined) return false;
@@ -2107,17 +2114,22 @@ const releaseStatus = get("release-status");
 let releaseView = null;
 
 async function loadReleaseOption() {
-  get("release-option").hidden = true;
-  releaseOption.checked = false;
   try {
     const result = await read("/api/codex-owner-release");
-    if (result.state === "ready" && typeof result.enabled === "boolean" && !stage.hidden) {
-      releaseOption.checked = result.enabled;
-      get("release-option").hidden = false;
-      renderWorkspace();
+    if (stage.hidden || result.state !== "ready" || typeof result.enabled !== "boolean") {
+      releaseOption.checked = false;
+      get("release-option").hidden = true;
+      return;
     }
+    // Keep the option in place until the answer arrives: clearing it first
+    // unmounts the review buttons on a refresh and would lose their focus (#1158).
+    releaseOption.checked = result.enabled;
+    get("release-option").hidden = false;
+    renderWorkspace();
   } catch {
     // Older Clients do not offer owner release.
+    releaseOption.checked = false;
+    get("release-option").hidden = true;
   }
 }
 
