@@ -267,7 +267,7 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
         # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
         "    timeout-minutes: 30\n", "        timeout-minutes: 20\n", "        timeout-minutes: 5\n",
     ):
-        assert windows.count(text) == 14, text
+        assert windows.count(text) == 15, text
     assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
 
 
@@ -828,7 +828,7 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
     tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
-    assert len(tested) == 14  # thirteen before task 326 gave the next-step tests their own job
+    assert len(tested) == 15  # fourteen before task 332 gave the member origin tests their own job
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
@@ -970,7 +970,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
         name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
         if name and "Windows" in name.group(1):
             windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
-    assert len(windows) == 16  # fifteen before task 326 gave the next-step tests their own job
+    assert len(windows) == 17  # sixteen before task 332 gave the member origin tests their own job
     for name, informational in windows.items():
         assert informational is (name not in required), name
 
