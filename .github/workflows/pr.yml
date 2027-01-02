@@ -390,6 +390,7 @@ jobs:
       - name: Cross-process tests (server, clients, MCP sessions)
         run: >-
           uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp
+          --ignore-glob='tests/integration/test_own_chat_mark*'
           --ignore-glob='tests/integration/test_worker_*'
           --ignore-glob='tests/integration/test_dsh_chat_identity.py'
           --ignore-glob='tests/integration/test_remote_workers.py'
@@ -446,6 +447,39 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st-identity
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-chats:
+    name: 3 · Linux ST · Chats
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Cross-process tests (chat marks)
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_own_chat_mark*
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-chats.jsonl
+          --durations=0
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-chats
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1216,14 +1250,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st.jsonl \
-            --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' --ignore-glob='tests/integration/test_joining_*' --ignore-glob='tests/integration/test_message_controls.py' --ignore-glob='tests/integration/test_worker_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
+            --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' --ignore-glob='tests/integration/test_own_chat_mark*' --ignore-glob='tests/integration/test_joining_*' --ignore-glob='tests/integration/test_message_controls.py' --ignore-glob='tests/integration/test_worker_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st.excluded.jsonl --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' --ignore-glob='tests/integration/test_joining_*' --ignore-glob='tests/integration/test_message_controls.py' --ignore-glob='tests/integration/test_worker_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
+            --out results/windows-st.excluded.jsonl --ignore-glob='tests/integration/test_dsh_*' --ignore-glob='tests/integration/test_member_origin_*' --ignore-glob='tests/integration/test_own_chat_mark*' --ignore-glob='tests/integration/test_joining_*' --ignore-glob='tests/integration/test_message_controls.py' --ignore-glob='tests/integration/test_worker_*' tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -1365,6 +1399,69 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-windows-st-identity
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st-chats:
+    name: 3 · Windows ST · Chats
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep the tests' files on the faster drive
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st-chats.stalls.log
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st-chats.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-chats.jsonl \
+            tests/integration/test_own_chat_mark* 2>&1 | tee results/windows-st-chats.log
+      - name: Run the listed exclusions (their results never fail the job)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st-chats.excluded.jsonl tests/integration/test_own_chat_mark* 2>&1 | tee results/windows-st-chats.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-chats-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st-chats
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1661,14 +1758,14 @@ jobs:
 
   system-test-results:
     name: 3 · System test results
-    needs: [linux-st-cross, linux-st-cross-move, linux-st-cross-personal, windows-st-cross, windows-st, windows-st-identity, windows-st-joining]
+    needs: [linux-st-cross, linux-st-cross-move, linux-st-cross-personal, windows-st-cross, windows-st, windows-st-identity, windows-st-joining, linux-st-chats, windows-st-chats]
     # Skipped draft checks carry no verdict. On a full run, require this run's
-    # seven results even if another run on the same commit passed earlier.
+    # nine results even if another run on the same commit passed earlier.
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every cross-component job and both Windows ST parts in this run
+      - name: Require every cross-component job and all Windows ST parts plus Linux chat tests in this run
         env:
           NEEDS: ${{ toJSON(needs) }}
         shell: python
@@ -1682,13 +1779,14 @@ jobs:
           expected = {
               "linux-st-cross", "linux-st-cross-move", "linux-st-cross-personal",
               "windows-st-cross", "windows-st", "windows-st-identity", "windows-st-joining",
+              "linux-st-chats", "windows-st-chats",
           }
           if results.keys() != expected or set(results.values()) != {"success"}:
-              raise SystemExit("All seven system test jobs must pass")
+              raise SystemExit("All nine system test jobs must pass")
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut-operations, linux-ut, linux-st, linux-st-identity, linux-st-workers, linux-st-workers-mentions, linux-st-workers-lifecycle, linux-st-workers-notices, linux-st-workers-recovery, linux-st-workers-local-errors, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-joining, windows-st-identity, windows-st-console, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut-operations, linux-ut, linux-st, linux-st-identity, linux-st-chats, linux-st-workers, linux-st-workers-mentions, linux-st-workers-lifecycle, linux-st-workers-notices, linux-st-workers-recovery, linux-st-workers-local-errors, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-joining, windows-st-identity, windows-st-chats, windows-st-console, windows-st-cross, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1718,6 +1816,7 @@ jobs:
           # below cannot see it: the parts of the splits are named here and have to be there.
           for job in (
               "windows-server-members", "windows-server", "windows-server-core", "linux-st-identity", "windows-st-joining",
+              "linux-st-chats", "windows-st-chats",
               "linux-st-workers", "linux-st-workers-mentions", "linux-st-workers-recovery", "linux-st-workers-lifecycle", "linux-st-workers-notices", "linux-st-workers-local-errors",
           ):
               if job not in jobs:
@@ -1731,6 +1830,7 @@ jobs:
           python3 -m scripts.ci.windows_pytest coverage \
             --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut-operations/linux-ut-operations.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
             outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-identity/linux-st-identity.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-workers-mentions/linux-st-workers-mentions.jsonl outcomes/outcomes-linux-st-workers-lifecycle/linux-st-workers-lifecycle.jsonl outcomes/outcomes-linux-st-workers-notices/linux-st-workers-notices.jsonl \
+            outcomes/outcomes-linux-st-chats/linux-st-chats.jsonl \
             outcomes/outcomes-linux-st-workers-recovery/linux-st-workers-recovery.jsonl outcomes/outcomes-linux-st-workers-local-errors/linux-st-workers-local-errors.jsonl \
             outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
             outcomes/outcomes-linux-st-cross-move/linux-st-cross-move.jsonl \
@@ -1743,6 +1843,7 @@ jobs:
             outcomes/outcomes-windows-st/windows-st.jsonl outcomes/outcomes-windows-st/windows-st.excluded.jsonl \
             outcomes/outcomes-windows-st-identity/windows-st-identity.jsonl outcomes/outcomes-windows-st-identity/windows-st-identity.excluded.jsonl \
             outcomes/outcomes-windows-st-joining/windows-st-joining.jsonl outcomes/outcomes-windows-st-joining/windows-st-joining.excluded.jsonl \
+            outcomes/outcomes-windows-st-chats/windows-st-chats.jsonl outcomes/outcomes-windows-st-chats/windows-st-chats.excluded.jsonl \
             outcomes/outcomes-windows-st-console/windows-st-console.jsonl outcomes/outcomes-windows-st-console/windows-st-console.excluded.jsonl \
             outcomes/outcomes-windows-st-cross/windows-st-cross.jsonl outcomes/outcomes-windows-st-cross/windows-st-cross.excluded.jsonl \
             outcomes/outcomes-windows-contract/windows-contract.jsonl outcomes/outcomes-windows-contract/windows-contract.excluded.jsonl \
