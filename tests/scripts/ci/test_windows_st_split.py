@@ -1,9 +1,9 @@
-"""The split of ``3 · Windows ST`` into four jobs that run at once (#1031, #1118, #1129).
+"""The split of ``3 · Windows ST`` into five jobs that run at once (#1031, #1118, #1129, task 326).
 
 ``windows-st-identity`` runs the DSH and member origin files of ``tests/integration``,
 ``windows-st-chats`` the files about the mark of the owner's own chats, ``windows-st-joining`` the
-files about joining, workers and message controls, and ``windows-st`` the rest of it and
-``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
+files about joining, workers and message controls, ``windows-st-next-step`` the file about the next
+step in every answer, and ``windows-st`` the rest of it and ``tests/plugin/mcp``. What a job runs is read from its command, and a new file has to be
 in exactly one of them, whichever it is.
 """
 
@@ -23,7 +23,8 @@ from scripts.ci import unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
 REST, IDENTITY, CHATS, JOINING = "windows-st", "windows-st-identity", "windows-st-chats", "windows-st-joining"
-PARTS = (REST, IDENTITY, CHATS, JOINING)
+NEXT_STEP = "windows-st-next-step"
+PARTS = (REST, IDENTITY, CHATS, JOINING, NEXT_STEP)
 # What the one job ran before the split, as its command named it.
 BEFORE = ("tests/integration", "tests/plugin/mcp")
 
@@ -104,6 +105,13 @@ def test_the_joining_job_runs_exactly_the_joining_worker_and_message_control_fil
     planned = {file for file in _files() if file.startswith(groups)}
     assert all(any(file.startswith(group) for file in planned) for group in groups), planned
     assert {file for file in _files() if _part(JOINING).covers(file)} == planned
+
+
+def test_the_next_step_job_runs_exactly_its_file():
+    """It took most of what the former job still had (task 326)."""
+    file = "tests/integration/test_next_step_in_every_answer.py"
+    assert (ROOT / file).is_file()
+    assert {name for name in _files() if _part(NEXT_STEP).covers(name)} == {file}
 
 
 def test_the_jobs_run_nothing_that_the_former_job_did_not_run():
