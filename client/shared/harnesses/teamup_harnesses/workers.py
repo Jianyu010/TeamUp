@@ -245,9 +245,16 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
         # A keeper that ended by itself could not end the CLI's process group. The
         # Client ends it here, on every way out, and only while the recorded
         # identity proves it.
-        if identity is not None and proves(*identity):
-            with suppress(ProcessLookupError, PermissionError):
-                os.killpg(identity[1], signal.SIGKILL)
+        if identity is not None:
+            try:
+                ours = proves(*identity)
+            except OSError:
+                # The system could not be read: no answer, so nothing is stopped,
+                # and the turn's own result or error stays as it is.
+                ours = False
+            if ours:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(identity[1], signal.SIGKILL)
 
 
 # The Supervisor's second check uses the keeper's proof. It reaches it through

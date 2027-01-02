@@ -275,9 +275,17 @@ class Supervisor:
                     link = json.loads(raw)
                     _require(isinstance(link, list) and len(link) == 3 and is_integer(link[0], 1)
                              and is_integer(link[1], 2, 2**31 - 1) and is_string(link[2]))
-                proven = proves is not None and proves(pid, pgid, started)
-            except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+            except (ValueError, TypeError, OverflowError, RecursionError):
                 _log("leftover_invalid")
+                continue
+            try:
+                proven = proves is not None and proves(pid, pgid, started)
+            except OSError:
+                # The proof could not be read: that is no answer, so nothing is stopped, and the
+                # entry keeps its process record, reply link and running mark like one whose
+                # stop failed. No new turn and no notice until a start settles the entry.
+                _log("leftover_proof_unreadable", number)
+                self.unstopped.add(task)
                 continue
             install, room, lead = row[12:]
             missing_origin = None in (install, room, lead)
