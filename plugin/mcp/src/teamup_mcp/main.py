@@ -1377,7 +1377,7 @@ def create_mcp(
                 and (hint := await _dsh_setup_hint(socket_path, binding_key))
             ):
                 if own_retirement:
-                    detail += " The retired identity belongs to the pinned chat, which may not be this chat."
+                    detail += "\nThe retired identity belongs to the pinned chat, which may not be this chat."
                 instruction = hint
             if instruction:
                 detail += "\n" + instruction

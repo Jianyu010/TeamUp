@@ -26,6 +26,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import teamup_harnesses
 from teamup_harnesses import drivers
 from teamup_harnesses.antigravity import default_antigravity_command
 from teamup_harnesses.codex import default_codex_command
@@ -34,7 +35,7 @@ from teamup_harnesses.kimi import default_kimi_state
 from teamup_harnesses.workers import discover, run_turn
 from teamup_harnesses.zcode import default_zcode_state
 
-from . import _headless_renewal, _hidden_rooms
+from . import _dsh_setup, _headless_renewal, _hidden_rooms
 from ._bindings import BindingManager, server_moved
 from ._config import (
     ConfigError,
@@ -1115,6 +1116,8 @@ def main(argv=None):
         change = room_actions.add_parser(name, help=text)
         change.add_argument("room_id")
         change.add_argument("username")
+    dsh = commands.add_parser("dsh-setup", help="Connect DSH Desktop to a stopped Client")
+    dsh.add_argument("--config", required=True, type=Path)
     commands.add_parser("init-binding")
     install = commands.add_parser(
         "init-install",
@@ -1225,6 +1228,9 @@ def main(argv=None):
                     indent=2,
                 )
             )
+        elif args.command == "dsh-setup":
+            archive = Path(teamup_harnesses.__file__).parent / "dsh-wake-plugin" / "teamup-dsh-wake.tgz"
+            _dsh_setup.setup(args.config, archive, bundled=_dsh_setup.desktop_cli())
         elif args.command == "init-install":
             if not is_string(args.harness_instance_id, 128):
                 raise ConfigError(
