@@ -57,7 +57,7 @@ PROOF, NO_PROOF = True, "not named"
 @posix_socket
 def test_a_second_yes_approves_without_a_proof(desk, release):  # noqa: F811
     with older_client(desk, release), tapped(desk) as tap:
-        session = desk.knock()
+        session = desk.knock(waits=True)
 
         def still_undecided():
             assert (sent(tap), desk.state(session)) == ([PROOF], "pending")
@@ -79,7 +79,7 @@ def test_a_second_yes_approves_without_a_proof(desk, release):  # noqa: F811
 @NOT_YES
 def test_without_a_second_yes_nothing_is_approved(desk, release, answer):  # noqa: F811
     with older_client(desk, release), tapped(desk) as tap:
-        session = desk.knock()
+        session = desk.knock(waits=True)
         parts = approve(desk, tap, session, (session, nothing, "yes\n"), ("proof", nothing, answer))
         assert len(parts) == 3, f"no third question: {parts}"
         assert (sent(tap), desk.state(session)) == ([PROOF], "pending")
@@ -90,7 +90,7 @@ def test_without_a_second_yes_nothing_is_approved(desk, release, answer):  # noq
 @NOT_YES
 def test_without_a_first_yes_there_is_no_second_question(desk, release, answer):  # noqa: F811
     with older_client(desk, release), tapped(desk) as tap:
-        session = desk.knock()
+        session = desk.knock(waits=True)
         parts = approve(desk, tap, session, (session, nothing, answer))
         assert len(parts) == 2, parts
         assert (sent(tap), desk.state(session)) == ([], "pending")
@@ -101,7 +101,7 @@ def test_without_a_first_yes_there_is_no_second_question(desk, release, answer):
 def test_a_lost_refusal_is_not_followed_by_a_second_question(desk, release):  # noqa: F811
     """Without the answer the command can't know whether anything was written."""
     with older_client(desk, release), tapped(desk) as tap:
-        session = desk.knock()
+        session = desk.knock(waits=True)
         tap.lost.add("decide_session")
         parts = approve(desk, tap, session, (session, nothing, "yes\n"))
         assert len(parts) == 2, parts
@@ -113,7 +113,7 @@ def test_a_lost_refusal_is_not_followed_by_a_second_question(desk, release):  # 
 @posix_socket
 def test_an_approval_without_a_proof_whose_answer_is_lost_is_sent_once(desk, release):  # noqa: F811
     with older_client(desk, release), tapped(desk) as tap:
-        session = desk.knock()
+        session = desk.knock(waits=True)
         parts = approve(desk, tap, session, (session, nothing, "yes\n"),
                         ("proof", lambda: tap.lost.add("decide_session"), "yes\n"))
         assert len(parts) == 3, f"no third question: {parts}"
@@ -126,8 +126,8 @@ def test_an_approval_without_a_proof_whose_answer_is_lost_is_sent_once(desk, rel
 @pytest.mark.parametrize("code", ["unavailable", "conflict", "not_found", "unauthorized"])
 def test_any_other_refusal_ends_the_command(desk, code):  # noqa: F811
     """Only a Client that doesn't know the field is asked a second time."""
+    session = desk.waiting()
     with desk.client(), tapped(desk) as tap:
-        session = desk.knock()
         tap.answers["decide_session"] = {"error": {"code": code, "message": f"Refused as {code}."}}
         parts = approve(desk, tap, session, (session, nothing, "yes\n"))
         assert len(parts) == 2, f"no second question: {parts}"
@@ -139,8 +139,8 @@ def test_any_other_refusal_ends_the_command(desk, code):  # noqa: F811
 @posix_socket
 def test_a_refused_approval_without_a_proof_is_not_asked_about_again(desk):  # noqa: F811
     """The owner has already agreed to an approval without a proof, so there is nothing more to ask."""
+    session = desk.waiting()
     with desk.client(), tapped(desk) as tap:
-        session = desk.knock()
         make_unreadable(desk, "memory")
         tap.answers["decide_session"] = {"error": {"code": "invalid_request", "message": "Refused."}}
         parts = approve(desk, tap, session, (session, nothing, "yes\n"))
@@ -151,7 +151,7 @@ def test_a_refused_approval_without_a_proof_is_not_asked_about_again(desk):  # n
 @posix_socket
 def test_a_script_approves_at_an_older_client_as_before(desk, release):  # noqa: F811
     with older_client(desk, release), tapped(desk) as tap:
-        session = desk.knock()
+        session = desk.knock(waits=True)
         with through(desk, tap):
             done = desk.command("approve", "ordinary", session)
         assert done.returncode == 0, done.stderr
