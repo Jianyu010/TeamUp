@@ -21,6 +21,8 @@ from ._worker_sharing import Sharing
 from .ipc import ClientError, call, require_worker_account
 
 _FAILURES = (ClientError, LocalError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError)
+# A failed read or write of the Client's own journal or files is no answer and no refusal.
+_LOCAL_ERRORS = (sqlite3.Error, OSError)
 
 # How long a mention may wait for its worker, and how long the first restore call of a start
 # is protected from that limit. Both are read when they are used.
@@ -155,6 +157,7 @@ class Worker:
     consent: Consent | None = None
     admitted: bool = False
     wake_set: bool = False  # Only an answer during this admission confirms the initial grant.
+    recorded: bool = False  # The gate's identity and the start of this worker's turn are durable.
 
 
 class Supervisor:
@@ -661,6 +664,11 @@ class Supervisor:
                     # A Server that does not answer must not hold up another worker.
                     temporary = temporary or exc
                     continue
+                if isinstance(exc, _LOCAL_ERRORS):
+                    # A failed local read is no refusal: the journal keeps the launch as it is,
+                    # and this pass is repeated, as for a Server that does not answer.
+                    temporary = temporary or exc
+                    continue
                 if not rejected and row[7] == "queued":
                     self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
                 _log("restore_refused", worker.number, exc)
@@ -951,33 +959,42 @@ class Supervisor:
     async def _native(self, worker, prompt, event=None):
         self.policy.check()
         adapter = self.policy.harnesses[worker.kind]
+        failed = None
 
         def record(pid, pgid, started):
+            nonlocal failed
             link = json.dumps([event, pid, started]) if event is not None else None
             # The gate may run only after its identity and the irreversible
             # start of this turn are durable together. The probe has no turn.
-            self.db.execute("BEGIN IMMEDIATE")
             try:
-                if event is not None:
-                    changed = self.db.execute(
-                        "UPDATE replies SET state='running' WHERE task=? AND event=? AND state='queued'",
-                        (worker.task, event),
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    if event is not None:
+                        changed = self.db.execute(
+                            "UPDATE replies SET state='running' WHERE task=? AND event=? AND state='queued'",
+                            (worker.task, event),
+                        )
+                        _require(changed.rowcount == 1)
+                    elif worker.session is not None:
+                        changed = self.db.execute(
+                            "UPDATE launches SET state='starting' WHERE task=? AND state='queued'", (worker.task,)
+                        )
+                        _require(changed.rowcount == 1)
+                    saved = self.db.execute(
+                        "UPDATE launches SET pid=?, pgid=?, started=?, reply_event=? WHERE task=?",
+                        (pid, pgid, started, link, worker.task),
                     )
-                    _require(changed.rowcount == 1)
-                elif worker.session is not None:
-                    changed = self.db.execute(
-                        "UPDATE launches SET state='starting' WHERE task=? AND state='queued'", (worker.task,)
-                    )
-                    _require(changed.rowcount == 1)
-                saved = self.db.execute(
-                    "UPDATE launches SET pid=?, pgid=?, started=?, reply_event=? WHERE task=?",
-                    (pid, pgid, started, link, worker.task),
-                )
-                _require(saved.rowcount == 1)
-                self.db.execute("COMMIT")
-            finally:
-                if self.db.in_transaction:
-                    self.db.execute("ROLLBACK")
+                    _require(saved.rowcount == 1)
+                    self.db.execute("COMMIT")
+                finally:
+                    if self.db.in_transaction:
+                        self.db.execute("ROLLBACK")
+            except _LOCAL_ERRORS as exc:
+                # Nothing was recorded, so the gate never opens and the launch may be tried again.
+                failed = exc
+                raise
+            if worker.session is not None:
+                worker.recorded = True
             return True
 
         turn = asyncio.create_task(self.run_turn(
@@ -985,15 +1002,22 @@ class Supervisor:
             prompt, worker.session, record=record,
         ))
         try:
-            if self.policy.remote or worker.consent:
-                while not turn.done():
-                    done, _ = await asyncio.wait({turn}, timeout=3)
-                    if not done:
-                        if worker.member is None:
-                            await self._new_task(worker)
-                        else:
-                            await self._current(worker)
-            identity, answer = await turn
+            try:
+                if self.policy.remote or worker.consent:
+                    while not turn.done():
+                        done, _ = await asyncio.wait({turn}, timeout=3)
+                        if not done:
+                            if worker.member is None:
+                                await self._new_task(worker)
+                            else:
+                                await self._current(worker)
+                identity, answer = await turn
+            except ValueError as exc:
+                # run_turn reports a record that did not happen with this error. A failed journal
+                # write is no record: the turn did not start, and the launch may be tried again.
+                if failed is not None and type(exc) is ValueError and exc.args == ("Worker turn was not started",):
+                    raise failed from None
+                raise
         finally:
             if not turn.done():
                 turn.cancel()
@@ -1116,6 +1140,7 @@ class Supervisor:
         await self._child(worker, "ack_board", room_id=self.room, version=board["version"])
 
     async def _launch(self, worker, *, resume=False):
+        queued = resume
         try:
             if not resume:
                 await self._approve(worker)
@@ -1123,12 +1148,20 @@ class Supervisor:
                     "UPDATE launches SET state='queued', pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
                     "WHERE task=?", (worker.task,),
                 )
+                queued = True
             async with self.locks.setdefault(worker.task, asyncio.Lock()):
                 self.active[worker.session] = worker
                 await self._turn(worker)
                 if not worker.admitted:
                     return
         except _FAILURES as exc:
+            if queued and not worker.recorded and isinstance(exc, _LOCAL_ERRORS):
+                # A failed local read or write is no refusal: the journal still holds the launch
+                # as queued, and a new Client resumes it.
+                if self.active.get(worker.session) is worker:
+                    self.active.pop(worker.session)
+                _log("launch_queued", worker.number, exc)
+                return
             if self.active.get(worker.session) is worker:
                 self.active.pop(worker.session)
             self._clear_record(worker.task)
@@ -1553,12 +1586,28 @@ class Supervisor:
                         await self._admission_failed(worker, exc)
                         return
                     raise
+            except _LOCAL_ERRORS as exc:
+                # A failed local read is no refusal: a queued first turn waits and is tried again.
+                if event is not None or worker.recorded:
+                    raise
+                _log("launch_waiting", worker.number, exc)
             else:
-                return await self._run_checked_turn(worker, event, task, request)
+                try:
+                    return await self._run_checked_turn(worker, event, task, request)
+                except _LOCAL_ERRORS as exc:
+                    # The same for the turn's own start, as long as nothing was recorded for it.
+                    if event is not None or worker.recorded:
+                        raise
+                    _log("launch_waiting", worker.number, exc)
             connected = await self._confirmed(worker)
             # Before the first grant answers, missing permission can be the reason to retry.
-            if connected and (event is not None or worker.wake_set):
-                _require(self._permitted(worker))
+            try:
+                if connected and (event is not None or worker.wake_set):
+                    _require(self._permitted(worker))
+            except _LOCAL_ERRORS as exc:
+                if event is not None or worker.recorded:
+                    raise
+                _log("launch_waiting", worker.number, exc)
             await asyncio.sleep(min(2, MENTION_WAIT_SECONDS - waited))
             if connected:
                 waited += time.monotonic() - start
