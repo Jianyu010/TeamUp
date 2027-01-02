@@ -626,10 +626,16 @@ same profile and valid worker policy, allow delivery to settle, stop it and
 check again. Do not remove rows or copy the text into a new message.
 
 If the owner goes back with rows still present, the older Client ignores the
-table. It neither sends nor deletes the saved text there. A request already in
-the room queue can still be sent by that Client. The older Client can also
-start a later turn without waiting for the answer. On return, this version
-settles a confirmed receipt without sending again. A later reply recorded as
+table. It neither sends nor deletes the saved text there. The room queue determines what happens to later mentions.
+
+- A request in the room queue that has never been sent can still go out on
+  reconnect. If it was already sent without confirmation, round 9 does not
+  send it again. Later mentions for that worker stay `queued` without a reply
+  or warning until this version returns and settles the answer.
+- If the answer exists only in the worker journal, the older Client can
+  start a later turn without waiting for it.
+
+On return, this version settles a confirmed receipt without sending again. A later reply recorded as
 `running` or `sent`, an expired answer or a closed request ends normal retry
 and leaves the failure notice due under the checks above. Otherwise delivery
 resumes under the original key. A pending notice has no text to recover.
