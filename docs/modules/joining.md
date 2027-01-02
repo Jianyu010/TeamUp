@@ -57,11 +57,11 @@ The reason: an unreadable journal must not lock the person's ordinary chats out,
 
 ## Do its messages count as orders?
 
-**Only after the person says yes, once for each app.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
+**Only after the owner says yes: once for each app, or for a single chat.** Joining alone gives no such right. The repository owner [decided this on #983](https://github.com/Jianyu010/TeamUp/issues/983#issuecomment-8285540479).
 
 Two things have to be kept apart. One is whether a session may join and work. The other is whether its messages count as the owner's instructions for the owner's other sessions. Today a yes at the terminal lets the session in and writes the [proof](member-origin.md#the-rules). The second question rests on that proof.
 
-It matters for few messages. They only count if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it. The yes for an app changes neither of the two. They are two consents, not one: the yes decides which chats may ever send such a message, the setting decides whether a Client shows it as an order.
+It matters for few messages. They only count if the person switched on [same-account orders](same-account-orders.md), which is off by default, and if the sender's app is on [the list](member-origin.md#the-rules). Today only Codex is on it. The yes for an app changes neither of the two. They are two consents, not one: the sending side needs the owner's yes, either for the whole app or for a single chat, and the receiving side needs the setting, which decides whether a Client shows such a message as an order.
 
 - **Without a yes.** A session that joined by itself gets no proof. Its member has the kind `unknown`, and its messages are information. The person can still confirm single sessions with `teamup-client sessions origin`, as today.
 - **The question.** The Client asks once for each ordinary installation whose app is on the list: "Should messages from your Codex chats on this computer count as your instructions to your other chats? This also covers chats you open later. Your other chats only treat such a message as an instruction where you switched on 'Messages from my other sessions count as my instructions'. A chat that was tricked by a bad web page or issue could then pass the trick on to your other chats as an order." It is asked in Workspace under **Settings → Sessions**, or with `teamup-client sessions orders <harness_instance_id> on`. An agent can't ask or answer it, and no answer means no.
@@ -204,7 +204,8 @@ Every answer ends with exactly one line, `Next step: …` or `Tell the person: "
 | B2 | The owner takes it back | The next message of either chat is information | fails: there is no answer to take back |
 | B3 | A worker, a pinned binding, or a removed chat that was brought back, under a yes | Never counts because of this answer | fails: there is no yes to give |
 | B4 | Nobody answers, or an agent runs the command without a terminal | No | fails: there is no command |
-| B5 | Only one of the two consents is on | The answer to the switch that was just turned on says in one line that the other is off and names it; no message counts; the other consent is unchanged | fails |
+| B5 | Only the yes for an app is on; the setting is off on the receiving Client | The answer to the yes that was just given says in one line that the setting is off and names it; no message counts; the setting is unchanged | fails |
+| B6 | Only the setting is on; nobody has said yes for the app | The answer to the switch that was just turned on says in one line that the app has no yes and names it, and that only messages from chats that the owner confirmed singly count; messages from every other chat stay information; the yes is unchanged | fails |
 
 ### Planned
 
@@ -228,7 +229,7 @@ Each step is one candidate with its tests. It also updates the older contract te
 | 6 | `dsh-setup`, and the setup sentence that names it | D1–D3, D6–D8, D10 |
 | 7 | The runs with a weaker model | W1–W3 |
 | 8 | The same setup for DSH as a button in the TeamUp app, for a person who never opens a terminal. It runs the same steps as `dsh-setup` and shows the same messages | D1–D3, D6–D8, D10, started from the app |
-| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back | B1–B5, and J19 with a yes for the app |
+| 9 | The question for each app, in Workspace and at the terminal, and taking the answer back | B1–B6, and J19 with a yes for the app |
 
 **Step 1 helps the owner most:** it ends the command for each new chat. Step 2 comes with it in the same candidate, because removing a chat then does the job of the approval. Steps 3 and 4 don't depend on each other. Until step 6 is there, the answers in step 3 and 4 that need the setup sentence point to the guide that the installed version carries, and don't name a command that doesn't exist.
 

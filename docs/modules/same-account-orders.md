@@ -50,13 +50,13 @@ The record and the mark are specified in [How a member came in](member-origin.md
 
 ## The setting
 
-`Messages from my other sessions count as my instructions` is off by default. It is the second of two consents. The first is the owner's yes for each app, given on the computer where the app runs ([joining.md](joining.md#orders)); it decides which chats may ever send such a message. This setting decides whether this Client shows such a message as an order. Both are needed, and neither answers the other. The owner of the receiving Client changes it in Workspace under Settings, Sessions, or with `teamup-client settings same-account-orders on|off`. No MCP tool reads or writes it. Switching it off takes effect for the next delivery that is rendered.
+`Messages from my other sessions count as my instructions` is off by default. It is the second of two consents. The first is the owner's yes on the sending side, either for a whole app, given on the computer where the app runs, or for a single chat ([joining.md](joining.md#orders)). The sending side needs that yes and the receiving side needs this setting, which decides whether this Client shows such a message as an order. Both are needed, and neither answers the other. The owner of the receiving Client changes it in Workspace under Settings, Sessions, or with `teamup-client settings same-account-orders on|off`. No MCP tool reads or writes it. Switching it off takes effect for the next delivery that is rendered.
 
 The Server says only whether it is the same account. Whether that counts as an order is this setting, and it belongs to the owner's account on that Client. A Client that signs in as another account does not take it along, and that account starts with the setting off. The setting is remembered for each account on this Client: signing back into an account finds it as it was left. It is asked once for each account on this Client, never for a chat and never for a message.
 
 The setting explains its risk in one sentence: a session that was tricked by a bad web page or issue can pass the trick on to your other sessions as an order. The question for each app carries the same sentence.
 
-**What turning one on says.** Turning on one consent never turns on the other. Where both are on one Client, they stand next to each other under Settings, Sessions. The answer to the switch that was just turned on carries one line about the other consent: it names every app on the list that is installed on this computer and has no yes here, and says that an app on another computer needs its yes there.
+**What turning one on says.** Turning on one consent never turns on the other. Where both are on one Client, they stand next to each other under Settings, Sessions. The answer to the switch that was just turned on carries one line about the other consent: it names every app on the list that is installed on this computer and has no yes here, says that an app on another computer needs its yes there, and says that until then only messages from chats that the owner confirmed singly count. The cases are B5 and B6 in [joining.md](joining.md#rights-list-and-removal).
 
 ### What makes a message an order
 
@@ -271,4 +271,3 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; one read that says no, or gives no answer, makes the message information for that delivery, and a later true cannot promote it; without a matching delivery it is information anyway |
 | A redelivery after a binding switch, with the setting changed in between | the new setting and a fresh statement |
 | An MCP call tries to read or change the setting | no tool does that; nothing changes |
-| Only one of the two consents is on | the answer to the switch that was just turned on says in one line that the other is off and names it; no message counts; the other consent is unchanged |
