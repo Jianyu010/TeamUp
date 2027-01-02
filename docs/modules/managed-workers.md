@@ -272,7 +272,8 @@ started ends within 2 seconds. Nothing has to be started again for that.
   Client then stops the CLI's group itself, with the proof of the second check,
   or finds that only the gate is running, which ends by itself (see the start
   of a turn). A proof that could not be read stops nothing there, and it does
-  not change the turn's own result or error.
+  not change the turn's own result or error. The turn's record is then settled
+  with the turn.
 
 **The start of a turn.** The CLI never runs before its identity is recorded, so
 there is no moment in which a CLI runs without a record, and nothing is ever

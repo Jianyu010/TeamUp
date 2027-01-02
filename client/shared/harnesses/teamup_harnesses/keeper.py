@@ -53,9 +53,15 @@ def _info(pid):
         ]
 
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    try:
+        read = lib.proc_pidinfo
+    except AttributeError as error:  # a library without proc_pidinfo
+        raise OSError(errno.ENOSYS, "the library has no proc_pidinfo") from error
     info = _Info()
     size = ctypes.sizeof(info)
-    if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) != size:
+    # An answer that does not set errno must not inherit the one of an earlier call.
+    ctypes.set_errno(0)
+    if read(pid, 3, 0, ctypes.byref(info), size) != size:
         code = ctypes.get_errno()
         if code == errno.ESRCH:
             return None  # the system says the process does not exist
@@ -66,10 +72,14 @@ def _info(pid):
 def _boot():
     """The identity of this boot, as Linux reports it.
 
-    Raises OSError when it could not be read, also when the answer is empty.
+    Raises OSError when it could not be read, also when the answer is empty
+    or is not text.
     """
-    with open("/proc/sys/kernel/random/boot_id") as handle:
-        boot = handle.read().strip()
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as handle:
+            boot = handle.read().strip()
+    except ValueError as error:  # UnicodeDecodeError: the ID is not text
+        raise OSError(errno.EIO, "could not read the boot ID") from error
     if not boot:
         raise OSError(errno.EIO, "the boot ID is empty")
     return boot
