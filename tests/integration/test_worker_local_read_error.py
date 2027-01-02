@@ -9,6 +9,9 @@ The Client, the Server and the journal are real, and only the native CLI is a st
 also the controller, and another member of the same account asks for the workers, so that every
 launch has an approval in the journal. A hook in the Client takes SQLite's own exclusive lock on the
 journal around one chosen statement, so the statement fails as it does next to another program.
+
+The last part is about the process proof (F44): what the system says about a leftover process can't
+be read for a moment either.
 """
 
 import asyncio
@@ -41,17 +44,31 @@ from test_worker_launch_outage import (
     restore_server,
 )
 from test_worker_notice_recovery import (
+    alive,
+    assert_gone,
+    assert_kept,
+    assert_no_notice_while,
+    assert_nothing_ran_again,
+    assert_one_notice,
+    assert_redacted,
     client,
     journal,
     launched,
     launched_state,
+    leave_a_group,
+    lines,
+    marks,
+    mention,
     messages,
+    notices,
     said,
+    sent,
     turns,
     wait_until,
 )
 from test_worker_notice_recovery import relay as _relay_fixture
 
+from tests import _process_answers
 from tests._env import minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
@@ -493,3 +510,93 @@ def test_a_missing_program_or_folder_ends_a_waiting_launch(lab, relay, one, miss
             (lab.root / "workspace").rmdir()
         lost.on = False
         assert_over(lab, "client", task)
+
+
+# --- What the system says about a leftover process can't be read (#1143, F44) --------------------
+#
+# "The second check" and "A stop that failed": a proof that couldn't be read is no answer. The
+# process record, the reply link and the running mark stay, the worker takes no new turn, the lead
+# hears nothing, and the next start tries again. Only a real "no" settles the entry. The leftover
+# group is real, and so is the whole path from ``open`` and libproc up to the journal: a hook in the
+# Client replaces only the system's answers about that one group (tests/_process_answers.py). The
+# cases for each system's own answers are in test_keeper_proof.py.
+
+AT = pytest.mark.parametrize("when", ["first", "second"], ids=["first proof", "second proof"])
+
+
+@pytest.fixture
+def other_answers(lab, monkeypatch):
+    """Starts a Client to which the system answers differently about one group."""
+    def start(name, group, answer, when):
+        log = lab.root / f"{name}-answers"
+        text = _process_answers.hook(group, answer, when, log)
+        monkeypatch.setattr(recovery, "_REFUSE_STOP", text.replace("{", "{{").replace("}", "}}"))
+        return client(lab, name, refuse_stop=group), lambda: log.read_text().split() if log.exists() else []
+    return start
+
+
+def leftover_lines(lab, name, task):
+    return [row for row in said(lab, name) if row[0].startswith("leftover") and row[1] == task["task_number"]]
+
+
+@AT
+@pytest.mark.parametrize("answer", _process_answers.UNREADABLE)
+def test_a_proof_that_cannot_be_read_keeps_everything_until_the_next_start(lab, other_answers, answer, when):
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, "later")
+    ran = turns(dsh)
+    start, asked = other_answers("after", record["pgid"], answer, when)
+    with start:
+        wait_until(lambda: set(asked()) & {"process", "group"})
+        mention(lab, record["member"], "two")
+        assert_no_notice_while(lab, 4, task)
+        assert_kept(lab, task, event, record)
+        assert turns(dsh) == ran, "a turn started next to the old group"
+        assert alive(dsh / "cli") and alive(dsh / "child")
+        assert asked().count("stop") == (when == "second"), "a group was stopped without a proof"
+        assert len(leftover_lines(lab, "after", task)) == 1
+        assert_redacted(lab, "after", record["pid"], record["started"])
+    # The ordinary end of the Client clears nothing either.
+    assert_kept(lab, task, event, record)
+    with client(lab, "again"):
+        wait_until(lambda: lines(lab, "again", task, "leftover_stopped"))
+        assert_gone(dsh)
+        wait_until(lambda: notices(lab, task) == [f"wake-{event}"])
+        # The question that waited is answered now, in one new turn.
+        wait_until(lambda: len(set(sent(lab, task)) & {f"wake-{number}" for number in marks(lab, task)}) == 2, 30)
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert notices(lab, task) == [f"wake-{event}"] and turns(dsh) == ran + 1
+        assert marks(lab, task)[event] == "blocked" and "running" not in marks(lab, task).values()
+
+
+def test_a_first_turn_whose_proof_cannot_be_read_is_kept_too(lab, other_answers):
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, "first")
+    ran = turns(dsh)
+    start, asked = other_answers("after", record["pgid"], "too many open files", "first")
+    with start:
+        wait_until(asked)
+        assert_no_notice_while(lab, 4, task)
+        assert_kept(lab, task, event, record)
+        assert alive(dsh / "cli") and "stop" not in asked()
+    with client(lab, "again"):
+        assert_gone(dsh)
+        assert_one_notice(lab, task, event)
+        assert_nothing_ran_again(lab, "again", {dsh: ran})
+
+
+@AT
+@pytest.mark.parametrize("answer", _process_answers.DENIED)
+def test_a_real_no_settles_the_entry_in_the_same_start(lab, other_answers, answer, when):
+    dsh = lab.root / "dsh"
+    task, event, record = leave_a_group(lab, "later")
+    start, asked = other_answers("after", record["pgid"], answer, when)
+    with start:
+        assert_one_notice(lab, task, event)
+        assert set(asked()) & {"process", "group"}
+        # It is not ours by now, so nothing stops it.
+        assert asked().count("stop") == (when == "second")
+        assert alive(dsh / "cli") and alive(dsh / "child")
+    with client(lab, "again"):
+        time.sleep(2)  # A second notice would come in this time.
+        assert len(notices(lab, task)) == 1 and alive(dsh / "cli")
