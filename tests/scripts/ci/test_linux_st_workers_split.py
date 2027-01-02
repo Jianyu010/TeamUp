@@ -39,7 +39,9 @@ MESSAGES_JOINING_FILES = (
     "tests/integration/test_dsh_status.py",
 )
 NOTICES = "linux-st-workers-notices"
-NOTICE_FILES = tuple(f"tests/integration/test_worker_{name}.py" for name in ("first_turn_permission", "open_notice"))
+NOTICE_FILES = tuple(
+    f"tests/integration/test_worker_{name}.py" for name in ("first_turn_permission", "open_notice", "turn_outage")
+)
 ANSWERS = "linux-st-workers-answers"
 ANSWER_FILE = "tests/integration/test_worker_finished_answer.py"
 LOCAL_ERRORS = "linux-st-workers-local-errors"
@@ -57,6 +59,7 @@ NEW = {
     "tests/integration/test_worker_notice_recovery_new.py",
     "tests/integration/test_worker_sharing_new.py",
     "tests/integration/test_worker_launch_outage_new.py",
+    "tests/integration/test_worker_turn_outage_new.py",
     "tests/integration/test_worker_finished_answer_new.py",
     "tests/integration/test_worker_first_turn_permission_new.py",
     "tests/integration/test_worker_open_notice_new.py",
@@ -249,8 +252,8 @@ def test_the_mentions_and_answers_jobs_run_exactly_one_file_each(label, name):
     } <= rest
 
 
-def test_the_notices_job_runs_exactly_its_two_files():
-    """No other worker job has room for both in its 20 minutes (#1128). Every split that runs each
+def test_the_notices_job_runs_exactly_its_files():
+    """No other worker job has room for them in its 20 minutes (#1128, #1176). Every split that runs each
     file once passes the first check, also one that puts them back into another job."""
     for file in NOTICE_FILES:
         assert (ROOT / file).is_file(), file
@@ -338,11 +341,12 @@ def test_the_two_long_outage_files_do_not_share_a_job():
     launch, turn = (f"tests/integration/test_worker_{name}_outage.py" for name in ("launch", "turn"))
     assert (ROOT / launch).is_file() and (ROOT / turn).is_file()
     lifecycle = worker_files_of("3 · Linux ST · Workers · Lifecycle")
+    notices = worker_files_of("3 · Linux ST · Workers · Notices")
     rest = worker_files_of("3 · Linux ST · Workers")
-    assert launch in lifecycle and launch not in rest
-    assert turn in rest and turn not in lifecycle
-    # The exclusion takes that one file only.
-    assert "tests/integration/test_worker_launch_outage_new.py" in rest
+    assert launch in lifecycle and launch not in notices | rest
+    assert turn in notices and turn not in lifecycle | rest
+    # The exclusions take those two files only.
+    assert {f"tests/integration/test_worker_{name}_outage_new.py" for name in ("launch", "turn")} <= rest
 
 
 def test_every_path_and_exclusion_of_these_jobs_names_an_existing_file():
@@ -552,7 +556,7 @@ def test_the_check_of_the_notices_job_fails_when_its_files_change(breakage, file
     monkeypatch.setitem(globals(), "jobs", lambda: broken)
     test_every_system_test_file_runs_in_exactly_one_job()
     with pytest.raises(AssertionError):
-        test_the_notices_job_runs_exactly_its_two_files()
+        test_the_notices_job_runs_exactly_its_files()
 
 
 @pytest.mark.parametrize("breakage", ["back_in_the_remainder", "in_lifecycle", "a_later_file"])
@@ -579,21 +583,30 @@ def test_the_check_of_the_local_errors_job_fails_when_its_file_changes(breakage,
         test_the_local_errors_job_runs_exactly_its_file()
 
 
-@pytest.mark.parametrize("breakage", ["back_in_the_remainder", "both_moved"])
+@pytest.mark.parametrize("breakage", ["back_in_the_remainder", "both_moved", "both_in_notices"])
 def test_the_check_of_the_outage_files_fails_when_they_share_a_job(breakage, monkeypatch):
-    """Both of these still run every file exactly once, so only that check can notice."""
-    real = jobs()
+    """Each of these still runs every file exactly once, so only that check can notice."""
+    broken = dict(jobs())
     launch, turn = (f"tests/integration/test_worker_{name}_outage.py" for name in ("launch", "turn"))
-    (own,) = [name for name in worker_jobs(real) if launch in pytest_command(real[name]).split()]
-    (rest,) = [name for name in worker_jobs(real) if shell_ignored(real[name])]
-    broken = dict(real)
-    for name, separator in ((own, " "), (rest, ":")):
-        assert broken[name].count(launch) == 1, name
-        if breakage == "both_moved":
-            broken[name] = broken[name].replace(launch, f"{launch}{separator}{turn}")
-        else:
-            broken[name] = broken[name].replace(f"{launch}{separator if name == rest else ''}", "")
+    (own,) = [name for name in worker_jobs(broken) if launch in pytest_command(broken[name]).split()]
+    (rest,) = [name for name in worker_jobs(broken) if shell_ignored(broken[name])]
+    for name, file in ((own, launch), (NOTICES, turn), (rest, launch), (rest, turn)):
+        assert broken[name].count(file) == 1, (name, file)
+    if breakage == "both_moved":
+        broken[NOTICES] = broken[NOTICES].replace(turn, "")
+        broken[own] = broken[own].replace(launch, f"{launch} {turn}")
+    elif breakage == "both_in_notices":
+        broken[own] = broken[own].replace(launch, "")
+        broken[NOTICES] = broken[NOTICES].replace(turn, f"{turn} {launch}")
+    else:
+        for name, file in ((own, launch), (NOTICES, turn)):
+            broken[name] = broken[name].replace(file, "")
+            broken[rest] = broken[rest].replace(f"{file}:", "")
     monkeypatch.setitem(globals(), "jobs", lambda: broken)
     test_every_system_test_file_runs_in_exactly_one_job()
+    together = [name for name in worker_jobs(broken)
+                if all(covers(pytest_command(broken[name]), file, tuple(shell_ignored(broken[name])))
+                       for file in (launch, turn))]
+    assert len(together) == 1
     with pytest.raises(AssertionError):
         test_the_two_long_outage_files_do_not_share_a_job()
