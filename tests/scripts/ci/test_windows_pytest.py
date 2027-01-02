@@ -260,6 +260,9 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
     assert windows.count(f"python -m pytest {options}") == 9
     assert windows.count("-p no:cacheprovider") == 9
+    # The steps dump through tests/_stacks.py, which holds the GIL; faulthandler's timer
+    # reads running threads without it and can hang or crash a slow but busy run (#902).
+    assert "faulthandler" not in windows
     # The plugin reads the listed exclusions; the step that runs them must not load it.
     assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 9
     assert windows.count("-p scripts.ci.windows_pytest") == 9

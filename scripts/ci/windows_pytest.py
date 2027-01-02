@@ -43,8 +43,8 @@ PREFIXES = ("covered-by:", "no-equivalent:")
 # The options every Windows pytest step uses; pr.yml's main steps spell out the same ones
 # (tests/scripts/ci/test_windows_pytest.py checks that they match).
 PYTEST_OPTIONS = (
-    "-v", "-rfEs", "--continue-on-collection-errors", "-o", "faulthandler_timeout=300",
-    "-p", "no:cacheprovider",
+    "-v", "-rfEs", "--continue-on-collection-errors", "-o", "stall_dump_timeout=300",
+    "-p", "tests._stall_dump", "-p", "no:cacheprovider",
 )
 # Seconds for all of run-excluded. The rest of the step's 5 minutes is for starting it, and for
 # stopping a hung test and reporting it: the step's own limit would fail the job.
@@ -222,7 +222,7 @@ def _run_excluded(args: argparse.Namespace) -> int:
         return 0
     command = [
         # A dump at 120 s still prints inside the excluded step's 5-minute limit.
-        sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "faulthandler_timeout=120",
+        sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "stall_dump_timeout=120",
         "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
     ]
     code = _call(command, deadline - time.monotonic())

@@ -29,10 +29,12 @@ def stacks():
 
 
 @contextmanager
-def log_stacks(label, interval, write):
+def log_stacks(label, interval, write, name="log-stacks"):
     """Call ``write`` with ``label`` and the stacks each ``interval`` seconds until the end.
 
     ``write`` takes one text without a final newline, and is called on another thread.
+    ``name`` is that thread's name; a caller that keeps its watcher for longer than one
+    block gives it a name of its own, so that a block's own thread stays recognisable.
     """
     ended = threading.Event()
 
@@ -41,7 +43,7 @@ def log_stacks(label, interval, write):
             with suppress(OSError):  # such as a full disk; the next one may succeed
                 write(f"{label} is still running\n{stacks()}")
 
-    thread = threading.Thread(target=watch, name="log-stacks", daemon=True)
+    thread = threading.Thread(target=watch, name=name, daemon=True)
     thread.start()
     try:
         yield

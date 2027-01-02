@@ -110,3 +110,31 @@ def test_the_stacks_of_a_busy_scenario_change_no_result(tmp_path, passes):
     assert log.splitlines()[-1].split(" ", 1)[1].startswith("NS-X ended after"), log[-2000:]
     (row,) = json.loads((results / "nightly" / "scenarios.json").read_text(encoding="utf-8"))["scenarios"]
     assert row["status"] == ("pass" if passes else "fail")
+
+
+def _plugin_run(tmp_path, timeout, seconds):
+    """pytest in a child, with the plugin of #902 and a test that sleeps ``seconds``."""
+    (tmp_path / "test_slow.py").write_text(
+        f"import time\n\n\ndef test_slow():\n    time.sleep({seconds})\n", encoding="utf-8"
+    )
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "test_slow.py", "-q", "--rootdir", str(tmp_path),
+         "-p", "no:cacheprovider", "-p", "tests._stall_dump",
+         "-o", f"stall_dump_timeout={timeout}"],
+        cwd=tmp_path, check=False, capture_output=True, text=True,
+        timeout=allow(4 * PROCESS_START_TIMEOUT),
+        env=minimal_env({"PYTHONPATH": str(SCENARIOS.parents[1])}),  # for tests._stall_dump
+    )
+
+
+def test_the_pytest_plugin_dumps_a_slow_test_and_stays_quiet_at_zero(tmp_path):
+    """The nine Windows steps load it: the dump must reach the job's console."""
+    dumped = _plugin_run(tmp_path, 1, 2.0)
+    assert dumped.returncode == 0, dumped.stdout + dumped.stderr
+    # The process's own stderr: pytest prints nothing of a passing test's captured output.
+    assert "::test_slow after 1s is still running" in dumped.stderr
+    assert "most recent call first" in dumped.stderr
+
+    quiet = _plugin_run(tmp_path, 0, 0.1)
+    assert quiet.returncode == 0, quiet.stdout + quiet.stderr
+    assert "stall dump" not in quiet.stderr

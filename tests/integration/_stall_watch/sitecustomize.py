@@ -2,15 +2,20 @@
 
 Loaded by the child through PYTHONPATH only when test_loop.process starts
 teamup_client.main on Windows. It keeps the ``-m`` launch shape (the release
-witness patches those launches), arms faulthandler for the startup window,
-and cancels the timer as soon as the Client's IPC endpoint accepts connections.
+witness patches those launches), arms a repeating stack dump for the startup
+window, and stops it as soon as the Client's IPC endpoint accepts connections.
+
+The dump is the shared one of ``tests/_stacks.py``: a daemon thread that writes
+``sys._current_frames()`` while it holds the GIL. ``faulthandler.dump_traceback_later``
+read running threads' frames without the GIL, which could hang the timer thread for ever
+or crash a Client that was slow but busy (#902). It cannot show a thread that blocks in C
+while that thread holds the GIL.
 
 The endpoint file is stat-stamped first: on a restart it is the previous
 Client's endpoint, and opening it while unchanged can block the restarting
 Client's own unlink of that file.
 """
 
-import faulthandler
 import importlib.util
 import json
 import os
@@ -22,9 +27,27 @@ import time
 FLAG = "TEAMUP_TEST_CLIENT_STALL_DUMP"
 SECONDS_ENV = "TEAMUP_TEST_CLIENT_STALL_SECONDS"
 DEFAULT_SECONDS = 12.0
-# Keep watching for readiness well past the dump interval so a late cancel
-# stops the repeating dump; the watcher exits at this cap regardless.
+# Keep watching for readiness well past the dump interval so a late answer stops the
+# repeating dump; the watcher, and the dump with it, ends at this cap regardless.
 READY_POLL_CAP_SECONDS = 300.0
+DUMP_LABEL = "stall-watch: the Client's startup"
+
+
+def _stacks():
+    """The shared helper, by path: only this folder is on the child's PYTHONPATH."""
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, "_stacks.py"
+    )
+    spec = importlib.util.spec_from_file_location("teamup_test_stacks", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def say(text):
+    """One dump, written whole: ``log_stacks`` calls this on its own thread."""
+    sys.stderr.write(f"{text}\n")
+    sys.stderr.flush()
 
 
 def config_argument(argv):
@@ -44,9 +67,9 @@ def endpoint_stamp(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def cancel_when_ready(endpoint, seconds):
+def wait_until_ready(endpoint, seconds, initial):
+    """Return once the endpoint accepts a connection, or when the cap is reached."""
     deadline = time.monotonic() + max(seconds, READY_POLL_CAP_SECONDS)
-    initial = endpoint_stamp(endpoint)
     while time.monotonic() < deadline:
         if endpoint_stamp(endpoint) == initial:
             time.sleep(0.05)
@@ -59,8 +82,21 @@ def cancel_when_ready(endpoint, seconds):
         except (OSError, ValueError, KeyError, TypeError):
             time.sleep(0.05)
             continue
-        faulthandler.cancel_dump_traceback_later()
         return
+
+
+def dump_until_ready(endpoint, seconds):
+    """Every thread's stacks, every ``seconds`` seconds, until the endpoint answers.
+
+    It also ends at the cap of ``READY_POLL_CAP_SECONDS``, which is when the readiness
+    watch gives up: an endpoint that never answers is not watched for ever.
+
+    The endpoint's stamp is taken before the helper is loaded, so that an endpoint
+    replaced while this thread starts is still seen as a replacement.
+    """
+    initial = endpoint_stamp(endpoint)
+    with _stacks().log_stacks(DUMP_LABEL, seconds, say):
+        wait_until_ready(endpoint, seconds, initial)
 
 
 def watch(argv):
@@ -76,9 +112,9 @@ def watch(argv):
         return
     seconds = float(os.environ.get(SECONDS_ENV, DEFAULT_SECONDS))
     print(f"stall-watch armed: {seconds}s", file=sys.stderr, flush=True)
-    faulthandler.dump_traceback_later(seconds, exit=False, repeat=True)
     threading.Thread(
-        target=cancel_when_ready, args=(endpoint, seconds), daemon=True
+        target=dump_until_ready, args=(endpoint, seconds),
+        name="teamup-test-client-stall-watch", daemon=True,
     ).start()
 
 
