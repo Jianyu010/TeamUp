@@ -9,6 +9,7 @@ before it reports ready, and that the Windows TCP endpoint check is unchanged.
 import json
 import os
 import socket
+import tempfile
 import types
 from pathlib import Path
 
@@ -58,10 +59,10 @@ def _fake_unix_socket_module(outcomes):
 
 
 def test_client_is_ready_waits_for_unix_socket_to_listen(tmp_path, monkeypatch):
-    path = tmp_path / "client.sock"
     if not hasattr(socket, "AF_UNIX"):
         # Windows has no AF_UNIX here: stand in for the bound socket file with a
         # file whose is_socket() is true, and for the connection with a fake.
+        path = tmp_path / "client.sock"
         path.write_bytes(b"")
         fake, created, _pairs = _fake_unix_socket_module(
             [ConnectionRefusedError(61, "Connection refused"), None]
@@ -74,21 +75,25 @@ def test_client_is_ready_waits_for_unix_socket_to_listen(tmp_path, monkeypatch):
         assert len(created) == 2
         assert all(sock.closed for sock in created)
         return
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        listener.bind(os.fspath(path))
-        assert path.is_socket()
-        # The file exists after bind, before chmod and listen().
-        assert client_is_ready(path) is False
-        path.chmod(0o600)
-        # Private now, but listen() has not been called yet.
-        assert client_is_ready(path) is False
-        listener.listen(1)
-        assert client_is_ready(path) is True
-    finally:
-        listener.close()
-    if path.exists():
-        assert client_is_ready(path) is False
+    # macOS pytest's tmp_path under /private/var/folders can be longer than the
+    # AF_UNIX path limit; a short folder under /tmp keeps the socket path short.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="tu-") as directory:
+        path = Path(directory) / "client.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(os.fspath(path))
+            assert path.is_socket()
+            # The file exists after bind, before chmod and listen().
+            assert client_is_ready(path) is False
+            path.chmod(0o600)
+            # Private now, but listen() has not been called yet.
+            assert client_is_ready(path) is False
+            listener.listen(1)
+            assert client_is_ready(path) is True
+        finally:
+            listener.close()
+        if path.exists():
+            assert client_is_ready(path) is False
 
 
 def test_client_is_ready_closes_each_unix_probe_and_handles_connect_errors(
