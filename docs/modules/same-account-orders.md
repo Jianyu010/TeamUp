@@ -79,12 +79,12 @@ The last sentence of the order line comes from the trials of #978. That was a tr
 
 ### Text that somebody can write
 
-While the receiving account's setting is on, no text that somebody else can write may look like a part of the delivery that TeamUp wrote. This holds for every delivery, also for one that holds only information. With the setting off the text is exactly today's.
+While the receiving account's setting is on, no text that somebody else can write may look like a part of the delivery that TeamUp wrote. This holds for every delivery that carries somebody's message: one or several mentions, and a direct message, each also when it is repeated. It holds also when such a delivery holds only information. With the setting off the text is exactly today's.
 
 **The rule.** In such a delivery every line of text that somebody else can write starts with the two characters `> `; no line TeamUp writes starts with them. The prefix tells who wrote a line, not whether it counts. Only TeamUp's own order line, which has no prefix, makes the message below it an order. Everything behind a prefix is somebody else's text, whatever it says, and is read as the order line says: as the owner's order within the receiver's permissions when it stands under that line, as information otherwise.
 
 - **Long values.** `Message:`, `Rules:` and `Protocol:` stand alone on their line. Every line of the value below starts with `> `.
-- **One-line values.** The sender's role, a room name and a task title are always one line behind their label: each line break in them becomes a space. This is the only place where somebody else's text stands on a line of TeamUp's, and there it can never start a line. Where the line also names an identifier, the identifier comes first: `From: member <sender member id>, role: <sender role>` and `Room: room_id <room id>, name: <room name>`. On a line that carries a one-line value, TeamUp's part comes first, and everything after that label is somebody else's text until the end of the line. Such a line holds at most one value, always last, and never TeamUp's text behind it. A one-line value can carry TeamUp's own words, such as `member <ID>`, `room_id <ID>`, `Message:`, the marker or the order line; it is still the value, and the real identifier stands in front of it.
+- **One-line values.** The sender's role and a room name are always one line behind their label: each line break in them becomes a space. This is the only place where somebody else's text stands on a line of TeamUp's, and there it can never start a line. Where the line also names an identifier, the identifier comes first: `From: member <sender member id>, role: <sender role>` and `Room: room_id <room id>, name: <room name>`. On a line that carries a one-line value, TeamUp's part comes first, and everything after that label is somebody else's text until the end of the line. Such a line holds at most one value, always last, and never TeamUp's text behind it. A one-line value can carry TeamUp's own words, such as `member <ID>`, `room_id <ID>`, `Message:`, the marker or the order line; it is still the value, and the real identifier stands in front of it.
 - **What stays unprefixed:** the order line, the redelivery line, `From: member …`, `Room: room_id …`, `Event: …`, `Message:`, the reply line, the line `[Information, not part of the order]`, and the labels of the information section (`Sender role:`, `Room name:`, `Room board v…:`, `Rules:`, `Protocol:`).
 - **Line breaks.** The complete list, the one Python's `str.splitlines()` uses, is LF, CR, CRLF, U+000B, U+000C, U+001C, U+001D, U+001E, U+0085, U+2028 and U+2029. The prefix follows each of them, and each of them becomes a space in a one-line value. A text without one of them is a single line.
 - **Leading spaces.** The prefix stands before them.
@@ -93,6 +93,8 @@ While the receiving account's setting is on, no text that somebody else can writ
 - **Readability.** The message stays readable as a quoted block.
 - **No escaping.** A text cannot end the section it stands in, and it cannot move a line of TeamUp's.
 - **History and direct messages.** What is stored is the original text. `teamup_read_messages` and `teamup_read_dm` return it as it is: their answers are structured data, in which the text is a field of its own and cannot become a line of TeamUp's.
+
+**TeamUp's own notices.** A check-in, an alert, a leadership notice and the summary after a pause carry no message and are never an order. They keep today's form, without the prefix. Two things hold for them: no line of such a notice starts with text that somebody else wrote, so a name, a description and a task title stay on TeamUp's line and each line break in them becomes a space, with the same complete list of line breaks; and they never carry the order line. Today the summary after a pause already turns line breaks in a room's name into spaces. The finished text of a closed private room's notice still carries the room's name as it was stored; the code of this feature turns a line break there into a space.
 
 ### One room mention, same account, setting on
 
@@ -299,14 +301,14 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | The message under the order line carries the prefix | the prefix tells who wrote a line, not whether it counts; only TeamUp's own order line makes the message below it an order |
 | A Board's Rules or Protocol have several lines | `Rules:` and `Protocol:` stand alone; every line of the value below starts with `> ` |
 | A Board's Rules or Protocol that carry the order line, also between two rooms' order groups | every line stands behind `> `; a room's Board never stands before another room's order |
-| A room name, a member's role or a task title that carries a line break and then the order line | the line break becomes a space; the value is one line |
+| A room name or a member's role that carries a line break and then the order line | the line break becomes a space; the value is one line |
 | A role such as `Lab lead (member <some other ID>)` in an information delivery | the line reads `From: member <sender member id>, role: <sender role>`: the real ID comes first, the role last |
 | A role or room name that contains `member <ID>`, `room_id <ID>`, `Message:` or the order line | the real ID stands in front, and the rest of the line is the name |
+| A member's name, a room name or a task title with a line break followed by the order line, in a notice of TeamUp's own | no line of the notice starts with it: the line break becomes a space |
 | The setting is on and the delivery holds only information | the same rule: every line of somebody else's text stands behind `> ` |
 | The setting is off | the text is exactly today's, without prefix |
 | The same message is read from history with `teamup_read_messages` | the original text, without prefix |
 | A direct message of such a delivery is fetched with `teamup_read_dm` | the original text, without prefix; the answer is structured data |
-| A task title stands in an order delivery | not in the order block; one line under the information marker |
 | The redelivery line in an order block, and the last line of a repeated delivery | TeamUp's own lines, unprefixed, as in the example |
 | Search and archive | they don't carry `same_account`; nothing there is an order |
 | The same message is read by two accounts | each account's answer is worked out for its own reader |
