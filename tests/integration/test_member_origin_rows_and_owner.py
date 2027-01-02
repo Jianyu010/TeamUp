@@ -25,6 +25,7 @@ from test_member_origin_approval import (
     posix_terminal,
     posix_workers,
     static_member,
+    undecided,
     unknown_member,
     worker_desk,  # noqa: F401 - a fixture
 )
@@ -61,8 +62,7 @@ class Pair:
         self.session = str(uuid4())
         with pytest.raises(ClientError) as refused:
             self.ask("list_rooms")
-        assert refused.value.code == "session_pending"
-        desk.decide(self.session)
+        assert refused.value.code == "not_registered"  # It has joined by itself (joining.md, the rule).
         self.reader = self.ask("register", name="Careful Reader", description="Reads.")["member_id"]
         room = self.ask("create_room", name="Review")["room_id"]
         self.ask("ack_board", room_id=room, version=self.ask("get_board", room_id=room)["version"])
@@ -448,8 +448,7 @@ def said_in_one_line(done, *shown):
 
 
 def test_an_approval_with_the_empty_device_as_input_is_written(desk):  # noqa: F811
-    with desk.client():
-        session = desk.knock()
+    with undecided(desk) as session:
         done = desk.command("approve", "ordinary", session)
         assert done.returncode == 0, done.stderr
         assert (desk.state(session), desk.proofs()) == ("approved", 0)
@@ -499,7 +498,7 @@ def test_the_proof_survives_the_released_client_only_where_nothing_was_decided(d
             desk.decide(decided, state)
         older_member = desk.register(enrolled, name="Quick Writer")
         assert {body.get("origin") for _, body in desk.enrollments(enrolled)} == {None}
-        late = desk.knock()  # A row that v0.5.3 writes itself.
+        late = desk.knock(waits=True)  # A row that v0.5.3 writes itself.
         desk.decide(late)
         assert desk.sql("SELECT COUNT(*) FROM session_proofs WHERE session_key IN (?, ?)", decided, late) == [(0,)]
         assert desk.sql("SELECT COUNT(*) FROM session_proofs WHERE session_key = ?", waiting) == [(1,)]

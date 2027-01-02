@@ -189,7 +189,6 @@ async def _point(ws, count, pings, timeout, poll_interval):
         {
             "binding_key": install_key,
             "harness_instance_id": "session-pings",
-            "auto_approve": True,
         }
     ]
     # Native Windows accepts no harness socket address (wake_driver.owned_socket),
@@ -214,8 +213,11 @@ async def _point(ws, count, pings, timeout, poll_interval):
         assert_isolated_drivers(
             config, ("claude-code", "dsh") if windows else ("claude-code",)
         )
-        client.config_path.write_text(json.dumps(config))
         server.start()
+        # Signed in, the sessions join by themselves (docs/modules/joining.md).
+        config.pop("enrollment_key", None)
+        config["account_token"] = server.account_key(client.name)
+        client.config_path.write_text(json.dumps(config))
         client.start()
         async with AsyncExitStack() as stack:
             calls = []

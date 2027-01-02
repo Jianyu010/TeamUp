@@ -30,7 +30,7 @@ from tests._source import CLIENT_PYTHONPATH
 def test_per_call_bridge():
     async def exercise():
         port = available_port()
-        dev = InstallDeveloper(tmp_path, "alice", port, auto_approve=True)
+        dev = InstallDeveloper(tmp_path, "alice", port)  # Only the old shared key, so every chat waits.
         data = json.loads(dev.config_path.read_text())
         data["installs"][0]["harness_instance_id"] = "ag-local"
         pending_key = secrets.token_urlsafe(32)
@@ -38,7 +38,6 @@ def test_per_call_bridge():
             {
                 "binding_key": pending_key,
                 "harness_instance_id": "ag-pending",
-                "auto_approve": False,
             }
         )
         dev.config_path.write_text(json.dumps(data))
@@ -152,6 +151,10 @@ def test_per_call_bridge():
                             },
                         )
                         assert receipt["conversation"] == first
+                    for conversation in (first, second):
+                        waiting = await mcp.call_tool(name, await hook(conversation, name, args))
+                        assert waiting.isError and "session_pending" in waiting.content[0].text
+                        dev.owner("sessions", "--config", str(dev.config_path), "approve", "ag-local", conversation)
                     a, b = await asyncio.gather(
                         hook(first, name, args | {"toolSummary": "Register an agent"}),
                         hook(second, name, args, lazy=True),

@@ -160,13 +160,42 @@ class Desk:
         return asyncio.run(call(
             self.dev.socket_path, owner_key(read_config(self.dev.config_path)), method, params))
 
-    def knock(self, install="ordinary"):
-        """A new session that nobody has approved."""
-        session = str(uuid4())
+    def knock(self, install="ordinary", *, waits=False):
+        """A new session that makes its first call, and that nobody has decided on.
+
+        With an account sign-in it joins by itself and only isn't a member yet. It ``waits`` with the
+        key of a worker installation, with an older Client, and without a sign-in (joining.md).
+        """
+        session, proofs = str(uuid4()), self.proofs()
         with pytest.raises(ClientError) as refused:
             self.ask(session, "list_rooms", install)
-        assert refused.value.code == "session_pending"
+        expected = ("session_pending", "pending") if waits else ("not_registered", "approved")
+        assert (refused.value.code, self.state(session)) == expected
+        assert self.proofs() == proofs
         return session
+
+    def waiting(self):
+        """A session of the ordinary installation that waits since before the person signed in.
+
+        The profile had only the old shared key then. After the sign-in the session goes on waiting
+        until its own next call, so the owner can still decide first (joining.md, "Who can and can't
+        get in" and "Updating and going back"). The Client must not run yet.
+        """
+        with self.signed_out():
+            return self.knock(waits=True)
+
+    @contextmanager
+    def signed_out(self):
+        """The Client runs with only the old shared key, which proves no person."""
+        signed_in = self.dev.config_path.read_text()
+        config = json.loads(signed_in)
+        del config["account_token"]
+        self.dev.config_path.write_text(json.dumps(config | {"enrollment_key": secrets.token_urlsafe(32)}))
+        try:
+            with self.client():
+                yield
+        finally:
+            self.dev.config_path.write_text(signed_in)
 
     def decide(self, session, state="approved", install="ordinary", **fields):
         return self.owner("decide_session", harness_instance_id=install, session_key=session, state=state, **fields)
@@ -269,6 +298,19 @@ class Desk:
         return self.recorded(session, install)[0]
 
 
+@contextmanager
+def undecided(desk, came="waiting"):
+    """The signed-in Client runs, and nobody has decided on this session."""
+    session = desk.waiting() if came == "waiting" else None
+    with desk.client():
+        session = session or desk.knock()
+        assert (desk.state(session), desk.proofs()) == ({"waiting": "pending", "joined": "approved"}[came], 0)
+        yield session
+
+
+CAME = pytest.mark.parametrize("came", ["waiting", "joined"])
+
+
 @pytest.fixture
 def desk():
     with short_socket_dir() as root:
@@ -300,9 +342,11 @@ def automatic(desk, value):
 # The owner's own decision
 
 
-def test_only_an_explicit_decision_of_the_owner_makes_a_normal_member(desk):
-    with desk.client():
-        session = desk.approved_by_owner()
+@CAME
+def test_only_an_explicit_decision_of_the_owner_makes_a_normal_member(desk, came):
+    with undecided(desk, came) as session:
+        desk.decide(session, owner_decision=True)
+        assert (desk.state(session), desk.proofs()) == ("approved", 1)
         member = desk.register(session)
         assert desk.kinds_sent(session) == {"normal"}
         assert {path for path, _ in desk.enrollments(session)} == {PROVISION}
@@ -312,11 +356,11 @@ def test_only_an_explicit_decision_of_the_owner_makes_a_normal_member(desk):
         assert desk.recorded(session) == ("normal", 0)
 
 
+@CAME
 @pytest.mark.parametrize("fields", [{}, {"owner_decision": False}], ids=["missing", "off"])
-def test_an_approval_without_the_owners_word_leaves_no_proof(desk, fields):
+def test_an_approval_without_the_owners_word_leaves_no_proof(desk, fields, came):
     """The supervisor and every older program approve this way."""
-    with desk.client():
-        session = desk.knock()
+    with undecided(desk, came) as session:
         assert desk.decide(session, **fields) == {"state": "approved"}
         assert desk.proofs() == 0
         desk.register(session, name="Normal session")
@@ -325,12 +369,19 @@ def test_an_approval_without_the_owners_word_leaves_no_proof(desk, fields):
 
 
 def test_a_session_cannot_decide_for_the_owner(desk):
-    with desk.client():
-        session = desk.knock()
+    def refused(session, state):
         with pytest.raises(ClientError):
             desk.ask(session, "decide_session", harness_instance_id="ordinary", session_key=session,
                      state="approved", owner_decision=True)
-        assert (desk.state(session), desk.proofs()) == ("pending", 0)
+        assert (desk.state(session), desk.proofs()) == (state, 0)
+
+    with desk.signed_out():
+        refused(desk.knock(waits=True), "pending")
+    with desk.client():
+        session = desk.knock()
+        refused(session, "approved")
+        desk.decide(session, "rejected")
+        refused(session, "rejected")
         desk.decide(session, owner_decision=True)
         for field in ({"origin": "normal"}, {"owner_decision": True}):
             with pytest.raises(ClientError) as refused:
@@ -357,8 +408,7 @@ def test_taking_the_approval_back_ends_the_proof_and_a_new_decision_writes_it_ag
 
 @posix_terminal
 def test_approve_at_a_terminal_asks_and_yes_writes_the_proof(desk):
-    with desk.client():
-        session = desk.knock()
+    with undecided(desk) as session:
         code, _ = desk.at_terminal("approve", "ordinary", session, answer="yes\n", about=session)
         assert code == 0
         assert (desk.state(session), desk.proofs()) == ("approved", 1)
@@ -369,15 +419,14 @@ def test_approve_at_a_terminal_asks_and_yes_writes_the_proof(desk):
 @posix_terminal
 @NOT_YES
 def test_approve_at_a_terminal_writes_nothing_without_a_yes(desk, answer):
-    with desk.client():
-        session = desk.knock()
+    with undecided(desk) as session:
         desk.at_terminal("approve", "ordinary", session, answer=answer, about=session)
         assert (desk.state(session), desk.proofs()) == ("pending", 0)
 
 
-def test_approve_in_a_script_writes_the_state_alone_and_says_so(desk):
-    with desk.client():
-        session = desk.knock()
+@CAME
+def test_approve_in_a_script_writes_the_state_alone_and_says_so(desk, came):
+    with undecided(desk, came) as session:
         done = desk.command("approve", "ordinary", session)
         assert done.returncode == 0, done.stderr
         assert (desk.state(session), desk.proofs()) == ("approved", 0)
@@ -392,8 +441,12 @@ def test_approve_in_a_script_writes_the_state_alone_and_says_so(desk):
 
 
 def unknown_member(desk, session_install="ordinary", name="Reviewer"):
-    session = desk.knock(session_install)
-    desk.decide(session, install=session_install)
+    """A member whose kind nobody has confirmed: a chat that joined by itself, or a stray session of the
+    worker installation that somebody has let in."""
+    stray = session_install == "workers"
+    session = desk.knock(session_install, waits=stray)
+    if stray:
+        desk.decide(session, install=session_install)
     return session, desk.register(session, session_install, name)
 
 
@@ -717,7 +770,7 @@ def test_the_owner_cannot_vouch_for_a_worker_installation(worker_desk):
     desk = worker_desk
 
     def refused():
-        session = desk.knock("workers")
+        session = desk.knock("workers", waits=True)
         with pytest.raises(ClientError):
             desk.decide(session, install="workers", owner_decision=True)
         assert (desk.state(session), desk.proofs()) == ("pending", 0)
@@ -746,14 +799,13 @@ def test_the_owner_cannot_bind_a_worker_session_to_a_member(worker_desk):
     with client(desk.lab, "workers"):
         first, member = unknown_member(desk)
         desk.ask(first, "release_binding")
-        worker = desk.knock("workers")
+        worker = desk.knock("workers", waits=True)
         desk.decide(worker, install="workers")
         for force in ([], ["--force"]):
             done = desk.command("bind", "workers", worker, member, *force)
             assert done.returncode != 0, done.stdout
             assert desk.ask(worker, "binding_status", "workers")["state"] != "bound"
         successor = desk.knock()
-        desk.decide(successor)
         assert desk.command("bind", "ordinary", successor, member).returncode == 0
         assert desk.ask(successor, "binding_status")["bound_member"]["member_id"] == member
 

@@ -145,6 +145,9 @@ ROUTES = (
         {**FOCUSED, "membership_id": MEMBERSHIP},
     ),
     Route("/api/sessions/retire", (call("reader.session_action", SESSION, None, None),), {"session": SESSION}),
+    # New chats (joining.md, "Seeing who joined, and removing a chat").
+    Route("/api/sessions/remove", (call("reader.session_remove", SESSION),), {"session": SESSION}),
+    Route("/api/sessions/seen", (call("reader.sessions_seen", [SESSION]),), body={"sessions": [SESSION]}),
     Route("/api/room-archive", (call("reader.archive_room", SESSION, ROOM),), FOCUSED),
     Route(
         "/api/room-members/remove", (call("reader.remove_room_member", SESSION, ROOM, MEMBER, MEMBERSHIP),),

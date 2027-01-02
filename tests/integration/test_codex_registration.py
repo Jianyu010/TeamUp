@@ -14,6 +14,7 @@ from test_loop import (
     available_port,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     wait_for_start,
 )
@@ -100,7 +101,8 @@ def create_workspace_escape(outside, escape):
 @pytest.mark.parametrize("command", ["codex-hook", "claude-hook"])
 def test_hook_requires_workspace_opt_in(command):
     async def verify(root):
-        developer = InstallDeveloper(root, "operator", available_port(), auto_approve=True)
+        developer = InstallDeveloper(root, "operator", available_port())
+        seed_accounts(private_data_dir(root) / "server.db", developer)
         configure(developer)
         workspace = developer.config_path.parent
         outside = root / "operator-other"
@@ -127,7 +129,8 @@ def test_hook_requires_workspace_opt_in(command):
 
 
 async def check_auto_registration(root, port):
-    developer = InstallDeveloper(root, "operator", port, auto_approve=True)
+    developer = InstallDeveloper(root, "operator", port)
+    seed_accounts(private_data_dir(root) / "server.db", developer)
     legacy_thread, new_thread = str(uuid4()), str(uuid4())
     legacy_key = secrets.token_urlsafe(32)
     configure(

@@ -16,6 +16,7 @@ from test_loop import (
     available_port,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     tool,
     wait_for_start,
@@ -138,7 +139,8 @@ def run(exercise):
 
 
 def pinned_install(root, port):
-    dev = InstallDeveloper(root, "alice", port, auto_approve=True)
+    dev = InstallDeveloper(root, "alice", port)
+    seed_accounts(private_data_dir(root) / "server.db", dev)
     data = json.loads(dev.config_path.read_text())
     data["installs"][0]["harness_instance_id"] = "ag-local"
     dev.config_path.write_text(json.dumps(data))
@@ -165,9 +167,8 @@ def test_live_pinned_entry_is_never_routed_to_a_newer_conversation():
                     # the pinned conversation, never as the most recent one, and says so.
                     for name, params in CALLS:
                         result = await shared.call_tool("teamup_" + name, params)
-                        if name != "release_binding":  # Needs an account in this fixture.
-                            assert not result.isError
-                            assert notice(first) in [item.text for item in result.content]
+                        assert not result.isError, result.content
+                        assert notice(first) in [item.text for item in result.content]
                         if name == "register":
                             assert result.structuredContent["member_id"] == old["member_id"]
                         if name == "binding_status":
@@ -176,7 +177,8 @@ def test_live_pinned_entry_is_never_routed_to_a_newer_conversation():
                             assert status["bound_member"]["member_id"] == old["member_id"]
                     # Nothing the pinned calls did touched the second conversation.
                     assert dev.sessions()[second] == before[second]
-                    # Other tools carry no notice.
+                    # Other tools carry no notice. They need the member, which the pinned chat has released.
+                    await tool(shared, "connect_binding", member_id=old["member_id"])
                     rooms = await shared.call_tool("teamup_list_rooms", {})
                     assert not rooms.isError
                     assert all("pins" not in item.text for item in rooms.content)

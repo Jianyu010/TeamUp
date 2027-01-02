@@ -143,7 +143,10 @@ test("relays named reads and writes with the main process credential", async (t)
   const leave = "/api/sessions/leave?session=local&room=room";
   const retire = "/api/sessions/retire?session=local";
   assert.equal((await handle(consoleRequest(archive))).status, 200);
-  for (const action of [leave, retire]) {
+  // Without these two, Remove and the New marks work in a browser but not in the app (joining.md).
+  const removal = "/api/sessions/remove?session=local";
+  const seen = "/api/sessions/seen";
+  for (const action of [leave, retire, removal, seen]) {
     assert.equal((await handle(consoleRequest(action, { method: "POST" }))).status, 409);
     assert.equal((await handle(consoleRequest(action))).status, 404);
     assert.equal((await handle(consoleRequest(action, { method: "POST" }, "https://example.org"))).status, 403);
@@ -229,7 +232,7 @@ test("relays named reads and writes with the main process credential", async (t)
     [notice, "GET", ""],
     [archive, "GET", ""],
     [leave, "POST", ""],
-    [retire, "POST", ""],
+    [retire, "POST", ""], [removal, "POST", ""], [seen, "POST", ""],
     ["/api/codex-owner-release", "GET", ""],
     ["/api/codex-owner-release", "POST", JSON.stringify({ enabled: true })],
     [releaseReview, "POST", "{}"],

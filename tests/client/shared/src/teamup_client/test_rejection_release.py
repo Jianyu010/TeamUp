@@ -150,9 +150,9 @@ class ReleaseServer:
 
 
 def manager_for(
-    store, server, *, legacy=False, auto_approve=True, account=ACCOUNT, installs=None, bindings=()
+    store, server, *, legacy=False, account=ACCOUNT, installs=None, bindings=()
 ):
-    install = Install("installer", "codex-mac", auto_approve=auto_approve)
+    install = Install("installer", "codex-mac")
     config = SimpleNamespace(
         server_url=SERVER,
         account_token=None if legacy else account,
@@ -177,6 +177,13 @@ def manager_for(
 
 async def resolve(manager, install):
     return await manager.resolve(IDENTITY, install, {"kind": "codex", "id": SESSION})
+
+
+async def waits(manager, install):
+    """The profile has only the old shared key, so a new session waits (docs/modules/joining.md)."""
+    with pytest.raises(ClientError) as pending:
+        await resolve(manager, install)
+    assert pending.value.code == "session_pending"
 
 
 async def enrolled(manager, install, server):
@@ -262,6 +269,9 @@ def test_a_release_that_cannot_be_made_stays_owed_and_never_delays_the_rejection
     async def scenario(store):
         server = ReleaseServer()
         manager, install = manager_for(store, server, legacy=obstacle == "legacy_enrollment_key")
+        if obstacle == "legacy_enrollment_key":
+            await waits(manager, install)
+            manager.decide_session(IDENTITY, "approved")
         session = await enrolled(manager, install, server)
         token = session.binding.member_token
         if obstacle == "account_disabled":
@@ -337,10 +347,10 @@ def test_rejecting_a_session_that_was_never_approved_owes_nothing(tmp_path, monk
 
     async def scenario(store):
         server = ReleaseServer()
-        manager, install = manager_for(store, server, auto_approve=False)
-        with pytest.raises(ClientError) as pending:
-            await resolve(manager, install)
-        assert pending.value.code == "session_pending"
+        # It has waited since before the person signed in, and goes on waiting until its own next call.
+        await waits(*manager_for(store, server, legacy=True))
+        manager, _ = manager_for(store, server)
+        assert store.session(*IDENTITY)["state"] == "pending"
         worker = asyncio.create_task(manager.release_rejected_sessions())
         try:
             # A pending session never reached the Server: nothing is owed or asked.
@@ -1431,6 +1441,74 @@ def test_rejecting_again_keeps_the_release_owed_for_a_credential_still_watched(
         clock.now += quiet - 1
         assert await manager.release_rejected(IDENTITY) == "pending"
         server.bound[own] = MEMBER  # The enrollment lands, and is released.
+        assert await manager.release_rejected(IDENTITY) == "released"
+        assert server.bound == {} and owing(store) == []
+
+    run(scenario, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "path", ["/members/me", f"/account/members/{MEMBER}/release", "the answer"],
+    ids=["asking who it is", "the release", "the answer"],  # MEMBER is new in every run.
+)
+def test_rejecting_again_does_not_interrupt_a_release_that_is_under_way(tmp_path, path):
+    """A repeat is no new decision (joining.md, "Removing a chat is one step", #983)."""
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        await enrolled(manager, install, server)
+        manager.decide_session(IDENTITY, "rejected")
+        repeats = []
+
+        def repeat():
+            repeats.append(manager.decide_session(IDENTITY, "rejected"))
+
+        if path == "the answer":  # The Server has released the member, and its answer is on the way.
+            server.answer_gate.clear()
+            attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+            await server.release_started.wait()
+            while server.bound:
+                await asyncio.sleep(0)
+            repeat()
+            server.answer_gate.set()
+        else:
+            server.on_request = lambda asked: asked == path and repeat()
+            attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+        assert await attempt == "released"
+        assert repeats == [{"state": "rejected", "server_release": "pending"}]
+        assert owing(store) == [] and len(server.releases) == 1
+
+        asked = list(server.requests)
+        assert manager.decide_session(IDENTITY, "rejected") == {"state": "rejected", "server_release": "none"}
+        assert await manager.release_rejected(IDENTITY) == "none"
+        assert owing(store) == [] and server.requests == asked
+
+    run(scenario, tmp_path)
+
+
+def test_rejecting_again_during_a_refused_attempt_starts_the_quiet_period_again(tmp_path, monkeypatch):
+    """The attempt would have been the last one. An enrollment that lands after the repeat is still released."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(_bindings, "monotonic", lambda: clock.now)
+    quiet = _bindings.REJECTED_RELEASE_QUIET_SECONDS
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await enrolled(manager, install, server)
+        server.bound.clear()  # The Server has not seen the enrollment yet.
+        manager.decide_session(IDENTITY, "rejected")
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        clock.now += quiet + 1
+
+        # The Client asks for the account last, after the refusals.
+        server.on_request = lambda path: path == "/auth/capabilities" and manager.decide_session(IDENTITY, "rejected")
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        server.on_request = None
+        clock.now += quiet - 1
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        assert owing(store) == [IDENTITY]
+        server.bound[session.binding.member_token] = MEMBER
         assert await manager.release_rejected(IDENTITY) == "released"
         assert server.bound == {} and owing(store) == []
 

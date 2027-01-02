@@ -233,7 +233,6 @@ def test_zcode_client_accepts_ipc_and_preserves_distinct_approved_sessions(tmp_p
     from teamup_client._config import Install
     from teamup_client._daemon import _request
     from teamup_client._notices import open_store
-    from teamup_client.ipc import ClientError
 
     install = Install("installation-key", "zcode-local")
     config = SimpleNamespace(
@@ -270,11 +269,9 @@ def test_zcode_client_accepts_ipc_and_preserves_distinct_approved_sessions(tmp_p
                 )
                 assert _request(payload)[3] == ref
                 identity, found = manager.identity(install.binding_key, ref)
-                with pytest.raises(ClientError) as pending:
-                    await manager.resolve(identity, found, ref)
-                assert pending.value.code == "session_pending"
-                manager.decide_session(identity, "approved")
+                # Signed in, the session joins by itself (docs/modules/joining.md, the rule).
                 session = await manager.resolve(identity, found, ref)
+                assert store.session(*identity)["state"] == "approved"
                 credentials.append(session.binding.member_token)
                 assert (
                     await manager.resolve(identity, found, ref)

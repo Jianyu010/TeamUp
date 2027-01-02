@@ -1,7 +1,6 @@
 """Real stdio peers, an approved installation and disposable client/server."""
 
 import asyncio
-import json
 import sys
 import tempfile
 from pathlib import Path
@@ -11,6 +10,7 @@ from test_loop import (
     available_port,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     tool,
     wait_for_start,
@@ -21,7 +21,8 @@ from test_wake import InstallDeveloper
 def test_dedicated_antigravity_conversations_survive_retirement():
     async def exercise(root):
         port = available_port()
-        dev = InstallDeveloper(root, "alice", port, auto_approve=True)
+        dev = InstallDeveloper(root, "alice", port)
+        seed_accounts(private_data_dir(root) / "server.db", dev)
         config = dev.config_path.read_bytes()
         first = "ABCD1234-1234-4ABC-ABCD-123456789ABC"
         second, third = str(uuid4()).upper(), str(uuid4())
@@ -45,7 +46,6 @@ def test_dedicated_antigravity_conversations_survive_retirement():
             "server/src",
             ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log",
-            {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": dev.enrollment_key})},
         ) as server:
             wait_for_start(lambda: tcp_is_ready(port), server)
             with dev.daemon():

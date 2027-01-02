@@ -412,12 +412,16 @@ function consoleOn(host) {
   const node = id => nodes.get(id) ?? nodes.set(id, Object.assign(element("div"), {id})).get(id);
   const answer = (path, limit) => { reads.push(path === "/api/connection" ? `${path} ${limit}` : path); return host(path); };
   let focus, timer;
+  const documentListeners = {};
   const body = element("body");
   const context = {
     URL, location: {href: "teamup://console/"}, AbortSignal: {timeout: limit => limit},
     fetch: async (url, {signal}) => answer(url.pathname, signal),
     clearTimeout() {}, changingConnection: false, clientStartup: node("client-startup"),
-    document: {hidden: false, body, get activeElement() { return focused ?? body; }},
+    document: {hidden: false, body, get activeElement() { return focused ?? body; },
+      addEventListener(type, listener) { (documentListeners[type] ??= []).push(listener); }},
+    listOpening: true, seenHere: new Set(), markedNew: new Set(), renderWorkspace() {},
+    sessionPage: workspace => ({sessions: workspace.sessions ?? []}),
     desktop: true, connectionUnsupported: false, managedConnection: undefined, connectionMessages: {},
     signOutReason: "", state: {workspace: {}}, stage: {hidden: true}, signIn: {hidden: true},
     refreshInterval: 5000, readOnly: () => true, shouldRefreshOnFocus: startupHidden => !startupHidden,
@@ -436,6 +440,7 @@ function consoleOn(host) {
   vm.runInNewContext(cut('get("client-startup-retry").addEventListener', "const adminEntry =") +
     cut("async function connectionRequest(", "async function changeConnection(") +
     cut("async function refresh(", "let copyFeedback;") +
+    cut("function openList()", "function renderNewCount()") +
     cut('window.addEventListener("focus"', 'window.addEventListener("blur"'), context);
   const step = async action => {
     reads.length = polls.length = 0;
@@ -445,6 +450,7 @@ function consoleOn(host) {
   };
   return {fx, node, step, context, tick: () => step(() => timer()),
     retry: () => step(() => node("client-startup-retry").fire("click")), focus: () => step(() => focus()),
+    visible: () => step(() => { for (const listener of documentListeners.visibilitychange) listener(); }),
     refresh: () => step(() => context.refresh()), again: () => step(() => fx.node("setup-retry").fire("click"))};
 }
 const SETUP = () => Response.json({state: "setup_required", intent: "disconnected"});
@@ -475,6 +481,20 @@ test("the setup screen reads on focus and is not polled", async () => {
   assert.equal(page.fx.node("connection-setup").hidden, true);
   // Outside setup the focus rule is unchanged.
   assert.deepEqual(await page.focus(), [[], []]);
+});
+
+test("a window that becomes visible marks nothing as seen and reads nothing while the setup screen is shown", async () => {
+  const page = consoleOn(SETUP);
+  await page.refresh();
+  assert.equal(page.fx.node("connection-setup").hidden, false);
+  // Everything else would allow it: a new chat is in the list that the page still holds.
+  Object.assign(page.context, {currentAuthority: "authorized", readOnly: () => false});
+  Object.assign(page.context.state, {page: "workspace", workspace: {sessions: [{id: "chat-1", new: true}]}});
+  assert.deepEqual(await page.visible(), [[], []]);
+  assert.equal(page.context.seenHere.size + page.context.markedNew.size, 0);
+  // The same page does mark it once the list can be seen.
+  page.context.stage.hidden = false;
+  assert.deepEqual(await page.visible(), [["/api/sessions/seen"], []]);
 });
 
 for (const [label, failed] of hosts) {

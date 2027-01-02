@@ -40,9 +40,10 @@ from tests._source import CLIENT_PYTHONPATH
 posix_workers = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
 
 
-def member_without_a_kind(desk, install="ordinary"):  # noqa: F811
-    session = desk.knock(install)
-    desk.decide(session, install=install)
+def member_without_a_kind(desk, install="ordinary", *, waits=False):  # noqa: F811
+    session = desk.knock(install, waits=waits)
+    if waits:
+        desk.decide(session, install=install)
     return session, desk.register(session, install)
 
 
@@ -143,7 +144,7 @@ def test_an_installation_with_sessions_of_its_own_is_set_up_for_workers_later(wo
 
     def is_for_workers():
         assert refused(desk, session, member, "workers") == "conflict"
-        newcomer, proofs = desk.knock("workers"), desk.proofs()
+        newcomer, proofs = desk.knock("workers", waits=True), desk.proofs()
         with pytest.raises(ClientError):
             desk.decide(newcomer, install="workers", owner_decision=True)
         assert (desk.state(newcomer), desk.proofs()) == ("pending", proofs)
@@ -253,7 +254,7 @@ def test_only_the_session_that_the_supervisor_registers_is_a_worker(worker_desk)
         (worker,), = desk.sql("SELECT session_key FROM sessions WHERE harness_instance_id = 'workers' "
                               "AND session_key != ?", vouched)
         # The supervisor has registered its worker, whose turn goes on.
-        by_hand = desk.knock("workers")
+        by_hand = desk.knock("workers", waits=True)
         desk.decide(by_hand, install="workers")
         for session in (by_hand, vouched):
             desk.register(session, "workers")
@@ -306,9 +307,9 @@ def after_v0_5_3(worker_desk, release):  # noqa: F811
 
 
 def is_for_workers(desk):  # noqa: F811
-    session, member = member_without_a_kind(desk, "workers")
+    session, member = member_without_a_kind(desk, "workers", waits=True)
     assert refused(desk, session, member, "workers") == "conflict"
-    newcomer = desk.knock("workers")
+    newcomer = desk.knock("workers", waits=True)
     with pytest.raises(ClientError) as error:
         desk.decide(newcomer, install="workers", owner_decision=True)
     assert (error.value.code, desk.state(newcomer)) == ("conflict", "pending")
@@ -453,6 +454,7 @@ def test_without_a_journal_nothing_changes(desk):  # noqa: F811
 
 @HISTORIES
 def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # noqa: F811
+    newcomer = desk.waiting()
     with desk.client():
         session, member = member_without_a_kind(desk)
         vouched, approved, other = session_with_a_proof(desk), desk.knock(), session_with_a_proof(desk)
@@ -463,15 +465,18 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
         settled(desk, session)
         nothing_is_normal(desk, session, member, vouched, approved)
         # The owner's word can't be recorded now, and nothing else is written in its place.
-        newcomer, proofs = desk.knock(), desk.proofs()
-        with pytest.raises(ClientError) as error:
-            desk.decide(newcomer, owner_decision=True)
-        assert (error.value.code, desk.state(newcomer), desk.proofs()) == ("unavailable", "pending", proofs)
+        # A new chat waits while the Client's own memory can't be read (J21), and joins when it's only the journal.
+        late, proofs = desk.knock(waits=history == "memory"), desk.proofs()
+        for undecided, state in ((newcomer, "pending"), (late, "pending" if history == "memory" else "approved")):
+            with pytest.raises(ClientError) as error:
+                desk.decide(undecided, owner_decision=True)
+            assert (error.value.code, desk.state(undecided), desk.proofs()) == ("unavailable", state, proofs)
         # An ordinary approval works as always, also in a script, and the session chats.
         done = desk.command("approve", "ordinary", newcomer)
         assert done.returncode == 0, done.stderr
         assert (desk.state(newcomer), desk.proofs()) == ("approved", proofs)
-        nothing_is_normal(desk, session, member, newcomer)
+        desk.decide(late)
+        nothing_is_normal(desk, session, member, newcomer, late)
         room = desk.ask(session, "create_room", name="Goes on", visibility="public")["room_id"]
         desk.ask(newcomer, "join_room", room_id=room, client_request_id="join")
         board = desk.ask(newcomer, "get_board", room_id=room)
@@ -498,23 +503,63 @@ def test_without_a_readable_history_only_the_kind_is_missing(desk, history):  # 
         assert desk.kinds_sent(other) == {"normal"}
 
 
+def test_a_new_chat_is_not_turned_away_while_the_memory_cannot_be_read(desk):  # noqa: F811
+    """J21: Nothing can show then whether the installation is for workers, so a new chat waits for the owner.
+
+    Chats that were already in go on. Once the memory can be read again, a chat that only waited for this
+    reason joins with its next call, and a rejected one stays out.
+    """
+    def first_call(session):
+        with pytest.raises(ClientError) as refused:
+            desk.ask(session, "list_rooms")
+        return refused.value
+
+    with desk.client():
+        already, _ = member_without_a_kind(desk)
+        make_unreadable(desk, "memory")
+        approved, patient, rejected = (str(uuid4()) for _ in range(3))
+        for session in (approved, patient, rejected, patient):  # Asking again changes nothing.
+            answer = first_call(session)
+            assert answer.code == "session_pending", answer
+            assert f" approve ordinary {session}" in str(answer)
+            assert (desk.state(session), desk.proofs()) == ("pending", 0)
+        desk.decide(approved)
+        desk.decide(rejected, "rejected")
+        desk.register(approved)
+        assert (desk.kinds_sent(approved), desk.kind(approved), desk.proofs()) == ({None}, "unknown", 0)
+        for session in (already, approved):
+            assert desk.ask(session, "create_room", name="Goes on")["room_id"]
+
+        make_readable(desk, "memory")
+        assert desk.state(patient) == "pending"
+        assert first_call(patient).code == "not_registered"
+        assert (desk.state(patient), desk.proofs()) == ("approved", 0)
+        desk.register(patient)
+        assert desk.kind(patient) == "unknown"
+        assert first_call(rejected).code == "unauthorized"
+        assert desk.state(rejected) == "rejected"
+
+
 @pytest.mark.parametrize("history, reserved", [
     ("readable", False), ("memory", False), ("journal", False), ("readable", True), ("journal", True),
 ], ids=["readable", "no_memory", "no_journal", "reserved", "reserved_no_journal"])
 def test_the_owners_rejection_needs_no_worker_history(desk, history, reserved):  # noqa: F811
     """The history only decides about approvals. ``owner_decision`` changes nothing about a rejection (#1102)."""
+    # Two chats of each sort: one rejected with the field, and one without it to compare with.
+    with desk.signed_out():  # They wait since before the sign-in, until their own next call (joining.md).
+        waiting = [desk.knock(waits=True) for _ in range(2)]
+        undecided = desk.knock(waits=True)
     with desk.client():
-        # Two chats of each sort: one rejected with the field, and one without it to compare with.
-        waiting = [desk.knock() for _ in range(2)]
+        joined = [desk.knock() for _ in range(2)]
         members = [member_without_a_kind(desk)[0] for _ in range(2)]
         vouched = [session_with_a_proof(desk) for _ in range(2)]
-        undecided = desk.knock()
     if reserved:
         desk.sql("INSERT INTO worker_installations VALUES ('ordinary')")
     if history != "readable":
         make_unreadable(desk, history)
     with desk.client():
-        for chat, twin in (waiting, members, vouched):
+        assert [desk.state(session) for session in (*waiting, undecided, *joined)] == ["pending"] * 3 + ["approved"] * 2
+        for chat, twin in (waiting, joined, members, vouched):
             answers, proofs = [], [desk.proofs()]
             for session, fields in ((twin, {}), (chat, {"owner_decision": True})):
                 answers.append(desk.decide(session, state="rejected", **fields))
@@ -540,8 +585,7 @@ def test_the_owners_rejection_needs_no_worker_history(desk, history, reserved): 
 @HISTORIES
 @pytest.mark.parametrize("answer", ["yes", "no"])
 def test_at_a_terminal_the_owner_hears_first_that_there_will_be_no_proof(desk, history, answer):  # noqa: F811
-    with desk.client():
-        session = desk.knock()
+    session = desk.waiting()
     make_unreadable(desk, history)
     with desk.client():
         parts = talk(desk, "approve", "ordinary", session, steps=[(session, lambda: None, f"{answer}\n")])
@@ -557,8 +601,8 @@ def test_at_a_terminal_the_owner_hears_first_that_there_will_be_no_proof(desk, h
 @posix_terminal
 def test_an_approval_that_loses_its_history_is_refused_and_not_repeated(desk):  # noqa: F811
     """It could be read when the question was chosen, and can't be read any more when the owner says yes."""
+    session = desk.waiting()
     with desk.client():
-        session = desk.knock()
         parts = talk(desk, "approve", "ordinary", session,
                      steps=[(session, lambda: make_unreadable(desk, "memory"), "yes\n")])
         assert len(parts) == 2, "no second question"
@@ -571,8 +615,8 @@ def test_an_approval_that_loses_its_history_is_refused_and_not_repeated(desk):  
 @posix_socket
 @pytest.mark.parametrize("history", ["readable", "unreadable"])
 def test_an_approval_whose_answer_is_lost_is_sent_once(desk, history):  # noqa: F811
+    session = desk.waiting()
     with desk.client(), tapped(desk) as tap:
-        session = desk.knock()
         if history == "unreadable":
             make_unreadable(desk, "memory")
         tap.lost.add("decide_session")

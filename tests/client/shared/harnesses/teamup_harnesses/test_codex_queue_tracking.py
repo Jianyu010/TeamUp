@@ -815,7 +815,9 @@ def test_lifecycle_uses_passive_registration_and_only_signals_reconciliation(
     if expected == "turn_settled":
         assert params == {"outcome": "completed" if event == "Stop" else "interrupted"}
     else:
-        assert set(params) == {"name", "description"}
+        # The folder stays in the Client, for the owner's list (docs/modules/joining.md, "Seeing who joined").
+        assert set(params) == {"name", "description", "folder"}
+        assert params["folder"] == str(tmp_path)
 
 
 @pytest.mark.parametrize("operation", ["legacy_add", "batch_add", "batch_update"])

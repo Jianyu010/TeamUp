@@ -399,7 +399,7 @@ class _Bindings:
     def identity(self, key, session_ref):
         return (("codex", "session"), None)
 
-    async def resolve(self, identity, install, session_ref):
+    async def resolve(self, identity, install, session_ref, *, folder=None):
         return self._session
 
     def suspended(self, session):

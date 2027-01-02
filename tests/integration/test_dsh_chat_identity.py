@@ -29,6 +29,7 @@ from test_loop import (
     available_port,
     private_data_dir,
     process,
+    seed_accounts,
     tcp_is_ready,
     tool,
     wait_for_start,
@@ -201,12 +202,17 @@ def member_tokens_of(path):
 class World:
     """A Server, a sender with their own Client, and the Client of the DSH chats."""
 
-    def __init__(self, directory, profile, auto_approve):
+    def __init__(self, directory, profile, signed_in):
         self.directory = directory
         self.profile = profile
         self.port = available_port()
         self.sender = Developer(directory, "alice", self.port)
-        self.dsh = InstallDeveloper(directory, "bob", self.port, auto_approve=auto_approve)
+        self.dsh = InstallDeveloper(directory, "bob", self.port)
+        self.keys = {"alice": self.sender.enrollment_key}
+        if signed_in:
+            seed_accounts(private_data_dir(directory) / "server.db", self.dsh)
+        else:
+            self.keys["bob"] = self.dsh.enrollment_key
         self.state = directory / "wake.json"
         self.journal = directory / "processes"
         self.journal.mkdir()
@@ -214,11 +220,10 @@ class World:
 
     @contextmanager
     def server(self):
-        keys = {"alice": self.sender.enrollment_key, "bob": self.dsh.enrollment_key}
         with process(
             "teamup_server.main", "server/src",
             ["--db", private_data_dir(self.directory) / "server.db", "--port", self.port],
-            self.directory / "server.log", {"TEAMUP_ENROLLMENT_KEYS": json.dumps(keys)},
+            self.directory / "server.log", {"TEAMUP_ENROLLMENT_KEYS": json.dumps(self.keys)},
         ) as child:
             wait_for_start(lambda: tcp_is_ready(self.port), child)
             yield
@@ -332,8 +337,8 @@ def test_the_search_for_secrets_reads_a_table_of_any_name():
 def world(socket_dir, profile):
     """``world(scenario)`` runs it with a Server and checks afterwards that no secret was printed."""
 
-    def run(scenario, *, auto_approve=True):
-        here = World(socket_dir.resolve(), profile, auto_approve)
+    def run(scenario, *, signed_in=True):
+        here = World(socket_dir.resolve(), profile, signed_in)
         with here.server():
             asyncio.run(scenario(here))
         here.assert_no_secret_was_printed()
@@ -552,7 +557,7 @@ def test_the_owner_approves_each_chat_by_the_id_it_was_shown(world):
                 await assert_member(host, first, member)
                 await host.call(second, "register", error="session_pending", **role(second))
 
-    world(scenario, auto_approve=False)
+    world(scenario, signed_in=False)
 
 
 def test_moving_off_the_pin_keeps_the_pinned_chats_member(world):
